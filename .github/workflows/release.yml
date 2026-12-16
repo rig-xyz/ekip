@@ -17,6 +17,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/dist.sh
+      - scripts/pack_release.py
       - scripts/install.sh
       - scripts/release_guard.py
       - scripts/test_release_guard.py

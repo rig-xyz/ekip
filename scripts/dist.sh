@@ -154,7 +154,7 @@ build() {
   cp LICENSE THIRD-PARTY-NOTICES.txt "$rust_notice" "$dist/$name/"
   cp ekip/connectors/gh_pr.py "$dist/$name/connectors/"
   # COPYFILE_DISABLE keeps macOS from adding "._" files beside each one.
-  COPYFILE_DISABLE=1 tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
+  python3 -I -B scripts/pack_release.py "$dist/$name"
   rm -rf "${dist:?}/$name"
   echo "dist: wrote dist/$name.tar.gz"
 }
