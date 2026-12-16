@@ -55,6 +55,38 @@ pub fn set_watches(state: &Path, all: &[Watch]) -> Result<()> {
     Ok(())
 }
 
+/// A watched folder as last looked at, for one space: what the node compares its next look
+/// to, kept in `watched.json` in the state folder so that a node that starts again sees what
+/// changed while no node looked.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Baseline {
+    pub folder: PathBuf,
+    pub space: String,
+    pub files: BTreeMap<String, Seen>,
+}
+
+/// The baselines this node kept. None kept is an empty list; a file that cannot be read or
+/// parsed is an error, never an empty list.
+pub fn baselines(state: &Path) -> Result<Vec<Baseline>> {
+    let path = state.join("watched.json");
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() < 1 << 28 => Ok(serde_json::from_slice(&bytes)?),
+        Ok(_) => Err(Error::Bad(format!("{} is too large", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Keep the baselines, whole or not at all.
+pub fn set_baselines(state: &Path, all: &[Baseline]) -> Result<()> {
+    let path = state.join("watched.json");
+    let tmp = state.join(format!("watched.json.tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(all)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
 /// Resolve symlinks in the deepest existing ancestor of `path`, so a path whose leaf does not
 /// yet exist still matches a canonicalized path on systems where `/var` or `/tmp` is a link.
 fn resolve_existing(path: &Path) -> PathBuf {
@@ -94,7 +126,8 @@ pub fn may_watch(folder: &Path, swarm: &Path, state: &Path) -> Result<PathBuf> {
 }
 
 /// What a file looked like: size, time of last change, and its hash when it was small enough.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Seen {
     pub size: u64,
     pub mtime: u128,
@@ -113,7 +146,14 @@ pub fn look(folder: &Path, skip: &[PathBuf]) -> Option<(BTreeMap<String, Seen>, 
     let mut cut = false;
     let mut stack = vec![(folder.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        // a folder that cannot be listed is not a folder with nothing in it: at the top that is
+        // a failed look, not every file removed
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            if depth == 0 {
+                return None;
+            }
+            continue;
+        };
         for entry in entries.flatten() {
             if out.len() >= FILES {
                 cut = true;
@@ -241,6 +281,23 @@ mod tests {
         let before = BTreeMap::from([("a".to_string(), seen(1, 1)), ("b".to_string(), seen(2, 2)), ("c".to_string(), seen(3, 3))]);
         let now = BTreeMap::from([("a".to_string(), seen(1, 1)), ("b".to_string(), seen(2, 9)), ("d".to_string(), seen(4, 4))]);
         assert_eq!(changes(&before, &now), [Change::Changed("b".into()), Change::Removed("c".into()), Change::Added("d".into())]);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_a_failed_look_not_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("ekip-watch-unlisted-{}-{}", std::process::id(), crate::kernel::wall_clock()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("roadmap.md"), "# r").unwrap();
+        assert_eq!(look(&folder, &[]).unwrap().0.len(), 1);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unlisted = std::fs::read_dir(&folder).is_err();
+        let seen = look(&folder, &[]);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        if unlisted {
+            assert!(seen.is_none(), "an unlistable folder must not read as every file removed: {seen:?}");
+        }
     }
 
     #[test]

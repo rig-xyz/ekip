@@ -323,6 +323,15 @@ pub struct Node {
     /// Step 4: each watched folder as last looked at, by folder and space, and when the next
     /// look is due.
     watched: HashMap<(PathBuf, String), BTreeMap<String, crate::watch::Seen>>,
+    /// The watches whose baseline was kept by an earlier node and not yet looked at again:
+    /// what their next look finds changed while no node looked.
+    offline: HashSet<(PathBuf, String)>,
+    /// The watches whose folder could not be read at the last look, once a gap was said.
+    gapped: HashSet<(PathBuf, String)>,
+    /// The kept baselines could not be read: each watch says so once, then looks afresh.
+    baselines_lost: bool,
+    // Retry a failed save without replaying changes that were already emitted.
+    baseline_dirty: bool,
     next_look: u64,
     /// A clock that stops while the machine sleeps, when the node was given one.
     awake: Option<Clock>,
@@ -515,6 +524,10 @@ impl Node {
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
             watched: HashMap::new(),
+            offline: HashSet::new(),
+            gapped: HashSet::new(),
+            baselines_lost: false,
+            baseline_dirty: false,
             next_look: 0,
             awake: None,
             _only: only,
@@ -528,6 +541,7 @@ impl Node {
             let agent = node.agent_named(&agent);
             node.notes.push(Note::Worktree { agent, what });
         }
+        node.load_baselines();
         Ok(node)
     }
 
@@ -1073,9 +1087,36 @@ impl Node {
         }
     }
 
+    /// Step 4: the baselines an earlier node kept in `watched.json`. One that cannot be read
+    /// is put aside as `watched.json.bad`, and each watch says so with a gap event.
+    fn load_baselines(&mut self) {
+        let state = self.k.store.state.clone();
+        match crate::watch::baselines(&state) {
+            Ok(all) => {
+                for b in all {
+                    let place = (b.folder, b.space);
+                    self.offline.insert(place.clone());
+                    self.watched.insert(place, b.files);
+                }
+            }
+            Err(e) => {
+                self.baselines_lost = true;
+                let why = match std::fs::rename(state.join("watched.json"), state.join("watched.json.bad")) {
+                    Ok(()) => format!("{e}: it is put aside as watched.json.bad, and each folder is looked at afresh"),
+                    Err(moved) => format!("{e}: it could not be put aside ({moved}), and each folder is looked at afresh"),
+                };
+                self.notes.push(Note::Unwatched { folder: "watched.json".into(), why });
+            }
+        }
+    }
+
     /// Step 4: look at each watched folder, and write what changed since the last look as
-    /// events of its adapter, which this node stamps outside. The first look only remembers:
-    /// what changed while no node looked is not known.
+    /// events of its adapter, which this node stamps outside. The last look is kept in
+    /// `watched.json`, so the first look after a start compares to what an earlier node saw:
+    /// its events are tagged `offline`, for only the sum of what changed in between is known.
+    /// A look that fails keeps the last one, and says `gap` once until a look succeeds. With
+    /// no last look (a new watch, or kept baselines that could not be read) a look only
+    /// remembers.
     fn look_at_watched(&mut self) {
         let watches = match crate::watch::watches(&self.k.store.state) {
             Ok(watches) => watches,
@@ -1089,20 +1130,33 @@ impl Node {
         let skip = [self.k.store.dir.clone(), self.k.store.state.clone(), self.habitats()];
         let skip: Vec<PathBuf> = skip.iter().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
         let mut seen_now = HashMap::new();
+        let lost = std::mem::take(&mut self.baselines_lost);
+        let places: HashSet<(PathBuf, String)> = watches.iter().map(|w| (w.folder.clone(), w.space.clone())).collect();
         for w in watches {
             let place = (w.folder.clone(), w.space.clone());
+            if lost {
+                self.say_gap(&w, "baseline unreadable");
+            }
             let Some((now, cut)) = crate::watch::look(&w.folder, &skip) else {
                 if self.reported.insert(format!("{}|gone", w.folder.display())) {
                     self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: "it cannot be read".into() });
                 }
+                // the last look is kept: what changed is said when the folder can be read again
+                if let Some(before) = self.watched.get(&place) {
+                    seen_now.insert(place.clone(), before.clone());
+                }
+                if !self.gapped.contains(&place) && self.say_gap(&w, "unreadable") {
+                    self.gapped.insert(place);
+                }
                 continue;
             };
+            self.gapped.remove(&place);
             if cut && self.reported.insert(format!("{}|cut", w.folder.display())) {
                 self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: format!("only its first {} files, {} folders deep, are looked at", crate::watch::FILES, crate::watch::DEPTH) });
             }
             if let Some(before) = self.watched.get(&place) {
                 let changes = crate::watch::changes(before, &now);
-                if let Err(e) = self.write_changes(&w, &changes, &now) {
+                if let Err(e) = self.write_changes(&w, &changes, &now, self.offline.contains(&place)) {
                     if self.reported.insert(format!("{}|{e}", w.folder.display())) {
                         self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: e.to_string() });
                     }
@@ -1111,24 +1165,63 @@ impl Node {
                     continue;
                 }
             }
+            self.offline.remove(&place);
             seen_now.insert(place, now);
+        }
+        // a watch no longer in watches.json is no longer kept
+        self.offline.retain(|p| seen_now.contains_key(p));
+        self.gapped.retain(|p| places.contains(p));
+        if self.baseline_dirty || seen_now != self.watched {
+            let all: Vec<crate::watch::Baseline> = seen_now.iter().map(|((folder, space), files)| crate::watch::Baseline { folder: folder.clone(), space: space.clone(), files: files.clone() }).collect();
+            let saved = crate::watch::set_baselines(&self.k.store.state, &all);
+            self.baseline_dirty = saved.is_err();
+            if let Err(e) = saved {
+                if self.reported.insert(format!("watched.json|{e}")) {
+                    self.notes.push(Note::Unwatched { folder: "watched.json".into(), why: format!("the last look cannot be kept: {e}") });
+                }
+            }
         }
         self.watched = seen_now;
     }
 
-    fn write_changes(&self, w: &crate::watch::Watch, changes: &[crate::watch::Change], now: &BTreeMap<String, crate::watch::Seen>) -> Result<()> {
+    /// One event in the watch's space that says its changes are not all known. False when it
+    /// could not be written.
+    fn say_gap(&mut self, w: &crate::watch::Watch, why: &str) -> bool {
+        let written = self.k.store.load_agent_key(&w.key).and_then(|key| {
+            let body = json!({ "gap": why }).to_string();
+            self.k.session(key).emit(&w.space, crate::Content::Text(body), &[], &["file".to_string(), "gap".to_string()], None, None).map(|_| ())
+        });
+        match written {
+            Ok(()) => true,
+            Err(e) => {
+                if self.reported.insert(format!("{}|{e}", w.folder.display())) {
+                    self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: e.to_string() });
+                }
+                false
+            }
+        }
+    }
+
+    fn write_changes(&self, w: &crate::watch::Watch, changes: &[crate::watch::Change], now: &BTreeMap<String, crate::watch::Seen>, offline: bool) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
         let adapter = self.k.session(self.k.store.load_agent_key(&w.key)?);
+        let tags = |word: &str| {
+            let mut tags = vec!["file".to_string(), word.to_string()];
+            if offline {
+                tags.push("offline".to_string());
+            }
+            tags
+        };
         self.k.batch(|| {
             for change in changes.iter().take(crate::watch::EVENTS) {
                 let body = crate::watch::body(&w.folder, change, now);
-                adapter.emit(&w.space, crate::Content::Text(body), &[], &["file".to_string(), change.word().to_string()], None, None)?;
+                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags(change.word()), None, None)?;
             }
             if changes.len() > crate::watch::EVENTS {
                 let body = json!({ "changes": changes.len(), "shown": crate::watch::EVENTS }).to_string();
-                adapter.emit(&w.space, crate::Content::Text(body), &[], &["file".to_string(), "more".to_string()], None, None)?;
+                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags("more"), None, None)?;
             }
             Ok(())
         })

@@ -3514,7 +3514,14 @@ machine. Every two seconds the node looks: names, sizes and times, the bytes of 
 hash it (through `inside.rs`, no link followed, at most 4 MiB). A link is no file. At most
 10,000 entries, 8 folders deep, 64 events a look and one more that says how many. The swarm's
 folder, the node's state, habitats and `.git` are passed over; a folder inside the first two is
-refused. The first look only remembers: what changed while no node looked is not known.
+refused. The last look of each folder and space is kept in `watched.json` in the state folder
+(written whole, through a temporary file, when it changes; a watch taken out of `watches.json`
+drops its look). The first look after a start compares to it, and its events carry the tag
+`offline`: only the sum of what changed in between is known. A look that fails keeps the last
+one and writes one event tagged `file`, `gap` (`{"gap":"unreadable"}`) until a look succeeds.
+A `watched.json` that cannot be read is renamed `watched.json.bad`, each watch writes
+`{"gap":"baseline unreadable"}` and looks afresh. Only such a look, and a new watch's first,
+only remember.
 
 ### For the owner
 
@@ -3537,7 +3544,8 @@ refused. The first look only remembers: what changed while no node looked is not
 - `prices.json` that cannot be read or parsed (or is too large) is reported once on stderr per path, and the listed prices hold. A missing file is silent.
 - A provider's answer is passed back whole; one that echoed the credential would reach the
   body. None of the three does.
-- The watcher's first look after a start writes nothing; changes in between are lost.
+- The watcher's first look after a start compares to the kept look, but a file changed and
+  changed back in between, to the same size and time, is not seen.
 - Antigravity through the proxy was seen in `-p` mode, not through `agy acp`.
 - A kill of the node between a call's settling and its journal write loses that one call.
 - Caps on agent count and spawn depth are still options of the node; the webhook waits.

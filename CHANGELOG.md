@@ -13,8 +13,11 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+- Folder watches retry failed checkpoint writes on the next scan. The factory example checks the running project before stopping its node and recovers from malformed checkpoint counts.
+- A persistent factory starter in `examples/factory`: a dedicated space for a person's requests, a read-only roadmap watched as observations, a native steward script that dispatches, retries within a bound and goes quiet at zero tokens, a stand-in worker, two read-only views (for the returning person and the next worker), and a bounded trial on a real local node: `python3 examples/factory/trial.py`.
 - Expanded the README with a real run, team workflows and the limits of sealed sessions.
 - An open harness that keeps its own sign-in is no longer reported as signed out because ekip keeps no credential for it: `inspect` says `logged_in: null` and `login: "unknown"`, and says `false`, with what to run in `fix`, only when a session here found the harness signed out or a sealed body needs a secret that is not kept. The health check warns only then.
+- A watched folder keeps its last look in `watched.json` in the node's state folder: a node that starts again writes what changed while no node looked, tagged `offline`. A look that fails keeps the last one and writes one event tagged `gap` until the folder can be read again; kept looks that cannot be read are put aside as `watched.json.bad` and said with a `gap` event per watch. A watched folder that cannot be listed is a failed look, no longer read as every file in it removed.
 
 ## [0.1.0] - 2026-12-16
 
