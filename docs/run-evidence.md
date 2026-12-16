@@ -9,6 +9,32 @@ The tool only reads. It opens the file read-only and immutable, loads the TEMP v
 `scripts/run-evidence.sql` into the connection, and never writes to the file. It does not read
 message bodies, seeds, rules, cursors or filters. Standard library only.
 
+## Peer mentions during a session
+
+Could an update have reached a working agent before its next decision? From the source
+checkout, use a stopped, frozen index that meets the [snapshot contract](#the-snapshot-contract).
+
+```sh
+python3 -I scripts/mention-replay.py run.sqlite
+python3 -I scripts/mention-replay.py first.sqlite second.sqlite --manifest manifest.json --json
+```
+
+The optional manifest maps run names to objects containing the snapshot basename in
+`index` and its SHA-256 digest in `sha256`. Every supplied snapshot must match.
+Keep the output private. It can contain local labels, IDs and timing information.
+
+Read the columns from left to right. A direct mention between agents can land while the
+recipient has a session open. A later write in that session is a proxy for an ekip call
+whose reply might carry a [peer preview](peer-mentions.md). A second write suggests a
+decision it could influence. **Strict** excludes cases where all later writes were journal
+entries or subscription changes. **Strict, clean** also drops doubtful cases such as likely
+automatic messages, ambiguous timestamps or unknown grants.
+
+Several mentions can share a possible reply. The counts precede preview limits. A single
+write is labelled terminal only. Zero writes means there is no evidence from writes.
+Reads leave no event, so the recipient may already have seen the message. The interval
+to the next wake measures potential lead time. It cannot establish delivery or time saved.
+
 ## The snapshot contract
 
 - A regular SQLite file with `PRAGMA user_version` 18 and at least `events`, `wakes`,

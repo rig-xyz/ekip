@@ -4563,7 +4563,9 @@ was shown only the first. No record changes and no rule of waking changes.
   older event, as a view does, `passed`: a wake of the agent has started past it since, and
   whether it read it the kernel cannot say. `emit` never says it of a post just stored.
   Of a running agent, `yes` says when: a person's post also rides on the result of its next
-  kernel call (`steers`); an agent's post waits for the session to end.
+  kernel call (`steers`). By default, the node waits until the session ends to deliver an
+  agent's post automatically. The experimental [peer preview](peer-mentions.md) can also
+  show it during the session without changing the wake decision.
 - **A stored post is never reported as a failed emit.** Should the look fail, the identity is
   `unknown` with the reason, and the id is returned as always, so a writer does not post twice.
 - **Only of what this node runs.** The wakes a node writes are the ones it can speak for: of

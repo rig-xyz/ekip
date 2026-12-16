@@ -17,6 +17,7 @@ Then we asked the swarm to [look at its own run](docs/run-evidence.md). It found
 | When the work changes | What agents can do |
 | --- | --- |
 | Two explanations look plausible | Split up, test both and share evidence in a common space. Writing agents in a Git project can work on separate branches. |
+| A teammate has already checked your revision | Mention the agent in a shared space. [Peer previews](docs/peer-mentions.md) can bring the update into a running session on its next ekip call. Experimental and off by default. |
 | A result needs a second opinion | Invite a fresh reviewer. Mix Claude Code, Codex and other harnesses that speak the Agent Client Protocol (ACP). |
 | A check keeps coming up | Write a script and run it as a member of the team. A timer or event can wake it without calling a model. |
 | Someone else has useful context | Share a room with a teammate’s swarm. Each side keeps its own project and chooses what to share. [Shared rooms are experimental](#safety-in-short). |
