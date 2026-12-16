@@ -1,0 +1,560 @@
+//! Built-in live configuration adapter (`config` outbox, kind `configure=approval`).
+//!
+//! Lets agents (like the orchestrator) propose swarm configuration changes conversationally —
+//! switching the orchestrator's harness (e.g. to `codex`, `agy`, or an installed ACP Registry
+//! harness like `fable`), changing default models/efforts/caps, adding a new harness body, or
+//! adjusting daily token budget / dollar ceiling. On a sealed swarm every change is held by Ring 0
+//! until a person approves it (`/approve` in the TUI or `ekip answer`); on an open swarm the kind
+//! is `free` (a hold binds sealed agents only): applied at once, shown, and taken back with `ekip undo`.
+//! Either way it is applied live to `bodies.json`
+//! (hot-reloaded on the next node tick) with an automatic backup so `ekip undo` reverts it.
+//!
+//! Security boundary: never widens sandbox `read` paths, `project`, `other_hosts`, or credentials.
+
+use crate::tools;
+use kernel::adapter::Outside;
+use kernel::agent::{effort_ok, model_ok, name_ok, Give};
+use kernel::body::{self, Spec};
+use kernel::registry;
+use kernel::{Kernel, What};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The outbox space name for live swarm configuration proposals.
+pub const SPACE: &str = "config";
+/// The action kind tag (`do:configure`) handled by `ConfigApplier`.
+pub const KIND: &str = "configure";
+
+/// Slice 3: why a request that names a habitat is refused.
+pub const NAMES_HABITAT: &str = kernel::body::CONFIGURE_NAMES_HABITAT;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ConfigOp {
+    /// Modify an existing body (optionally switching its harness while keeping project/read roots).
+    SetBody {
+        body: String,
+        #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        turns: Option<u64>,
+        #[serde(default)]
+        tokens: Option<u64>,
+        #[serde(default)]
+        ms: Option<u64>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    /// Add a new named body from a built-in or installed ACP Registry harness, inheriting
+    /// `project` and extra `read` roots from existing swarm bodies (never widening paths).
+    AddBody {
+        body: String,
+        harness: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        turns: Option<u64>,
+        #[serde(default)]
+        tokens: Option<u64>,
+        #[serde(default)]
+        ms: Option<u64>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    /// Update the swarm's daily token budget.
+    SetBudget {
+        tokens_per_day: u64,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    /// Update the swarm's daily dollar ceiling (e.g. `20.0`).
+    SetCeiling {
+        usd_per_day: f64,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    /// Update live node scale limits (`max_agents`, `max_running`, `max_mentions`), hot-reloaded on next tick.
+    SetLimits {
+        #[serde(default)]
+        max_agents: Option<usize>,
+        #[serde(default)]
+        max_running: Option<usize>,
+        #[serde(default)]
+        max_mentions: Option<usize>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    /// Apply multiple config operations under one human approval.
+    Batch {
+        changes: Vec<ConfigOp>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+}
+
+/// Produce a crisp one-line human description of a `do:configure` payload for TUI hold cards.
+pub fn describe(raw: &str) -> Option<String> {
+    let op: ConfigOp = serde_json::from_str(raw.trim()).ok()?;
+    Some(describe_op(&op))
+}
+
+fn describe_op(op: &ConfigOp) -> String {
+    match op {
+        ConfigOp::SetBody { body, harness, model, effort, turns, tokens, ms, summary } => {
+            if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            let mut parts = Vec::new();
+            if let Some(h) = harness {
+                parts.push(format!("harness={h}"));
+            }
+            if let Some(m) = model {
+                parts.push(format!("model={m}"));
+            }
+            if let Some(e) = effort {
+                parts.push(format!("effort={e}"));
+            }
+            if let Some(t) = turns {
+                parts.push(format!("turns={t}"));
+            }
+            if let Some(t) = tokens {
+                parts.push(format!("tokens={t}"));
+            }
+            if let Some(m) = ms {
+                parts.push(format!("ms={m}"));
+            }
+            format!("update body `{body}` ({})", if parts.is_empty() { "no changes".into() } else { parts.join(", ") })
+        }
+        ConfigOp::AddBody { body, harness, model, effort, summary, .. } => {
+            if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            let mut extra = Vec::new();
+            if let Some(m) = model {
+                extra.push(format!("model={m}"));
+            }
+            if let Some(e) = effort {
+                extra.push(format!("effort={e}"));
+            }
+            let suffix = if extra.is_empty() { String::new() } else { format!(", {}", extra.join(", ")) };
+            format!("add body `{body}` on harness `{harness}`{suffix}")
+        }
+        ConfigOp::SetBudget { tokens_per_day, summary } => {
+            if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            format!("set daily token budget to {tokens_per_day}")
+        }
+        ConfigOp::SetCeiling { usd_per_day, summary } => {
+            if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            format!("set daily spending ceiling to ${usd_per_day:.2}")
+        }
+        ConfigOp::SetLimits { max_agents, max_running, max_mentions, summary } => {
+            if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            let mut parts = Vec::new();
+            if let Some(n) = max_agents {
+                parts.push(format!("max_agents={n}"));
+            }
+            if let Some(n) = max_running {
+                parts.push(format!("max_running={n}"));
+            }
+            if let Some(n) = max_mentions {
+                parts.push(format!("max_mentions={n}"));
+            }
+            format!("set scale limits ({})", if parts.is_empty() { "unchanged".into() } else { parts.join(", ") })
+        }
+        ConfigOp::Batch { changes, summary } => {
+            if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            let list: Vec<String> = changes.iter().map(describe_op).collect();
+            list.join("; ")
+        }
+    }
+}
+
+/// Build a sealed `Spec` for any built-in (`claude`, `codex`, `agy`) or installed ACP Registry
+/// harness, routing through the model proxy when eligible.
+pub fn build_harness_spec(harness: &str, model: Option<&str>, effort: Option<&str>) -> std::result::Result<Spec, String> {
+    let machine = kernel::store::Vault::of_machine().map_err(|e| e.to_string())?;
+    let kept = |name: &str| machine.load(name).ok().flatten().is_some();
+    let mut spec = match harness {
+        "claude" => {
+            if !kept("claude") {
+                return Err("claude is not logged in: run `ekip login claude` first".into());
+            }
+            let mut s = tools::claude(None, None).map_err(|e| e.to_string())?;
+            s.model = Some(model.unwrap_or("sonnet").to_string());
+            s
+        }
+        "codex" => {
+            let main_sign_in = !kept("openai") && kept("codex");
+            if !kept("openai") && !main_sign_in {
+                return Err("codex is not logged in: run `ekip login codex --api-key` or `--codex-main-sign-in` first".into());
+            }
+            tools::codex(None, None, model, main_sign_in).map_err(|e| e.to_string())?
+        }
+        "agy" => {
+            if !kept("gemini") {
+                return Err("agy is not logged in: run `ekip login agy --api-key` first".into());
+            }
+            let mut s = tools::agy(None).map_err(|e| e.to_string())?;
+            if let Some(m) = model {
+                s.model = Some(m.to_string());
+            }
+            s
+        }
+        other => {
+            let folder = tools::folder().map_err(|e| e.to_string())?;
+            let installed = registry::load_installed(&folder, other).map_err(|e| e.to_string())?;
+            let mut s = registry::spec_for(&installed, tools::bridge().ok());
+            if let Some(m) = model {
+                s.model = Some(m.to_string());
+            }
+            s
+        }
+    };
+    if let Some(e) = effort {
+        spec = spec.with_overrides(None, Some(e));
+    }
+    if spec.harness.is_some() && spec.secret_files.is_empty() {
+        tools::metered(&mut spec).map_err(|e| e.to_string())?;
+    }
+    // slice 3: sealed in so many words, so that no later start of the node, open or not, runs
+    // it open: an entry from the ACP Registry has nothing else that marks it for a sandbox
+    spec.habitat = Some(body::Profile::Sealed);
+    Ok(spec)
+}
+
+/// Extract extra user-supplied `--read` roots from an existing body spec (excluding node/adapter
+/// internal runtime roots so switching harnesses preserves toolchain/vendor roots cleanly).
+fn extra_read_roots(existing: &Spec) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in &existing.read {
+        let s = p.to_string_lossy();
+        if s.contains("ekip-tools") || s.contains("node_modules/@anthropic-ai") || s.contains("node_modules/@openai") || s.ends_with("/bin/node") || s.contains(".codex/packages/") {
+            continue;
+        }
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// Outbox adapter that applies approved `do:configure` actions live to the swarm.
+pub struct ConfigApplier {
+    dir: PathBuf,
+    person: Option<String>,
+}
+
+impl ConfigApplier {
+    pub fn new(dir: &Path, person: Option<String>) -> ConfigApplier {
+        ConfigApplier { dir: dir.to_path_buf(), person }
+    }
+
+    fn backup_dir(k: &Kernel) -> PathBuf {
+        k.store.state.join("config-backups")
+    }
+
+    fn apply_one(
+        k: &Kernel,
+        person: Option<&str>,
+        bodies: &mut BTreeMap<String, Spec>,
+        limits: &mut kernel::node::NodeLimits,
+        added_bodies: &mut Vec<String>,
+        op: &ConfigOp,
+    ) -> std::result::Result<(), String> {
+        match op {
+            ConfigOp::SetBody { body: name, harness, model, effort, turns, tokens, ms, .. } => {
+                if !name_ok(name) {
+                    return Err(format!("invalid body name \"{name}\""));
+                }
+                if let Some(m) = model {
+                    if !model_ok(m) {
+                        return Err("invalid model name".into());
+                    }
+                }
+                if let Some(e) = effort {
+                    if !effort_ok(e) {
+                        return Err("effort must be one of: low, medium, high, max".into());
+                    }
+                }
+                let existing = bodies.get(name).cloned().ok_or_else(|| format!("no body named \"{name}\" exists"))?;
+                let mut next = if let Some(h) = harness {
+                    let mut s = build_harness_spec(h, model.as_deref(), effort.as_deref())?;
+                    s.project = existing.project.clone();
+                    for root in extra_read_roots(&existing) {
+                        if !s.read.contains(&root) {
+                            s.read.push(root);
+                        }
+                    }
+                    s.caps = existing.caps;
+                    // slice 3: an entry that runs open stays open, as an open session runs it
+                    // (no credential, nothing metered); any other is written sealed in so many
+                    // words. Either way it keeps whether it writes.
+                    if existing.is_open(body::assumed_habitat(&k.store)) {
+                        s = s.opened();
+                    }
+                    s.writes = existing.writes;
+                    s
+                } else {
+                    existing.with_overrides(model.as_deref(), effort.as_deref())
+                };
+                if let Some(t) = turns {
+                    next.caps.turns = Some(*t);
+                }
+                if let Some(t) = tokens {
+                    next.caps.tokens = Some(*t);
+                }
+                if let Some(m) = ms {
+                    next.caps.ms = Some(*m);
+                }
+                next.check_on_disk().map_err(|e| e.to_string())?;
+                bodies.insert(name.clone(), next);
+                Ok(())
+            }
+            ConfigOp::AddBody { body: name, harness, model, effort, turns, tokens, ms, .. } => {
+                if !name_ok(name) {
+                    return Err(format!("invalid body name \"{name}\""));
+                }
+                if let Some(m) = model {
+                    if !model_ok(m) {
+                        return Err("invalid model name".into());
+                    }
+                }
+                if let Some(e) = effort {
+                    if !effort_ok(e) {
+                        return Err("effort must be one of: low, medium, high, max".into());
+                    }
+                }
+                let mut next = build_harness_spec(harness, model.as_deref(), effort.as_deref())?;
+                // Inherit project and extra read roots from an existing worker body (or orchestrator).
+                let template = bodies
+                    .iter()
+                    .find(|(k, _)| k.as_str() != "orchestrator")
+                    .or_else(|| bodies.get_key_value("orchestrator"))
+                    .map(|(_, v)| v);
+                if let Some(tpl) = template {
+                    next.project = tpl.project.clone();
+                    for root in extra_read_roots(tpl) {
+                        if !next.read.contains(&root) {
+                            next.read.push(root);
+                        }
+                    }
+                }
+                if let Some(t) = turns {
+                    next.caps.turns = Some(*t);
+                }
+                if let Some(t) = tokens {
+                    next.caps.tokens = Some(*t);
+                }
+                if let Some(m) = ms {
+                    next.caps.ms = Some(*m);
+                }
+                next.check_on_disk().map_err(|e| e.to_string())?;
+                bodies.insert(name.clone(), next);
+                added_bodies.push(name.clone());
+                Ok(())
+            }
+            ConfigOp::SetBudget { tokens_per_day, .. } => {
+                if *tokens_per_day == 0 {
+                    return Err("tokens_per_day must be greater than 0".into());
+                }
+                let who = person.ok_or_else(|| "no person key on this node to update budget".to_string())?;
+                let me = k.session_as(who).map_err(|e| e.to_string())?;
+                me.set_budget(*tokens_per_day).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            ConfigOp::SetCeiling { usd_per_day, .. } => {
+                if !usd_per_day.is_finite() || *usd_per_day <= 0.0 {
+                    return Err("usd_per_day must be a positive number".into());
+                }
+                let millionths = (usd_per_day * 1_000_000.0).round() as u64;
+                let reserve = (millionths / 10).max(1);
+                let who = person.ok_or_else(|| "no person key on this node to update ceiling".to_string())?;
+                let me = k.session_as(who).map_err(|e| e.to_string())?;
+                me.set_ceiling(&kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            ConfigOp::SetLimits { max_agents, max_running, max_mentions, .. } => {
+                if let Some(n) = max_agents {
+                    if !(1..=500).contains(n) {
+                        return Err("max_agents must be between 1 and 500".into());
+                    }
+                    limits.max_agents = Some(*n);
+                }
+                if let Some(n) = max_running {
+                    if !(1..=64).contains(n) {
+                        return Err("max_running must be between 1 and 64".into());
+                    }
+                    limits.max_running = Some(*n);
+                }
+                if let Some(n) = max_mentions {
+                    if !(1..=200).contains(n) {
+                        return Err("max_mentions must be between 1 and 200".into());
+                    }
+                    limits.max_mentions = Some(*n);
+                }
+                Ok(())
+            }
+            ConfigOp::Batch { changes, .. } => {
+                if changes.is_empty() {
+                    return Err("batch config has no changes".into());
+                }
+                for c in changes {
+                    Self::apply_one(k, person, bodies, limits, added_bodies, c)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Outside for ConfigApplier {
+    fn apply(&mut self, act: &str, kind: &str, body: &[u8], _refs: &[kernel::adapter::Sent]) -> std::result::Result<String, String> {
+        if kind != KIND {
+            return Err(format!("config adapter does not handle kind \"{kind}\""));
+        }
+        if !kernel::event::is_hash(act) {
+            return Err("invalid action id".into());
+        }
+        // slice 3: a request cannot open a body: it may not name a habitat at all
+        if body::names_habitat(body) {
+            return Err(NAMES_HABITAT.into());
+        }
+        let op: ConfigOp = serde_json::from_slice(body).map_err(|e| format!("invalid configure JSON: {e}"))?;
+        let k = Kernel::open(&self.dir).map_err(|e| e.to_string())?;
+        let before = body::bodies(&k.store).map_err(|e| e.to_string())?;
+        let mut after = before.clone();
+        let before_limits = kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?;
+        let mut after_limits = before_limits.clone();
+        let mut added_bodies = Vec::new();
+        let before_budget = k.budget().map_err(|e| e.to_string())?;
+        let before_ceiling = k.ceiling().map_err(|e| e.to_string())?;
+
+        Self::apply_one(&k, self.person.as_deref(), &mut after, &mut after_limits, &mut added_bodies, &op)?;
+        // nor leave a body running open that did not before, judged as on a node started open:
+        // so nothing it writes runs open on a later start of the node with `--open`
+        if let Some(why) = body::opens_a_body(&before, &after, body::Profile::Open) {
+            return Err(why);
+        }
+
+        // Save backups before mutating bodies.json / limits.json so `undo` can revert cleanly.
+        let bdir = Self::backup_dir(&k);
+        if after != before {
+            std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+            let backup_json = serde_json::to_vec_pretty(&before).map_err(|e| e.to_string())?;
+            kernel::inside::write(&bdir, act, &backup_json).map_err(|e| e.to_string())?;
+            body::set_bodies(&k.store, &after).map_err(|e| e.to_string())?;
+        }
+        if after_limits != before_limits {
+            std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+            let backup_json = serde_json::to_vec_pretty(&before_limits).map_err(|e| e.to_string())?;
+            kernel::inside::write(&bdir, &format!("{act}.limits"), &backup_json).map_err(|e| e.to_string())?;
+            kernel::node::set_limits(&k.store, &after_limits).map_err(|e| e.to_string())?;
+        }
+
+        // A budget change is a record in the log; what undo does is write the old value back.
+        // The old value is kept beside the other backups, and only when there was one.
+        if let (Some(old), Some(new)) = (before_budget, k.budget().map_err(|e| e.to_string())?) {
+            if old != new {
+                std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+                kernel::inside::write(&bdir, &format!("{act}.budget"), old.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
+
+        // The same for the dollar ceiling: the whole old record (amount, day start, reserve).
+        if let (Some(old), Some(new)) = (before_ceiling, k.ceiling().map_err(|e| e.to_string())?) {
+            if old != new {
+                std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+                let json = serde_json::json!({ "per_day": old.per_day, "day_starts": old.day_starts, "reserve": old.reserve });
+                kernel::inside::write(&bdir, &format!("{act}.ceiling"), json.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Grant orchestrator spawn permission on any newly added body.
+        if !added_bodies.is_empty() {
+            if let Some(who) = self.person.as_deref() {
+                if let (Ok(me), Ok(orch)) = (k.session_as(who), k.store.load_agent_key("orchestrator")) {
+                    let give = Give { what: What::Spawn, space: None, pass: false, bodies: Some(added_bodies), scripts: false };
+                    let _ = me.give_with(&orch.id(), &give);
+                }
+            }
+        }
+
+        // the record of what was done is the action's id: fixed in size and shape, so the
+        // "done" is never refused for what an agent wrote in a summary
+        Ok(act.to_string())
+    }
+
+    fn revert(&mut self, act: &str, _kind: &str, _outside: Option<&str>) -> std::result::Result<(), String> {
+        if !kernel::event::is_hash(act) {
+            return Err("invalid action id".into());
+        }
+        let k = Kernel::open(&self.dir).map_err(|e| e.to_string())?;
+        let bdir = Self::backup_dir(&k);
+        let path = bdir.join(act);
+        if path.is_file() {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let prev: BTreeMap<String, Spec> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            body::set_bodies(&k.store, &prev).map_err(|e| e.to_string())?;
+            let _ = kernel::inside::remove(&bdir, act);
+        }
+        let lim_name = format!("{act}.limits");
+        let lim_path = bdir.join(&lim_name);
+        if lim_path.is_file() {
+            let bytes = std::fs::read(&lim_path).map_err(|e| e.to_string())?;
+            let prev: kernel::node::NodeLimits = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            kernel::node::set_limits(&k.store, &prev).map_err(|e| e.to_string())?;
+            let _ = kernel::inside::remove(&bdir, &lim_name);
+        }
+        let budget_name = format!("{act}.budget");
+        let budget_path = bdir.join(&budget_name);
+        if budget_path.is_file() {
+            let text = std::fs::read_to_string(&budget_path).map_err(|e| e.to_string())?;
+            let prev: u64 = text.trim().parse().map_err(|_| "a backed-up budget that is not a number".to_string())?;
+            let who = self.person.as_deref().ok_or_else(|| "no person key on this node to restore the budget".to_string())?;
+            k.session_as(who).map_err(|e| e.to_string())?.set_budget(prev).map_err(|e| e.to_string())?;
+            let _ = kernel::inside::remove(&bdir, &budget_name);
+        }
+        let ceiling_name = format!("{act}.ceiling");
+        let ceiling_path = bdir.join(&ceiling_name);
+        if ceiling_path.is_file() {
+            let bytes = std::fs::read(&ceiling_path).map_err(|e| e.to_string())?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let field = |n: &str| v[n].as_u64().ok_or_else(|| "a backed-up ceiling that is not a number".to_string());
+            let prev = kernel::meter::Ceiling { per_day: field("per_day")?, day_starts: field("day_starts")?, reserve: field("reserve")? };
+            let who = self.person.as_deref().ok_or_else(|| "no person key on this node to restore the ceiling".to_string())?;
+            k.session_as(who).map_err(|e| e.to_string())?.set_ceiling(&prev).map_err(|e| e.to_string())?;
+            let _ = kernel::inside::remove(&bdir, &ceiling_name);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_names_a_habitat_is_refused_when_applied() {
+        let mut applier = ConfigApplier::new(Path::new("/nonexistent"), None);
+        let act = "0".repeat(64);
+        for request in [r#"{"op":"set_body","body":"x","habitat":"open"}"#, r#"{"op":"batch","changes":[{"op":"set_limits","max_running":2},{"op":"set_body","body":"x","habitat":"open"}]}"#] {
+            let said = applier.apply(&act, KIND, request.as_bytes(), &[]).unwrap_err();
+            assert!(said.contains("cannot name a habitat"), "{said}");
+        }
+    }
+}

@@ -1,0 +1,30 @@
+# Clippy and the full test suite, started by hand: the Actions tab, or `gh workflow run ci`.
+# It runs on no pull request and no push. Each change is checked on the machine that made it
+# (AGENTS.md); this is for a release, or when a clean machine's word is wanted.
+#
+# On macOS because the suite needs it today: a gate's check runs sealed, and sealing is built
+# on macOS's sandbox. On Linux 22 tests fail (review/BACKLOG.md). A macOS minute is billed as
+# ten, which is why this no longer runs on its own.
+name: ci
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: clippy and tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all

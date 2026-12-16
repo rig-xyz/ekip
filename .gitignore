@@ -1,0 +1,18 @@
+target/
+/dist/
+.ekip/
+__pycache__/
+*.pyc
+.DS_Store
+.env*
+*.sqlite
+
+# Working material kept beside the code, not part of the repository
+/review/*
+!/review/BACKLOG.md
+!/review/SEAMLESS-AUTH-NOTE.md
+/sidecar/
+/figures/
+/blueprint.html
+/explainers.html
+/.impeccable/

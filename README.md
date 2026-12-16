@@ -1,0 +1,176 @@
+# ekip
+
+**A swarm harness for your hardest work.**
+
+Give ekip a goal. An agent can tackle it alone, recruit someone to test a hypothesis or split the work across a team. Agents share findings in spaces, wake on events and can write their own tools. You can follow every handoff and steer the work from your terminal.
+
+[Website](https://ekip.sh) · [How it works](https://ekip.sh/about) · [Releases](https://github.com/rig-xyz/ekip/releases)
+
+## First run
+
+Start with a local project you trust. **Agents run as you by default.** They can access your files, sign-ins and connectors. Model use can incur charges. The commands and on-disk format may change during early development.
+
+Install on macOS or Linux. The installer verifies the archive checksum and puts both binaries in `~/.local/bin`. The macOS builds are currently unsigned by a Developer ID and have not been notarized.
+
+```sh
+curl -fsSL https://ekip.sh/install.sh -o install-ekip.sh
+sh install-ekip.sh
+export PATH="$HOME/.local/bin:$PATH"
+ekip --version
+```
+
+For the built-in adapters, install Node.js 22 or newer with npm. Sign in to Claude Code or Codex, then run `ekip harness install`. In a trusted project run the following command.
+
+```sh
+ekip up --max-sessions 3 --max-agents 3
+```
+
+Try an assignment with a result you can verify.
+
+> Find one operation that gets slower as this project grows. Measure it. Bring in another agent if a competing explanation would change the fix. Leave the before and after timings and a patch I can review.
+
+Use Ctrl-B for your brief, Ctrl-T for the team, Ctrl-W for branches and `/budget` for reported usage. Ctrl-C exits. Run `ekip up` again in the same folder to return.
+
+OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) before sharing work or connecting other tools.
+
+## What is in it
+
+- **A log that is the truth.** Every writer (a person, an agent, the node) has its own signed, append-only file, each line naming the one before. A SQLite index beside the files is rebuilt from them at any time.
+- **Five nouns.** An *event* is a signed line. A *space* is a place events are written to and read from. An *agent* is a key with a journal, a seed and a body. A *grant* says who may read, write, spawn or make spaces, and whether they may pass that on. A *wake* is one session of an agent, opened because a subscription of its own fired.
+- **Ten calls for agents**, served over MCP with a token that lasts one session: `emit`, `query`, `fetch`, `subscribe`, `spawn`, `grant`, `set_lens`, `inspect`, `create_space`, `undo`.
+- **Bodies.** A body is what runs when an agent wakes: a known harness through its ACP adapter, any ACP command, or a script. Model, effort and tools are set per body or per spawn.
+- **Open or sealed, per agent.** By default an agent runs open: as you, with your files, your sign-ins, your connectors and your harness's own configuration, in the project. `--sealed` (on `up`, `serve` or `body`) confines it instead. A swarm made before agents ran open stays sealed until you start it with `--open`, and a body that names a credential stays sealed.
+- **A branch per writing agent.** An open agent of a body that writes (`ekip body --writes`; the starter's worker bodies are) works in a git worktree of its own, on a branch `ekip/<label>-<4 hex>` cut from the project's last commit, and commits there. Its work reaches the project when you merge the branch. The orchestrator reads the project itself. Worktrees live in the node's state folder, never in your checkout, and no more of them at once than sessions that may run; one taken back keeps any uncommitted work as a commit on its branch. `ekip habitat <agent>` names the branch. In a Rust project, each worktree builds in a folder of its own in the node's state folder, removed with the worktree: one folder shared by all would have each agent's tests run another's build; `--no-shared-target` leaves the build where cargo puts it. In a folder that is not a git repository, agents that write share the folder.
+- **Narrowing per spawn.** `spawn` takes `writes: false` for an agent that only reads, such as a reviewer: it gets no worktree even on a writing body. It takes `sealed: true` to run an agent sealed, on a body that runs sealed on this node (`ekip spawn --sealed`, `--no-writes` on the command line). A sealed agent's children are sealed too: its record says so, and the log, the tool call and the node each refuse anything else. A sealed agent that reads outside text cannot itself act on what that text says; what it writes back still carries those words to whoever reads it, an open agent included.
+- **Sealed habitats.** Each sealed session is confined by the operating system to its own folder, the kernel's calls, and the hosts its body lists. Outbound traffic goes through a proxy with a host allowlist. A model proxy can hold the credential, so that none enters the sandbox, and enforces a daily ceiling.
+- **Origin and taint.** The node stamps every event with where it came from. A session that reads untrusted outside input is tainted, and so is what it writes, until a gate or a person clears that one artifact.
+- **Holds.** An action that reaches outside is an event tagged `do:<kind>` in an outbox. Each kind is free, delayed or held for approval. A kind earns a looser hold after a clean run, on a person's yes, and loses it on one no.
+- **Gates.** A gated space admits a claim only when a declared check passes. The check runs sealed, with no network, on a copy.
+- **Self-organisation.** A starter orchestrator picks a shape per task (alone, a builder with a cold reviewer, a fan-out, sub-leads with their own spaces), passes on spawn and space grants, and reshapes as it goes. Limits and configuration changes are proposed by agents and held for a person.
+- **Views.** A terminal cockpit (`ekip up`), JSON views (`pulse`, `map`, `topology`, `sessions`, `trace`), and a local web page for held actions (`ekip surface`).
+- **Connectors.** Outside systems are separate processes that speak a small JSON protocol. One ships: GitHub pull requests through your own `gh` sign-in (`ekip/connectors/gh_pr.py`).
+- **Shared rooms.** `ekip share` gives a teammate's swarm, or any agent with a link, a room to read tasks from and send patches to. Patches land in a gated space on your side.
+
+## Build from source
+
+You need Rust, Node 22 or later with `npm` (for the ACP adapters), and at least one of Claude Code or Codex installed and signed in.
+
+```bash
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+
+ekip harness install      # the pinned ACP adapters for Claude Code and Codex
+```
+
+Open agents sign in as your own Claude Code and Codex do: no login is needed. For sealed agents, keep a credential first:
+
+```bash
+ekip login claude         # paste the token that `claude setup-token` prints; it is not shown
+ekip login codex --api-key
+```
+
+Then, in the repository you want worked on:
+
+```bash
+ekip up
+```
+
+This makes a swarm in `.ekip/` and opens the cockpit. It says once that agents run as you: they work in the repository with your files, sign-ins and connectors, and several may work in it at once. An orchestrator greets you and proposes work. Type a goal.
+
+`ekip up --sealed` makes a sealed swarm instead: it prints what agents may and may not read, agents read the repository and never write in it, each works on a copy in its own folder and hands back a diff, and a `config` outbox holds their proposed changes for you.
+
+In the terminal composer in `#main`, type `/config` to see the daily budget, harness names and defaults. These commands work without spending a model turn.
+
+| Command | Effect |
+| --- | --- |
+| `/budget` | Show the daily limit and the amount charged for closed sessions, including estimates. |
+| `/budget 15M` | Set a new daily limit immediately. Usage already charged still counts. |
+| `/model claude sonnet` | Request Sonnet as the default for the `claude` body. The `orchestrator` has its own defaults. |
+| `/effort codex high` | Request high reasoning effort for the `codex` body. Other choices are `low`, `medium` and `max`. |
+
+The default daily budget counts all reported tokens. For a cache-heavy run use
+`ekip up --budget-basis uncached` to count fresh input, cache writes and output.
+You can also select `input` (includes cache writes), `output`, or `cache-read`.
+The choice is local to this invocation of `up` or `serve`. It applies to the entire
+current day, including previous sessions. To preview it offline use
+`ekip budget --budget-basis uncached`. The signed limit and log format stay the same.
+
+`/budget` shows closed sessions. The header separately estimates open sessions.
+In total mode ACP sums context snapshots until a final total arrives. For a component
+budget the provisional estimate is the latest context size, which can overstate or
+understate the selected component. Once a session closes, a split must reconcile
+with its total before any discount applies. Incomplete splits count in full.
+With no final total the existing context estimate or 100,000 allowance still applies.
+
+These limits can overshoot. Excluding cache reads can substantially increase actual
+spending. The cost figure covers only sessions that supplied it. For a dollar
+limit use `ekip ceiling` and proxy-metered bodies. A ceiling prevents unmetered
+bodies from running. Per-body token caps stay unchanged.
+
+Model and effort changes use the starter's live configuration adapter. The cockpit confirms when the setting is saved. The harness checks support at session start. Running sessions keep their model and explicit per-agent overrides still win.
+
+With the built-in starter you can also ask in ordinary language, for example “Set the daily budget to 15M and use high effort for Codex workers.” The agent submits a configuration request. The default open starter applies it directly. A sealed starter asks for approval.
+
+When an action waits for you, the cockpit says so. `/approve <id>` lets it go and `/reject <id>` refuses it. From another terminal:
+
+```bash
+ekip holds                      # what is held, and what each action would do
+ekip answer <id> yes --as $USER
+ekip pulse                      # the swarm on one screen, as JSON
+ekip sessions                   # every session, how it ended, what it used
+ekip topology                   # who leads, who talks to whom
+```
+
+To make the swarm check its own work before anything is proposed to you, declare a check, gate a space with it, and add a held outbox:
+
+```bash
+ekip space patches --as $USER
+ekip check builds --project . -- /bin/sh ./your-check.sh
+ekip gate patches --check builds --as $USER
+ekip outbox out --kind apply=approval --as $USER
+```
+
+Every command explains itself with `--help`.
+
+## Safety, in short
+
+- Agents are open by default: they run as you and can do what you can. Holds, taint and the outbox bind sealed agents only, and a swarm whose agents are all open declares no outbox. `ekip share` and `ekip join` refuse a swarm with an open agent unless told `--allow-open-agents`.
+- Sealed agents (`--sealed`) read the project and nothing private in it, and write only in their own folder. A sealed agent spawns only sealed agents, and a configuration request from an agent cannot turn a body open: only the command line does.
+- In your checkout the node itself only reads and adds or removes worktrees: it never switches branch, stashes, resets or cleans there, and never deletes a branch with work on it. An open agent is you, though, and can do any of these.
+- Nothing a sealed agent sends leaves the machine except through an outbox kind a person declared, and each kind starts held.
+- A person's approval covers exactly what is shown: the card draws the action and everything it refers to, and the connector sends those bytes.
+- Credentials for sealed agents are kept by the node (`ekip login`, `ekip secret set`) and are never printed. An open agent is handed none: it uses your own sign-in.
+
+Known limits, stated plainly:
+
+- A credential handed to a sealed body, where the model proxy is not used, can be copied by that body inside its folder.
+- Sealed habitats are macOS only. On Linux a habitat is a plain folder and nothing is enforced.
+- Shared rooms are experimental. Real-network behavior still needs validation.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `ekip/src/` | The kernel library and the `ekip` binary |
+| `ekip/src/bin/` | `ekip-bridge` (stdio MCP to the kernel), and two test bodies |
+| `ekip/starter/` | The seeds of the built-in orchestrator and tidy (the periodic look-over), and the reference topologies |
+| `ekip/connectors/` | Connectors that ship with ekip |
+| `ekip/tests/` | Integration tests, one file per step or area |
+| `AGENTS.md`, `CLAUDE.md` | House rules for any coding agent working here: the checks, pull requests, how to write for the person |
+| `docs/ROADMAP.md` | The vision, where each thesis stands, and the order of work |
+| `docs/build-log.md` | The on-disk format, every design choice, and what each build step and review changed |
+| `CHANGELOG.md` | What changed for someone who runs ekip, by version |
+| `docs/releasing.md`, `scripts/dist.sh`, `scripts/install.sh` | How versions are numbered, how a release is built and cut, and the install script |
+
+## Developing
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+Both are expected to be clean on `main`. A change that a person or an agent would notice adds one line under "Unreleased" in `CHANGELOG.md`. Tests use temporary folders and stand-in harnesses: no model, no network, no credential. Set `EKIP_STATE` to a throwaway folder when experimenting by hand, or keys are kept in your user state folder.
+
+## Licence
+
+[Apache License 2.0](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.txt) for dependencies and icons. Release archives also include the Rust standard library notices for the build toolchain.

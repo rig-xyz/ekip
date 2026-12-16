@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Swarm surface</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <div class="ident">
+      <span class="mark" aria-hidden="true"></span>
+      <span class="swarm-name">swarm</span>
+      <span class="mono dim" id="swarm-root"></span>
+    </div>
+    <nav class="zooms" aria-label="Views">
+      <a href="#/pulse" data-zoom="pulse"><svg class="i"><use href="/icons.svg#activity"></use></svg><span>Pulse</span></a>
+      <a href="#/map" data-zoom="map"><svg class="i"><use href="/icons.svg#network"></use></svg><span>Map</span></a>
+      <a href="#/trace" data-zoom="trace"><svg class="i"><use href="/icons.svg#list-tree"></use></svg><span>Trace</span></a>
+    </nav>
+    <div class="tools">
+      <span class="live" id="live" title=""><span class="dot"></span><span id="live-text">reading</span></span>
+      <button class="icon-btn" id="theme" type="button" aria-label="Switch light or dark"><svg class="i"><use href="/icons.svg#moon"></use></svg></button>
+    </div>
+  </div>
+</header>
+<main id="main" class="main"></main>
+</body>
+</html>
