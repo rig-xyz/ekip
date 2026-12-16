@@ -13,6 +13,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+- Experimental and off by default: `--peer-notices` on `ekip serve` and `ekip up` (hidden from help) shows a running session short previews of what other agents wrote that mentions it, on the result of its next kernel call, after any person's steer and apart from it. Clean events only, in spaces it can read at that moment, at most 4 per call and 16 per session, each once. Wakes, digests and cursors in the log do not change.
 - Quitting Ekip asks active harnesses to cancel together and waits up to two seconds for final usage reports. Interrupted sessions still count as lost and missing reports still count against the budget.
 - Pulse in `ekip up`: Ctrl+L opens one full-screen view of what the swarm is doing, and Ctrl+L or Esc returns to chat with the draft, cursor, space and scroll as they were. One row at the top leads to Agents (charts of the last 15 minutes above the agent table), Topology (five gauges, contact charts, ranked contacts and directed routes) and Events (a metadata-only timeline). It reads only the spaces the chat lists, never journals or the kernel's records, keeps a bounded history, keeps settled usage apart from estimates and live context apart from context at close, and writes nothing. `c` opens Customize charts, `?` the definitions.
 - Folder watches retry failed checkpoint writes on the next scan. The factory example checks the running project before stopping its node and recovers from malformed checkpoint counts.

@@ -63,11 +63,23 @@ pub struct Options {
     /// How long a session that is to be ended (it stalled, or the day's budget is spent) has
     /// to write its journal after it is warned, in milliseconds while the machine is awake.
     pub grace_ms: u64,
+    /// Experimental, off by default: a running session is also shown, on the result of its
+    /// next tool call and after any steer, a short preview of what other agents wrote that
+    /// mentions it (`Kernel::peer_mentions`). Nothing about wakes, digests or cursors in the
+    /// log changes: the mention still reaches its next wake as it does without this.
+    pub peer_notices: bool,
 }
+
+/// With `Options::peer_notices`: at most this many previews on one result, and this many in
+/// one session. What is past either waits for the agent's next wake, as it does today.
+pub const PEER_NOTICES_PER_CALL: usize = 4;
+pub const PEER_NOTICES_PER_SESSION: usize = 16;
+/// The first line of a preview's body, at most this many bytes.
+pub const PEER_PREVIEW_MAX: usize = 240;
 
 impl Default for Options {
     fn default() -> Options {
-        Options { budget_basis: Default::default(), wake: Config::default(), habitats: None, profile: Profile::Sealed, egress: Box::new(Connect), max_agents: 64, caps: Caps::default(), models: Box::new(Forward), shared_target: true, grace_ms: 120_000 }
+        Options { budget_basis: Default::default(), wake: Config::default(), habitats: None, profile: Profile::Sealed, egress: Box::new(Connect), max_agents: 64, caps: Caps::default(), models: Box::new(Forward), shared_target: true, grace_ms: 120_000, peer_notices: false }
     }
 }
 
@@ -112,6 +124,9 @@ pub struct Reply {
     pub notice: Option<Value>,
     /// Said once, when most of what the session may spend is spent.
     pub warning: Option<Value>,
+    /// Experimental (`Options::peer_notices`): what other agents wrote that mentions it, since
+    /// its last call. Always `None` when the option is off.
+    pub peers: Option<Value>,
 }
 
 /// Something whoever runs the node should know. Also what tests read.
@@ -222,6 +237,11 @@ struct Live {
     tainted: bool,
     /// How far the session has been told what people wrote.
     steer: Cursor,
+    /// With `Options::peer_notices`: how far it has been told what peers wrote that names it,
+    /// and which mentions it already read directly. Kept here, never in the log.
+    peers: Cursor,
+    peer_reads: HashSet<String>,
+    previews: usize,
     opened_at: u64,
     /// What `Node::awake_ms` said when it opened: its cap counts from here.
     awake_at: u64,
@@ -1613,6 +1633,9 @@ impl Node {
             tainted: opened.digest.tainted,
             started_tainted: opened.digest.tainted,
             steer: opened.digest.cursor.parse()?,
+            peers: opened.digest.cursor.parse()?,
+            peer_reads: HashSet::new(),
+            previews: 0,
             opened_at: now,
             awake_at,
             cap_ms: spec.as_ref().and_then(|s| s.caps.ms).map_or(self.options.wake.session_cap_ms, |ms| ms.min(self.options.wake.session_cap_ms)),
@@ -1636,13 +1659,56 @@ impl Node {
         Ok(())
     }
 
+    /// Experimental: the previews of peers' mentions a session has not been told of, bounded
+    /// per call and per session. An event the result itself holds is not said again, and is
+    /// not said later either. A failure to look is said as nothing: the wake path is untouched.
+    fn peer_notice(&mut self, at: usize, key: &Identity, result: &Value) -> Option<Value> {
+        let live = &mut self.live[at];
+        let room = PEER_NOTICES_PER_SESSION.saturating_sub(live.previews).min(PEER_NOTICES_PER_CALL);
+        if room == 0 {
+            return None;
+        }
+        // A query may have returned more mentions than fit on this page of previews.
+        // Remember direct reads across calls. If the bounded set fills, fall back to
+        // ordinary wakes for the rest of this session rather than repeat a read.
+        let tag = crate::lens::mention(&key.id());
+        let reads = result["events"].as_array().into_iter().flatten().chain(result.get("event"));
+        for found in reads {
+            let event = &found["event"];
+            let Some(id) = event["id"].as_str() else { continue };
+            if event["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == tag.as_str())) {
+                if live.peer_reads.len() >= tools::QUERY_MAX {
+                    live.previews = PEER_NOTICES_PER_SESSION;
+                    return None;
+                }
+                live.peer_reads.insert(id.to_owned());
+            }
+        }
+        let (found, next) = self.k.peer_mentions(key, &live.peers, room).ok()?;
+        live.peers = next;
+        let mut events = Vec::new();
+        for shown in found {
+            if live.peer_reads.remove(&shown.id) {
+                continue;
+            }
+            live.previews += 1;
+            let line = shown.body.as_deref().map(crate::lens::first_line).or_else(|| shown.large.as_ref().map(|l| l.line.clone())).unwrap_or_default();
+            let mut end = line.len().min(PEER_PREVIEW_MAX);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            events.push(json!({ "id": shown.id, "by": shown.by, "label": shown.label, "in": shown.space, "origin": shown.origin, "line": &line[..end] }));
+        }
+        (!events.is_empty()).then(|| json!({ "notice": prompt::PEERS, "events": events }))
+    }
+
     /// One tool call. The token says which session is calling, and with that which agent:
     /// nothing in the arguments can. A token that is not of an open session is refused. If a
     /// person wrote into a space the agent reads since its last call, the reply says so.
     pub fn call(&mut self, token: &str, tool: &str, args: Value) -> Reply {
         let hashed = token_hash(token);
         let Some(at) = self.live.iter().position(|l| l.token == hashed) else {
-            return Reply { ok: false, value: json!({ "error": "this token is not of an open session" }), notice: None, warning: None };
+            return Reply { ok: false, value: json!({ "error": "this token is not of an open session" }), notice: None, warning: None, peers: None };
         };
         // A key can become a person's while its session runs: a person names it one. What the
         // session wrote from then on would be stamped as a person's, so there is no then on.
@@ -1656,14 +1722,14 @@ impl Node {
                 let why = "its spawn was undone";
                 let ended = stopped(&mut live, why.to_string());
                 let _ = self.close(live, How::Capped, ended);
-                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None };
+                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None, peers: None };
             }
             _ => {
                 let mut live = self.live.remove(at);
                 let why = "its key is a person's, and a person is never run as an agent";
                 let ended = stopped(&mut live, why.to_string());
                 let _ = self.close(live, How::Capped, ended);
-                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None };
+                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None, peers: None };
             }
         }
         if tool == "spawn" {
@@ -1673,7 +1739,7 @@ impl Node {
         // A credential handed to this session does not go into the log, in a body, a tag, a
         // seed or anywhere else a call can carry it. A safety net, not a wall: see `guard.rs`.
         if guard::holds(&args, &self.live[at].handed) {
-            return Reply { ok: false, value: json!({ "error": "refused: this holds a credential that was handed to this session, and no credential goes into the log", "refused": true }), notice: None, warning: None };
+            return Reply { ok: false, value: json!({ "error": "refused: this holds a credential that was handed to this session, and no credential goes into the log", "refused": true }), notice: None, warning: None, peers: None };
         }
         let asked_timer = args.get("timer").and_then(Value::as_u64);
         let (key, was_tainted, cursor) = (self.live[at].key.clone(), self.live[at].tainted, self.live[at].steer.clone());
@@ -1718,8 +1784,8 @@ impl Node {
         }
         let tainted = session.tainted();
         let mut reply = match outcome {
-            Ok(value) => Reply { ok: true, value, notice: None, warning: None },
-            Err(e) => Reply { ok: false, value: json!({ "error": e.to_string(), "refused": held || wrapping_up || shaped || flooding || matches!(e, Error::Refused(_)) }), notice: None, warning: None },
+            Ok(value) => Reply { ok: true, value, notice: None, warning: None, peers: None },
+            Err(e) => Reply { ok: false, value: json!({ "error": e.to_string(), "refused": held || wrapping_up || shaped || flooding || matches!(e, Error::Refused(_)) }), notice: None, warning: None, peers: None },
         };
         // a timer under the node's floor is kept as written and fires at the floor: say so
         let floor = self.options.wake.timer_floor_ms;
@@ -1735,6 +1801,9 @@ impl Node {
             if !steers.is_empty() {
                 reply.notice = Some(json!({ "notice": prompt::STEER, "events": steers }));
             }
+        }
+        if self.options.peer_notices {
+            reply.peers = self.peer_notice(at, &key, &reply.value);
         }
         // most of what the session may spend is spent: by the clock its cap is held to, or by
         // the body's own count

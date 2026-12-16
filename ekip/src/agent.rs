@@ -1731,6 +1731,31 @@ impl Kernel {
         })
     }
 
+    /// Experimental, off unless the node is told (`Options::peer_notices`): what other agents
+    /// wrote that names a running key, past a cursor, at most `limit` of them. Asked as the
+    /// key, of the spaces it can read at this moment, excluding undone events. Only clean events: a preview of outside content would carry it into a
+    /// clean session, so such a mention waits for the agent's next wake as it does today. A
+    /// person's post is a steer and is left to `steers`; the key's own posts are not news.
+    pub fn peer_mentions(&self, key: &Identity, cursor: &Cursor, limit: usize) -> Result<(Vec<Shown>, Cursor)> {
+        self.tx(|| {
+            let spaces: Vec<String> = self.reach(&key.id())?.into_iter().filter(|r| r.read).map(|r| r.id).collect();
+            if spaces.is_empty() || limit == 0 {
+                return Ok((Vec::new(), cursor.clone()));
+            }
+            let me = key.id();
+            let filter = Filter { spaces, tags: vec![lens::mention(&me)], tainted: Some(false), ..Filter::default() };
+            let (found, next) = self.session(key.clone()).query(&filter, cursor, limit)?;
+            let mut peers = Vec::new();
+            let mut agent = self.conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM agents a JOIN proofs p ON p.agent = a.id AND p.by = a.key WHERE a.key = ?1)")?;
+            for f in found {
+                if f.origin != Origin::Person && f.event.by != me && agent.query_row([&f.event.by], |row| row.get::<_, bool>(0))? {
+                    peers.push(self.show(&f)?);
+                }
+            }
+            Ok((peers, next))
+        })
+    }
+
     /// Step 6i: emergent communication and delegation topology of the live swarm, built strictly
     /// from kernel-observed envelopes (agents, grants, non-journal spaces, and `@<key>` mention
     /// edges). Zero untrusted bodies are read, so calling this never taints.

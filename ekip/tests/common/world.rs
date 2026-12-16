@@ -55,11 +55,13 @@ pub struct Tuning {
     pub rest_ms: u64,
     pub max_agents: usize,
     pub mentions: usize,
+    /// The experimental previews of peers' mentions on a running session's next result.
+    pub peer_notices: bool,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { timer_floor_ms: 0, rest_ms: 0, max_agents: 16, mentions: 20 }
+        Tuning { timer_floor_ms: 0, rest_ms: 0, max_agents: 16, mentions: 20, peer_notices: false }
     }
 }
 
@@ -109,7 +111,7 @@ pub fn try_node_on(dir: &std::path::Path, time: &Arc<AtomicU64>, stage: &Stage, 
     let bodies: BTreeMap<String, Box<dyn BodyTrait>> = BTreeMap::from([("stand-in".to_string(), Box::new(stage.clone()) as Box<dyn BodyTrait>)]);
     let t = stage.1.lock().unwrap().tuning;
     let wake = Config { window_ms: WINDOW, jitter_ms: JITTER, max_running: 8, session_cap_ms: 60_000, timer_floor_ms: t.timer_floor_ms, rest_ms: t.rest_ms, person_slots: 0 };
-    let options = Options { wake, habitats: Some(dir.join("habitats")), max_agents: t.max_agents, caps: kernel::lens::Caps { mentions: t.mentions }, profile: kernel::body::Profile::Plain, ..Options::default() };
+    let options = Options { wake, habitats: Some(dir.join("habitats")), max_agents: t.max_agents, caps: kernel::lens::Caps { mentions: t.mentions }, profile: kernel::body::Profile::Plain, peer_notices: t.peer_notices, ..Options::default() };
     let tokens = stage.1.lock().unwrap().tokens.get_or_insert_with(Tokens::default).clone();
     Node::new(k, Arc::new(move || clock.load(Ordering::SeqCst)), options, bodies, "http://127.0.0.1:0/mcp".into(), tokens)
 }
