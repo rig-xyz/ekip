@@ -82,7 +82,7 @@ impl Running for Known {
         self.0.clone()
     }
     fn stop(&mut self) {
-        self.0 = Some(Ended { ok: false, detail: "stopped".into(), usage: BTreeMap::from([("turns".to_string(), 7u64)]), capped: true, trace: Some(json!({ "updates": ["half a session"] })), observed: None, said: None });
+        self.0 = Some(Ended { ok: false, detail: "stopped".into(), usage: BTreeMap::from([("turns".to_string(), 7u64)]), capped: true, trace: Some(json!({ "updates": ["half a session"] })), observed: None, said: None, signed_out: false });
     }
     fn spent(&self) -> Option<(u64, u64)> {
         Some((7, 100))

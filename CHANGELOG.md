@@ -14,6 +14,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 ## [Unreleased]
 
 - Expanded the README with a real run, team workflows and the limits of sealed sessions.
+- An open harness that keeps its own sign-in is no longer reported as signed out because ekip keeps no credential for it: `inspect` says `logged_in: null` and `login: "unknown"`, and says `false`, with what to run in `fix`, only when a session here found the harness signed out or a sealed body needs a secret that is not kept. The health check warns only then.
 
 ## [0.1.0] - 2026-12-16
 

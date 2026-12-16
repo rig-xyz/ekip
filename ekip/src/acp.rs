@@ -73,6 +73,13 @@ enum Failure {
     Outside,
 }
 
+impl Failure {
+    /// -32000 is the protocol's "authentication required": the harness is not signed in.
+    fn signed_out(&self) -> bool {
+        matches!(self, Failure::Rpc { code: -32000, .. })
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -118,6 +125,8 @@ struct Seen {
     said: String,
     /// A tool was called since: the next text starts `said` again.
     said_before: bool,
+    /// The harness answered a request with the protocol's "authentication required".
+    signed_out: bool,
 }
 
 /// A number a harness reported, as a record can hold it: whole, and at most 2^53 − 1.
@@ -703,7 +712,10 @@ const NO_HTTP: &str = "the harness does not take an MCP server over HTTP, and it
 /// cap of its own ended it, a line for whoever runs the node, and the harness's stop reason.
 fn drive(shared: &Shared, text: String, cwd: String, servers: Servers) -> (bool, bool, String, Option<String>) {
     let start = Duration::from_millis(shared.spec.caps.start_ms.unwrap_or(START_MS));
-    let fail = |step: &str, why: Failure| (false, matches!(why, Failure::Stopped(_)), format!("{step}: {why}"), None);
+    let fail = |step: &str, why: Failure| {
+        lock(&shared.seen).signed_out |= why.signed_out();
+        (false, matches!(why, Failure::Stopped(_)), format!("{step}: {why}"), None)
+    };
     let init = json!({ "protocolVersion": 1, "clientInfo": { "name": NAME, "version": env!("CARGO_PKG_VERSION") }, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } });
     let hello = match shared.request("initialize", init, start) {
         Ok(hello) => hello,
@@ -780,7 +792,10 @@ fn drive(shared: &Shared, text: String, cwd: String, servers: Servers) -> (bool,
                 _ => (false, true, why.to_string(), Some("cancelled".to_string())),
             }
         }
-        Err(why) => (false, false, format!("session/prompt: {why}"), None),
+        Err(why) => {
+            lock(&shared.seen).signed_out |= why.signed_out();
+            (false, false, format!("session/prompt: {why}"), None)
+        }
     };
     if hello["agentCapabilities"]["sessionCapabilities"]["close"].is_object() && !shared.wire.closed.load(Ordering::SeqCst) {
         let _ = shared.wire.ask("session/close", json!({ "sessionId": session })).recv_timeout(Duration::from_secs(2));
@@ -1066,7 +1081,7 @@ fn finish(shared: &Shared, ok: bool, capped: bool, detail: String, stop: Option<
         let seen = lock(&shared.seen);
         let usage = seen.usage(shared.started.elapsed().as_millis() as u64);
         let said = Some(seen.said.clone()).filter(|said| !said.trim().is_empty());
-        *ended = Some(Ended { ok, detail, usage, capped, trace: Some(seen.reported(stop)), observed: Some(seen.observed()), said });
+        *ended = Some(Ended { ok, detail, usage, capped, trace: Some(seen.reported(stop)), observed: Some(seen.observed()), said, signed_out: seen.signed_out });
     }
 }
 

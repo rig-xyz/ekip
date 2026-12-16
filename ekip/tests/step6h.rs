@@ -516,3 +516,21 @@ fn tainted_spawners_model_and_effort_are_hidden_from_inspect_and_topology() {
     let from_topo = snap["topology"]["agents"].as_array().unwrap().iter().find(|a| a["key"] == child_key).unwrap();
     assert!(from_topo["label"].is_null() && from_topo["model"].is_null() && from_topo["effort"].is_null(), "tainted spawn fields leaked in inspect(topology): {from_topo}");
 }
+
+/// An open harness signs in as its own program does, which ekip does not see: with no
+/// credential kept in the vault, `inspect` says it does not know, and not that it is signed out.
+#[test]
+fn inspect_says_a_harness_with_no_credential_kept_is_unknown_and_not_signed_out() {
+    let mut w = world("6h-inspect-sign-in");
+    let orch = w.spawn("orch", "inspect the swarm");
+    w.advance(SETTLE);
+    let shot = w.last(&orch);
+    let full = w.ok(&shot, "inspect", json!({ "scope": "harnesses" }));
+    for id in ["claude", "codex", "agy"] {
+        let row = full["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == id).unwrap_or_else(|| panic!("no {id} in {full}"));
+        assert_eq!(row["logged_in"], Value::Null, "{row}");
+        assert_eq!(row["login"], "unknown", "{row}");
+        assert!(row.get("fix").is_none(), "{row}");
+    }
+    w.end(&shot);
+}

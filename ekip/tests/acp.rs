@@ -261,3 +261,63 @@ fn a_session_that_ran_a_tool_before_it_failed_is_taken_as_having_read_its_digest
     assert!(prompt.contains("try again") && !prompt.contains("publish the report"), "{prompt}");
     assert!(!prompt.contains("before you repeat anything"), "{prompt}");
 }
+
+/// What `inspect` says of one built-in harness's sign-in.
+fn harness_row(b: &Bench, id: &'static str) -> Value {
+    // after a tick: the node reads `bodies.json` again as it goes
+    let all = b.serving.ask(|node| node.tick().map(|_| node.inspect(Some("harnesses"))).unwrap());
+    all["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == id).cloned().unwrap_or_else(|| panic!("no {id} in {all}"))
+}
+
+/// A harness keeps its own sign-in: no credential kept by ekip does not make it signed out.
+/// It is unknown until a session finds it signed out; then it is, with what to run, until a
+/// session of the same kind gets through.
+#[test]
+fn a_harness_with_no_credential_kept_is_unknown_until_a_session_finds_it_signed_out() {
+    let b = one("acp-sign-in", Spec { harness: Some(Harness::Claude), ..fake("unsigned") });
+    let before = harness_row(&b, "claude");
+    assert_eq!((before["logged_in"].clone(), before["login"].clone()), (Value::Null, json!("unknown")), "{before}");
+    assert!(before.get("fix").is_none(), "{before}");
+
+    b.spawn("una", "fake", "");
+    b.run(1);
+    assert_eq!(b.sessions().pop().unwrap().how, Some(How::Failed));
+    let after = harness_row(&b, "claude");
+    assert_eq!((after["logged_in"].clone(), after["login"].clone()), (json!(false), json!("signed_out")), "{after}");
+    assert!(after["fix"].as_str().unwrap().contains("`ekip login claude`"), "{after}");
+    // and only claude: the others are not touched by it
+    assert_eq!(harness_row(&b, "codex")["login"], "unknown");
+
+    // the harness is signed in again: a session of the same kind that runs takes it back
+    kernel::body::set_bodies(&b.cli.store, &BTreeMap::from([("fake".to_string(), Spec { harness: Some(Harness::Claude), ..fake("worker") })])).unwrap();
+    b.spawn("wes", "fake", "");
+    b.run(2);
+    let again = harness_row(&b, "claude");
+    assert_eq!((again["logged_in"].clone(), again["login"].clone()), (Value::Null, json!("unknown")), "{again} {:?}", closed(&b));
+}
+
+/// A sealed body whose entry names a secret that is not kept cannot sign in, whatever the
+/// harness's own program says: that is said, with the command that keeps one.
+#[test]
+fn a_sealed_body_that_needs_a_secret_not_kept_says_which_and_what_to_run() {
+    let codex = Spec { harness: Some(Harness::Codex), secret_env: BTreeMap::from([("OPENAI_API_KEY".to_string(), "openai".to_string())]), ..fake("worker") };
+    let b = one("acp-sign-in-missing", codex);
+    let row = harness_row(&b, "codex");
+    assert_eq!((row["logged_in"].clone(), row["login"].clone()), (json!(false), json!("missing")), "{row}");
+    let fix = row["fix"].as_str().unwrap();
+    assert!(fix.contains("\"fake\"") && fix.contains("\"openai\"") && fix.contains("`ekip login codex --api-key`"), "{row}");
+    assert_eq!(harness_row(&b, "claude")["logged_in"], Value::Null);
+}
+
+/// An open session signs in as the harness's own program: when it is found signed out, what to
+/// do is to sign that program in, not to keep a credential with ekip.
+#[test]
+fn an_open_session_found_signed_out_says_to_sign_the_harness_in_itself() {
+    let b = bench("acp-sign-in-open", Profile::Open, &BTreeMap::from([("fake".to_string(), Spec { harness: Some(Harness::Claude), ..fake("unsigned") })]));
+    b.spawn("ona", "fake", "");
+    b.run(1);
+    let row = harness_row(&b, "claude");
+    assert_eq!((row["logged_in"].clone(), row["login"].clone()), (json!(false), json!("signed_out")), "{row} {:?}", closed(&b));
+    let fix = row["fix"].as_str().unwrap();
+    assert!(fix.contains("open session") && fix.contains("the claude program itself") && !fix.contains("ekip login"), "{row}");
+}

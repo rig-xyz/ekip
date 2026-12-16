@@ -5,7 +5,7 @@
 //! `call` runs one tool call of one session. The clock is handed in, so a test can hold it.
 
 use crate::agent::{Agent, How};
-use crate::body::{self, Body, Folder, Habitat, Opening, Profile, Running, Spec};
+use crate::body::{self, Body, Folder, Habitat, Harness, Opening, Profile, Running, Spec};
 use crate::event::{hex, Identity};
 use crate::kernel::{Cursor, Kernel};
 use crate::lens::Caps;
@@ -17,7 +17,7 @@ use crate::wake::{self, Config, Trigger, Waiting};
 use crate::worktree::Worktrees;
 use crate::{guard, inside, prompt, tools, Error, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -260,6 +260,8 @@ struct Live {
     /// Step 6d: how many events it has written. A script's session writes at most
     /// `SCRIPT_EMITS_MAX`.
     emits: usize,
+    /// The harness its entry names, and whether it runs open: whose sign-in it uses.
+    sign_in: Option<(Harness, bool)>,
 }
 
 /// An agent this node can run, as last read from the log: what should wake it, and when its
@@ -293,6 +295,11 @@ pub struct Node {
     /// Agents whose body failed to open: how many times in a row, and when to try again.
     /// An agent the node could not open: how many tries in a row, when it tries again, and why.
     held: HashMap<String, (u32, u64, String)>,
+    /// Harnesses whose last session here, open or sealed, failed because the harness was
+    /// not signed in: by harness and whether the session ran open. A later
+    /// session of the same kind that gets through takes it away. Kept for `inspect`, not in
+    /// the log, and so forgotten when the node restarts.
+    signed_out: BTreeSet<(Harness, bool)>,
     /// The keys of the agents this node runs, by identity. Only ever read from the folder of
     /// agent keys: a person's key is in another folder and is never loaded here.
     keys: HashMap<String, Identity>,
@@ -497,6 +504,7 @@ impl Node {
             live: Vec::new(),
             due: HashMap::new(),
             held: HashMap::new(),
+            signed_out: BTreeSet::new(),
             keys: HashMap::new(),
             looked: None,
             reported: HashSet::new(),
@@ -1277,6 +1285,16 @@ impl Node {
                 let _ = self.k.send_last_words(&live.agent, key, &live.wake, &said, live.tainted);
             }
         }
+        // what `inspect` says of the harness's sign-in: a session that was told it is not
+        // signed in says so, and one of the same kind that ran a turn takes it back. Not the
+        // harness's own words, which are not the kernel's to show
+        if let Some(kind) = live.sign_in {
+            if ended.signed_out {
+                self.signed_out.insert(kind);
+            } else if how == How::Ended || ended.usage.get("turns").is_some_and(|&turns| turns > 0) {
+                self.signed_out.remove(&kind);
+            }
+        }
         self.notes.push(Note::Closed { agent: live.agent.key.clone(), wake: live.wake.clone(), how, detail });
         let unarmed = self.k.live_subs(&live.agent.key)?.is_empty();
         if unarmed {
@@ -1519,6 +1537,7 @@ impl Node {
             armed: false,
             model: metered.map(|m| m.lease),
             sealed: habitat.profile() == Profile::Sealed,
+            sign_in: spec.as_ref().and_then(|s| s.harness).filter(|_| !is_script).map(|h| (h, open)),
             emits: 0,
         });
         Ok(())
@@ -1648,6 +1667,60 @@ impl Node {
         reply
     }
 
+    /// What `inspect` says of a harness's sign-in: `logged_in`, a word for it and what to do.
+    /// An open session signs in as the harness's own program does, which ekip does not see:
+    /// a credential missing from the vault does not make it signed out. Only what was seen
+    /// says so: a session here that the harness told it is not signed in, or a sealed body
+    /// whose entry names a secret that is not kept. Then `logged_in` is false and the words
+    /// say what to run. A credential kept says true; anything else is unknown, and null.
+    fn sign_in_of(&self, harness: Harness, kept: bool, has_secret: &dyn Fn(&str) -> bool) -> (Value, &'static str, Vec<String>) {
+        let id = match harness {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Agy => "agy",
+        };
+        let login = |secret: &str| match secret {
+            "claude" => format!("`{} login claude`", crate::NAME),
+            "openai" => format!("`{} login codex --api-key`", crate::NAME),
+            "codex" => format!("`{} login codex --codex-main-sign-in`", crate::NAME),
+            "gemini" => format!("`{} login agy --api-key`", crate::NAME),
+            other => format!("`{} secret set {other}`", crate::NAME),
+        };
+        let mut fix = Vec::new();
+        if self.signed_out.contains(&(harness, true)) {
+            fix.push(format!("an open session found {id} signed out: sign in with the {id} program itself, as you usually do, and wake the agent again"));
+        }
+        if self.signed_out.contains(&(harness, false)) {
+            let secret = match harness {
+                Harness::Claude => "claude",
+                Harness::Codex => "openai",
+                Harness::Agy => "gemini",
+            };
+            fix.push(format!("a sealed session found {id} signed out: keep a fresh credential with {}", login(secret)));
+        }
+        let signed_out = !fix.is_empty();
+        for (name, spec) in &self.filed {
+            if spec.harness != Some(harness) || self.bodies.contains_key(name) || !self.runs_sealed(name) {
+                continue;
+            }
+            let needs: BTreeSet<&String> = spec.secret_env.values().chain(spec.secret_files.values()).chain(spec.metered.iter().map(|route| &route.secret)).collect();
+            for secret in needs.into_iter().filter(|secret| !has_secret(secret)) {
+                fix.push(format!("the sealed body \"{name}\" needs the secret \"{secret}\", and none is kept: {}", login(secret)));
+            }
+        }
+        match (signed_out, fix.is_empty(), kept) {
+            (true, ..) => (json!(false), "signed_out", fix),
+            (false, false, _) => (json!(false), "missing", fix),
+            (.., true) => (json!(true), "kept", fix),
+            _ => (Value::Null, "unknown", fix),
+        }
+    }
+
+    /// Read-only snapshot of the swarm, as the `inspect` tool gives it.
+    pub fn inspect(&self, scope: Option<&str>) -> Value {
+        self.inspect_state(scope)
+    }
+
     /// Step 6h: read-only, kernel-observed snapshot of the swarm's live health and configuration.
     /// Exposes zero secrets and zero untrusted event bodies so calling `inspect` never taints.
     fn inspect_state(&self, scope: Option<&str>) -> Value {
@@ -1689,13 +1762,21 @@ impl Node {
                 std::env::var_os("PATH")
                     .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
             };
-            let vault = crate::store::Vault::of_machine().ok();
-            let has_secret = |s: &str| vault.as_ref().and_then(|v| v.load(s).ok().flatten()).is_some();
+            // as a session finds them: this swarm's own vault, then the machine's
+            let has_secret = |s: &str| self.k.store.load_secret(s).is_ok();
             let mut harnesses = vec![
-                json!({ "id": "claude", "kind": "builtin", "installed": on_path("claude"), "logged_in": has_secret("claude") }),
-                json!({ "id": "codex", "kind": "builtin", "installed": on_path("codex"), "logged_in": has_secret("openai") || has_secret("codex"), "auth_mode": if has_secret("openai") { "api_key" } else if has_secret("codex") { "main_sign_in" } else { "none" } }),
-                json!({ "id": "agy", "kind": "builtin", "installed": on_path("agy"), "logged_in": has_secret("gemini") }),
+                json!({ "id": "claude", "kind": "builtin", "installed": on_path("claude") }),
+                json!({ "id": "codex", "kind": "builtin", "installed": on_path("codex"), "auth_mode": if has_secret("openai") { "api_key" } else if has_secret("codex") { "main_sign_in" } else { "none" } }),
+                json!({ "id": "agy", "kind": "builtin", "installed": on_path("agy") }),
             ];
+            for (row, harness, kept) in [(0, Harness::Claude, has_secret("claude")), (1, Harness::Codex, has_secret("openai") || has_secret("codex")), (2, Harness::Agy, has_secret("gemini"))] {
+                let (logged_in, login, fix) = self.sign_in_of(harness, kept, &has_secret);
+                harnesses[row]["logged_in"] = logged_in;
+                harnesses[row]["login"] = json!(login);
+                if !fix.is_empty() {
+                    harnesses[row]["fix"] = json!(fix.join("; "));
+                }
+            }
             let tools_dir = std::env::var_os(format!("{}_TOOLS", crate::NAME.to_uppercase()))
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
