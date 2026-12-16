@@ -73,3 +73,34 @@ class Guard(unittest.TestCase):
     def test_unapproved_blob(self):
         self.commit('x\x00y')
         self.guard(bad=b'binary content')
+
+
+class Archive(unittest.TestCase):
+    def test_metadata(self):
+        import tarfile
+        import pack_release
+        import release_guard
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'sample'
+            folder.mkdir()
+            binary = folder / 'ekip'
+            binary.write_bytes(b'hello')
+            binary.chmod(0o755)
+            pack_release.pack(folder)
+            dest = folder.with_suffix('.tar.gz')
+            before = dest.read_bytes()
+            os.utime(binary, (50, 50))
+            pack_release.pack(folder)
+            self.assertEqual(before, dest.read_bytes())
+            with tarfile.open(dest) as tar:
+                member = tar.getmember('sample/ekip')
+                release_guard.header(member)
+                self.assertEqual(member.mode, 0o755)
+                self.assertEqual(tar.extractfile(member).read(), b'hello')
+                member.uname = 'builder'
+                with self.assertRaises(ValueError):
+                    release_guard.header(member)
+                member.uname = ''
+                member.pax_headers['LIBARCHIVE.xattr.test'] = 'unknown'
+                with self.assertRaises(ValueError):
+                    release_guard.header(member)

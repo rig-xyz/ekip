@@ -142,6 +142,7 @@ can be bypassed. Review changes before pushing as CI runs after upload.
 
 After building all four targets and running `scripts/dist.sh sums`, run
 `python3 -I -B scripts/release_guard.py --dist dist`. It checks package contents,
-embedded path patterns, checksums and notice files. Check the notice inventory
+embedded path patterns, archive metadata, checksums and notice files.
+Packaging requires Python 3.9 or later and omits host names, timestamps and extended attributes. Check the notice inventory
 again if dependencies, toolchains, targets or bundled assets change.
 Review the release notes, installer and CI logs before publishing.

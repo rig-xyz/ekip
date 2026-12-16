@@ -90,6 +90,11 @@ def metadata(obj, oid, fields):
               oid[:10] + ' expected GitHub noreply identity')
 
 
+def header(member):
+    check(not (member.uname or member.gname or member.uid or member.gid or member.pax_headers
+               or member.mtime), 'host metadata in package')
+
+
 def package(path):
     folder = path.name.removesuffix('.tar.gz')
     docs = {'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'README.md', 'CHANGELOG.md', 'connectors/gh_pr.py'}
@@ -98,6 +103,7 @@ def package(path):
     seen = set()
     with tarfile.open(path, 'r:gz') as tar:
         for member in tar:
+            header(member)
             if member.isdir() and member.name in (folder, folder + '/connectors'):
                 continue
             name = member.name.removeprefix(folder + '/')
