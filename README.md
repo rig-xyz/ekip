@@ -47,7 +47,7 @@ Try an assignment with a result you can verify.
 
 > Find one operation that gets slower as this project grows. Measure it. Bring in another agent if a competing explanation would change the fix. Leave the before and after timings and a patch I can review.
 
-Use Ctrl-B for your brief, Ctrl-T for the team, Ctrl-W for branches and `/budget` for reported usage. Ctrl-C exits. Run `ekip up` again in the same folder to return.
+Use Ctrl-L for Pulse (who is working, who is in contact, and the evidence behind it), Ctrl-B for your brief, Ctrl-T for the team, Ctrl-W for branches and `/budget` for reported usage. Ctrl-C exits. Run `ekip up` again in the same folder to return.
 
 OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) before sharing work or connecting other tools.
 

@@ -4576,6 +4576,45 @@ was shown only the first. No record changes and no rule of waking changes.
   is armed at all is what `inspect` already shows.
 - **Asking writes nothing**, and a wake is decided where it was before.
 
+## Pulse in the terminal
+
+Pulse answers what the swarm is doing now, who is in contact, and what evidence supports that
+picture, inside `ekip up`. No record changes, nothing is collected that the log and the node's
+`live.json` do not already hold, and Pulse writes nothing: no event, no acknowledgement.
+
+- **One view, one row.** Ctrl+L opens Pulse over the whole terminal and closes it from
+  anywhere. The top row leads to Agents, Topology and Events (1, 2, 3, Tab; a click on the row
+  does the same); Agents is first. At most one transient surface, drawn in place of the table:
+  details (Enter), help (`?`) or Customize charts (`c`, session-local). Esc closes it, then
+  returns to chat. While Pulse is open every key, click, scroll and paste is its own: the
+  composer's draft, cursor, space and scroll are left as they were, and the unread count of
+  `#main` keeps counting.
+- **What it reads.** The spaces the chat lists, with the terminal's reader, a cursor per space,
+  up to 2,000 events per poll plus a one-event probe per remaining space: never the kernel's records or an agent's journal. A space the
+  reader is refused, or that is no longer listed, takes what came from it out of every figure;
+  read again later, it is read from the start. Sessions come from the close records the
+  snapshot already reads, and live readings from `live.json`, sampling history every five seconds. Live counters refresh on every poll.
+- **Bounded.** 20,000 directed mentions, 2,000 events, 50,000 ids for de-duplication, 5,000
+  sessions and the samples of one horizon. Past a cap the oldest are dropped in chunks and the
+  history says it is trimmed; it says when it starts, and when live readings began.
+- **A contact** is an event by an agent of the swarm that mentions another agent. People, the
+  node, self mentions and strangers do not count. Events matching the automatic session-end
+  notice (fixed prefix, sole tag naming the spawner and no references) stay in Events but
+  form no contact. An identical manual post is indistinguishable. A contact means one agent
+  addressed another, not proof of delivery. Linked = agents with a peer over all agents.
+  Two-way = pairs that mentioned each other both ways over connected pairs. Centralization =
+  the sum of each agent's gap to the largest degree over (N-1)(N-2), for N ≥ 3 and at least
+  one link. Hub share = directed mentions touching the busiest endpoint. Paths retained =
+  among connected pairs without the hub as an endpoint, those still connected once the hub is
+  removed, counted from component sizes. A figure without a denominator is a dash.
+- **Usage and context.** Settled usage is what close records reported, on the node's budget
+  basis. Context estimates and open-session estimates are shown apart and never added to it;
+  a close that reported nothing is a `?`, not a zero. Context now (live) and context at close
+  are separate columns and charts. A tool name is shown only when the chat shows tool names
+  (Ctrl+O); no event's text, command, argument or path is ever drawn.
+- **Cost.** Drawing reads nothing from disk. Graph figures are recomputed only when the graph
+  changed; chart columns at most once a second per width.
+
 ## Not here yet
 
 Energy and the out-of-energy refusal, `watch`, model verifiers, the connector gateway for a person's MCP servers,

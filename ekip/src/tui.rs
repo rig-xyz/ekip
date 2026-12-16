@@ -12,6 +12,7 @@
 
 mod settings;
 mod details;
+mod pulse;
 
 use crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::execute;
@@ -384,6 +385,8 @@ struct Pane {
 
 #[derive(Clone)]
 struct SpaceRow {
+    /// The space's id, for Pulse's reads; empty in tests that need none.
+    id: String,
     name: String,
     badge: String,
     count: usize,
@@ -402,6 +405,32 @@ struct Snapshot {
     budget_basis: kernel::usage::Basis,
     tokens_used: u64,
     tokens_budget: Option<u64>,
+    /// Pulse: open sessions and those closed inside its horizon, already reduced to what the
+    /// charts need. Usage is the close record's, never an estimate.
+    pulse_sessions: Vec<pulse::model::SessionMark>,
+    /// Pulse: context used and window at each agent's last close that reported both.
+    last_ctx: HashMap<String, (u64, u64)>,
+}
+
+impl Snapshot {
+    /// Nothing at all: for drawing Pulse's surfaces that need no agents.
+    fn empty_for_pulse() -> Snapshot {
+        Snapshot {
+            trees: HashMap::new(),
+            folder_name: String::new(),
+            live: Vec::new(),
+            live_names: Vec::new(),
+            threads: Vec::new(),
+            holds: Vec::new(),
+            spaces: Vec::new(),
+            bodies: Vec::new(),
+            budget_basis: Basis::default(),
+            tokens_used: 0,
+            tokens_budget: None,
+            pulse_sessions: Vec::new(),
+            last_ctx: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -456,6 +485,9 @@ struct App {
     notify_mode: NotifyMode,
     /// New replies or blocking alerts in `#main` while unfocused or viewing another space.
     unread_main: usize,
+    /// Pulse: the full-screen view Ctrl+L enters. The chat's draft, cursor, space and scroll
+    /// are left as they were while it is open.
+    pulse: pulse::PulseView,
 }
 
 impl App {
@@ -470,12 +502,12 @@ impl App {
         self.status_flash = Some((msg.into(), Instant::now()));
     }
     fn mark_main_unread(&mut self) {
-        if self.panel.is_some() || !self.focused || self.active_space != prompt::FIRST_SPACE {
+        if self.panel.is_some() || self.pulse.open || !self.focused || self.active_space != prompt::FIRST_SPACE {
             self.unread_main = self.unread_main.saturating_add(1);
         }
     }
     fn clear_unread_if_viewing_main(&mut self) {
-        if self.panel.is_none() && self.focused && self.active_space == prompt::FIRST_SPACE {
+        if self.panel.is_none() && !self.pulse.open && self.focused && self.active_space == prompt::FIRST_SPACE {
             self.unread_main = 0;
         }
     }
@@ -746,7 +778,7 @@ pub fn run(folder: &Path, person: Option<&str>, server_url: &str, notes: std::sy
         read: HashSet::new(),
         focused: true,
         notify_mode: NotifyMode::Unfocused,
-        unread_main: 0,
+        unread_main: 0, pulse: Default::default(),
     };
     let mut notifier = Notifier::detect();
     let notify_title = format!("{NAME} · {folder_name}");
@@ -895,6 +927,9 @@ pub fn run(folder: &Path, person: Option<&str>, server_url: &str, notes: std::sy
                     }
                     app.snap = new_snap;
                 }
+                // Pulse reads what is new in the spaces it may show, whether or not it is open,
+                // so its history starts with the terminal and not with the first Ctrl+L
+                app.pulse.poll(&reader, &who, &app.snap, kernel::kernel::wall_clock());
 
                 // Refresh live mention wake markers on `#main` items until their targets wake past them.
                 refresh_main_mentions(&k, &who, &mut app.main_feed);
@@ -936,7 +971,7 @@ pub fn run(folder: &Path, person: Option<&str>, server_url: &str, notes: std::sy
                     handle_mouse(&k, &reader, person, me_key.as_deref(), &mut app, m);
                 }
                 // a paste is one edit at the cursor, line breaks kept, and never sends
-                TermEvent::Paste(text) if app.panel.is_none() => {
+                TermEvent::Paste(text) if app.panel.is_none() && !app.pulse.open => {
                     app.focused = true;
                     app.clear_unread_if_viewing_main();
                     app.paste(&text);
@@ -1185,6 +1220,13 @@ fn answer_hold(k: &Kernel, person: Option<&str>, app: &mut App, arg: &str, say: 
 }
 
 fn handle_mouse(k: &Kernel, reader: &kernel::Session, person: Option<&str>, me_key: Option<&str>, app: &mut App, m: MouseEvent) {
+    // Pulse takes every mouse event while it is open: none reaches the chat under it
+    if app.pulse.open {
+        if app.pulse.mouse(m, &app.snap) == pulse::Action::Close {
+            app.clear_unread_if_viewing_main();
+        }
+        return;
+    }
     if let Some(panel) = &mut app.panel {
         if panel.mouse(&app.hits, m) {
             app.panel = None;
@@ -1269,6 +1311,20 @@ fn handle_key(k: &Kernel, reader: &kernel::Session, person: Option<&str>, me_key
         return Ok(true);
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // Ctrl+L enters Pulse from chat and leaves it from anywhere; while it is open it takes
+    // every key, so none reaches the composer
+    if app.pulse.open {
+        match app.pulse.key(key, &app.snap) {
+            pulse::Action::Quit => return Ok(true),
+            pulse::Action::Close => app.clear_unread_if_viewing_main(),
+            pulse::Action::Stay => {}
+        }
+        return Ok(false);
+    }
+    if ctrl && key.code == KeyCode::Char('l') {
+        app.pulse.toggle();
+        return Ok(false);
+    }
     let requested = match (ctrl, key.code) {
         (true, KeyCode::Char('b')) => Some(details::View::Brief),
         (true, KeyCode::Char('w')) => Some(details::View::Worktrees),
@@ -1990,6 +2046,54 @@ fn session_usage(k: &Kernel, now: u64) -> Result<(Vec<Sat>, Vec<LiveSession>, Da
     Ok((sessions, live, usage))
 }
 
+/// Pulse's view of the sessions: open ones and those closed inside its horizon, each with what
+/// its close record settled kept apart from any estimate, and each agent's last reported
+/// context at close. A script runs no model: it has no usage to report or miss.
+fn pulse_sessions(sessions: &[Sat], agents: &[kernel::agent::Agent], basis: Basis, now: u64) -> (Vec<pulse::model::SessionMark>, HashMap<String, (u64, u64)>) {
+    let by_id: HashMap<&str, &kernel::agent::Agent> = agents.iter().map(|a| (a.id.as_str(), a)).collect();
+    let since = now.saturating_sub(pulse::model::HORIZON_MS);
+    let mut marks = Vec::new();
+    let mut last_ctx = HashMap::new();
+    let mut latest_ctx: HashMap<String, u64> = HashMap::new();
+    for s in sessions {
+        let Some(agent) = by_id.get(s.agent.as_str()) else { continue };
+        let ctx_end = s.usage.get("context_end").copied();
+        let ctx_window = s.usage.get("context_window").copied().filter(|w| *w > 0);
+        // the latest close that reported its context, whatever order the records come in
+        if let (Some(used), Some(window), Some(_), Some(closed)) = (ctx_end, ctx_window, s.how, s.closed_at) {
+            let latest = latest_ctx.entry(agent.key.clone()).or_insert(0);
+            if closed >= *latest {
+                *latest = closed;
+                last_ctx.insert(agent.key.clone(), (used, window));
+            }
+        }
+        if s.how.is_some() && s.closed_at.is_none_or(|c| c < since) {
+            continue;
+        }
+        let script = agent.script.is_some();
+        let mut day = DailyUsage::default();
+        if s.how.is_some() && !script {
+            day.add(&s.usage);
+        }
+        let reported = s.usage.get("reported_tokens").is_some_and(|n| *n > 0);
+        marks.push(pulse::model::SessionMark {
+            agent: agent.key.clone(),
+            opened: s.opened_at,
+            closed: s.how.and(s.closed_at),
+            how: s.how.map(How::as_str),
+            settled: (reported && !script).then(|| day.reported(basis)),
+            estimated: day.estimated_context,
+            unreported: day.unreported_sessions > 0,
+            ctx_end: s.how.and(ctx_end),
+            ctx_window: s.how.and(ctx_window),
+            tools: s.how.and(s.usage.get("tool_calls").copied()),
+        });
+    }
+    let over = marks.len().saturating_sub(pulse::model::MAX_SESSIONS);
+    marks.drain(..over);
+    (marks, last_ctx)
+}
+
 fn build_snapshot(k: &Kernel, reader: &kernel::Session, folder_name: &str, who: &Who, timer_floor_ms: u64) -> Result<Snapshot> {
     let now = kernel::kernel::wall_clock();
     let names = &who.names;
@@ -2014,10 +2118,12 @@ fn build_snapshot(k: &Kernel, reader: &kernel::Session, folder_name: &str, who: 
         }
     }
 
+    let agent_list = k.agents().unwrap_or_default();
+    let (pulse_sessions, last_ctx) = pulse_sessions(&sessions, &agent_list, k.budget_basis, now);
     let mut threads = Vec::new();
     let mut records = kernel::worktree::Worktrees::read(&k.store.state);
     let mut trees = HashMap::new();
-    for agent in k.agents().unwrap_or_default() {
+    for agent in agent_list.iter() {
         if let Some(record) = records.remove(&agent.id) {
             trees.insert(agent.key.clone(), record);
         }
@@ -2203,7 +2309,7 @@ fn build_snapshot(k: &Kernel, reader: &kernel::Session, folder_name: &str, who: 
             .query(&Filter { spaces: vec![id.clone()], ..Filter::default() }, &kernel::Cursor::default(), 500)
             .map(|(v, _)| v.len())
             .unwrap_or(0);
-        spaces.push(SpaceRow { name: prompt::for_terminal(&name), badge, count });
+        spaces.push(SpaceRow { id: id.clone(), name: prompt::for_terminal(&name), badge, count });
     }
     // Pin `main` first, then `work`, `patches`, `out`, `config`, then alphabetical
     spaces.sort_by(|a, b| {
@@ -2251,6 +2357,8 @@ fn build_snapshot(k: &Kernel, reader: &kernel::Session, folder_name: &str, who: 
         budget_basis: k.budget_basis,
         tokens_used,
         tokens_budget,
+        pulse_sessions,
+        last_ctx,
     })
 }
 
@@ -2266,6 +2374,10 @@ fn fmt_tokens(n: u64) -> String {
 
 fn draw(f: &mut Frame, app: &mut App) {
     app.hits = HitTargets::default();
+    if app.pulse.open {
+        pulse::draw(f, app);
+        return;
+    }
     let area = f.area();
     let wide = area.width >= 120;
     let medium = !wide && area.width >= 86;
@@ -2368,26 +2480,32 @@ fn header_lines(app: &App, width: u16, wide: bool, medium: bool) -> Vec<Line<'st
     if app.panel.is_some() {
         keys.push(("Esc", "Close"));
     } else {
-        keys.push(("Shift-Tab", "Spaces"));
-        if medium { keys.push(("Tab", "Nav")); }
+        keys.push((if width < 81 { "S-Tab" } else { "Shift-Tab" }, "Spaces"));
+        keys.push(("Ctrl-L", "Pulse"));
     }
     keys.extend([("Ctrl-B", "Brief"), ("Ctrl-W", "Worktrees")]);
     if app.panel.is_none() {
         keys.push(("Ctrl-O", "Tools"));
+        keys.extend([("/budget", ""), ("/config", "")]);
+        if medium { keys.push(("Tab", "Nav")); }
+        // the least needed last, so a narrow row drops them before the others
         if width >= 106 {
             keys.extend([("Ctrl-T", "Tree"), ("Ctrl-G", "Unarmed")]);
         }
-        keys.extend([("/budget", ""), ("/config", "")]);
     }
     keys.push(("Ctrl-C", "Quit"));
 
     // Keep each key with its label. On small screens, use terminal control notation.
     let compact = width < 124;
     let mut hints = Line::default();
-    for &(key, label) in &keys {
+    // the way out keeps its place: what does not fit beside it is dropped first
+    let quit = if compact { "^C Quit".len() + 1 } else { "Ctrl-C Quit".len() + 2 };
+    let last = keys.len().saturating_sub(1);
+    for (i, &(key, label)) in keys.iter().enumerate() {
         let key = if compact { key.replace("Ctrl-", "^") } else { key.to_string() };
         let gap = if hints.width() == 0 || compact { 1 } else { 2 };
-        if hints.width() + gap + key.len() + label.len() + 1 > width { continue; }
+        let reserve = if i < last { quit } else { 0 };
+        if hints.width() + gap + key.len() + label.len() + 1 + reserve > width { continue; }
         hints.push_span(" ".repeat(gap));
         hints.push_span(Span::styled(key, Style::default().fg(Color::Gray)));
         if !label.is_empty() {
@@ -4142,7 +4260,7 @@ mod tests {
 
     #[test]
     fn b3_composer_is_read_only_in_gated_and_outbox_spaces() {
-        let row = |n: &str, b: &str| SpaceRow { name: n.into(), badge: b.into(), count: 0 };
+        let row = |n: &str, b: &str| SpaceRow { name: n.into(), badge: b.into(), count: 0, id: String::new(), };
         let spaces = vec![row("main", ""), row("patches", "gated"), row("out", "outbox"), row("work", "")];
         assert_eq!(read_only_badge(&spaces, "patches"), Some("gated"));
         assert_eq!(read_only_badge(&spaces, "out"), Some("outbox"));
@@ -4281,7 +4399,7 @@ mod tests {
             spaces: Vec::new(),
             bodies: Vec::new(),
             budget_basis: Default::default(), tokens_used: 0,
-            tokens_budget: None,
+            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
         };
         let mut app = App {
             active_space: prompt::FIRST_SPACE.to_string(),
@@ -4308,7 +4426,7 @@ mod tests {
             read: HashSet::new(),
             focused: true,
             notify_mode: NotifyMode::Unfocused,
-            unread_main: 0,
+            unread_main: 0, pulse: Default::default(),
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
         let screen = |t: &Terminal<ratatui::backend::TestBackend>| t.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>();
@@ -4331,7 +4449,7 @@ mod tests {
             focused: true,
             notify_mode: NotifyMode::Unfocused,
             unread_main: 0,
-            snap: Snapshot { trees: HashMap::new(), holds: vec![h.clone()], live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), folder_name: String::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None },
+            snap: Snapshot { trees: HashMap::new(), holds: vec![h.clone()], live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), folder_name: String::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), },
             ..app
         };
         terminal.draw(|f| draw(f, &mut skipped)).unwrap();
@@ -4483,12 +4601,12 @@ mod tests {
             ],
             holds: vec![hold("a1", true)],
             spaces: vec![
-                SpaceRow { name: "main".into(), badge: String::new(), count: 10 },
-                SpaceRow { name: "patches".into(), badge: "gated".into(), count: 3 },
+                SpaceRow { name: "main".into(), badge: String::new(), count: 10, id: String::new(), },
+                SpaceRow { name: "patches".into(), badge: "gated".into(), count: 3, id: String::new(), },
             ],
             bodies: vec!["claude (opus-4-6·high)".into()],
             budget_basis: Default::default(), tokens_used: 3_900_000,
-            tokens_budget: Some(50_000_000),
+            tokens_budget: Some(50_000_000), pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
         };
         let mut app = App {
             active_space: "main".into(),
@@ -4526,7 +4644,7 @@ mod tests {
             read: HashSet::new(),
             focused: true,
             notify_mode: NotifyMode::Unfocused,
-            unread_main: 0,
+            unread_main: 0, pulse: Default::default(),
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -4700,7 +4818,7 @@ mod tests {
             spaces: Vec::new(),
             bodies: Vec::new(),
             budget_basis: Default::default(), tokens_used: 0,
-            tokens_budget: None,
+            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
         };
         let mut app = App {
             active_space: prompt::FIRST_SPACE.to_string(),
@@ -4727,7 +4845,7 @@ mod tests {
             read: HashSet::new(),
             focused: true,
             notify_mode: NotifyMode::Unfocused,
-            unread_main: 0,
+            unread_main: 0, pulse: Default::default(),
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -4822,7 +4940,7 @@ mod tests {
             spaces: Vec::new(),
             bodies: Vec::new(),
             budget_basis: Default::default(), tokens_used: 0,
-            tokens_budget: None,
+            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
         };
         let mut app = App {
             active_space: "main".into(),
@@ -4849,7 +4967,7 @@ mod tests {
             read: HashSet::new(),
             focused: true,
             notify_mode: NotifyMode::Unfocused,
-            unread_main: 0,
+            unread_main: 0, pulse: Default::default(),
         };
         // Narrow 2-column width (90 cols -> 30-col right rail) so a trailing key would have clipped.
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
@@ -5011,7 +5129,7 @@ mod tests {
             read: HashSet::new(),
             focused: true,
             notify_mode: NotifyMode::Unfocused,
-            unread_main: 0,
+            unread_main: 0, pulse: Default::default(),
         };
 
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
@@ -5073,6 +5191,97 @@ mod tests {
         assert!(error.alert && error.said.contains("/long/path"));
         assert_eq!(activity_count(1, "tool"), "1 tool");
         assert_eq!(activity_count(2, "turn"), "2 turns");
+    }
+
+    #[test]
+    fn pulse_reads_only_listed_spaces_and_leaves_the_chat_as_it_was() {
+        use kernel::agent::Give;
+        use kernel::What;
+        let root = std::env::temp_dir().join(format!("ekip-pulse-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
+        let folder = root.join("swarm");
+        std::fs::create_dir_all(&folder).unwrap();
+        let k = Kernel::init_with(&folder, "ada", kernel::Setup { state: Some(root.join("state")), ..kernel::Setup::default() }).unwrap();
+        let ada = k.session_as("ada").unwrap();
+        let main = ada.create_space("main", kernel::Rule::Open, None).unwrap();
+        let work = ada.create_space("work", kernel::Rule::Open, None).unwrap();
+        let rw: Vec<Give> = [&main, &work].iter().flat_map(|s| [Give::new(What::Read, Some(s), false), Give::new(What::Write, Some(s), false)]).collect();
+        let a = ada.spawn_labelled(Some("alpha"), Some("alpha"), "seed", "claude", &rw, None).unwrap();
+        let b = ada.spawn_labelled(Some("beta"), Some("beta"), "seed", "claude", &rw, None).unwrap();
+        let alpha = k.session(k.store.load_agent_key("alpha").unwrap());
+        let beta = k.session(k.store.load_agent_key("beta").unwrap());
+        let journal = k.agents().unwrap().into_iter().find(|x| x.key == a.key).unwrap().id;
+        alpha.emit(&main, "over to you", &[], &[kernel::lens::mention(&b.key)], None, None).unwrap();
+        beta.emit(&work, "back to you", &[], &[kernel::lens::mention(&a.key)], None, None).unwrap();
+        alpha.emit(&main, "a note to myself", &[], &[kernel::lens::mention(&a.key)], None, None).unwrap();
+        // a journal is private to its agent: a mention there is never an edge
+        alpha.emit(&journal, "thinking about beta", &[], &[kernel::lens::mention(&b.key)], None, None).unwrap();
+        ada.emit(&main, "people are not agents", &[], &[kernel::lens::mention(&a.key)], None, None).unwrap();
+
+        let who = Who::of(&k, Some(&ada.id())).unwrap();
+        let mut app = bare_app("unsent draft");
+        app.cursor_char = 3;
+        app.scroll_up = 4;
+        app.snap = build_snapshot(&k, &ada, "demo", &who, 1000).unwrap();
+        assert!(app.snap.spaces.iter().all(|s| !s.name.starts_with("journal-")));
+        let now = kernel::kernel::wall_clock();
+        app.pulse.poll(&ada, &who, &app.snap, now);
+        let summary = app.pulse.model.summary().clone();
+        assert_eq!((summary.agents, summary.edges, summary.two_way, summary.directed), (2, 1, 1, 2), "{summary:?}");
+        assert_eq!(app.pulse.model.events().count(), 4, "the journal's event is not read");
+        // read again: nothing is counted twice
+        app.pulse.poll(&ada, &who, &app.snap, now + 1);
+        assert_eq!(app.pulse.model.summary().directed, 2);
+
+        let press = |app: &mut App, code, mods| {
+            let mut n = Notifier { protocol: NotifyProtocol::BellOnly, in_tmux: false, last: None };
+            handle_key(&k, &ada, Some("ada"), Some(&ada.id()), &main, app, &mut n, "test", KeyEvent::new(code, mods)).unwrap()
+        };
+        let in_main = || ada.query(&Filter { spaces: vec![main.clone()], ..Filter::default() }, &kernel::Cursor::default(), 100).unwrap().0.len();
+        let before = in_main();
+        assert!(!press(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(app.pulse.open);
+        for code in [KeyCode::Char('x'), KeyCode::Char('2'), KeyCode::Backspace, KeyCode::Enter, KeyCode::Left, KeyCode::Up, KeyCode::Char('j'), KeyCode::Delete, KeyCode::Home] {
+            assert!(!press(&mut app, code, KeyModifiers::NONE));
+        }
+        let click = |column, row, kind| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown, MouseEventKind::Down(MouseButton::Left)] {
+            handle_mouse(&k, &ada, Some("ada"), Some(&ada.id()), &mut app, click(5, 20, kind));
+        }
+        app.mark_main_unread();
+        assert_eq!(app.unread_main, 1, "unread keeps counting while Pulse is open");
+        assert_eq!(app.pulse.dest, pulse::Dest::Topology);
+        assert!(!press(&mut app, KeyCode::Esc, KeyModifiers::NONE), "Esc closes the details first");
+        assert!(app.pulse.open);
+        assert!(!press(&mut app, KeyCode::Esc, KeyModifiers::NONE), "then returns to chat, and does not quit");
+        assert!(!app.pulse.open);
+        assert_eq!((app.input.as_str(), app.cursor_char, app.scroll_up, app.active_space.as_str()), ("unsent draft", 3, 4, "main"));
+        assert_eq!(in_main(), before, "nothing was sent");
+        assert!(!press(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(app.pulse.open && app.pulse.dest == pulse::Dest::Topology, "Pulse reopens where it was");
+        assert!(press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL), "Ctrl+C still quits");
+
+        // a space no longer listed takes what came from it out of every figure
+        app.snap.spaces.retain(|s| s.name != "work");
+        app.pulse.poll(&ada, &who, &app.snap, now + 2);
+        let summary = app.pulse.model.summary().clone();
+        assert_eq!((summary.edges, summary.two_way, summary.directed), (1, 0, 1));
+        // one the reader is refused is counted as such, and changes nothing else
+        app.snap.spaces.push(SpaceRow { id: "not-an-id".into(), name: "odd".into(), badge: String::new(), count: 0 });
+        app.pulse.poll(&ada, &who, &app.snap, now + 3);
+        assert_eq!(app.pulse.model.summary().directed, 1);
+
+        // The node posts a session-end notice under the child’s own key.
+        // A real reply with the same recipient must still count.
+        let child = app.snap.threads.iter_mut().find(|t| t.key == a.key).unwrap();
+        child.parent = Some(b.key.clone());
+        let text = format!("{}finished", prompt::LAST_WORDS);
+        alpha.emit(&main, text, &[], &[kernel::lens::mention(&b.key)], None, None).unwrap();
+        app.pulse.poll(&ada, &who, &app.snap, now + 4);
+        assert_eq!(app.pulse.model.summary().directed, 1, "automatic fallback");
+        alpha.emit(&main, "I finished", &[], &[kernel::lens::mention(&b.key)], None, None).unwrap();
+        app.pulse.poll(&ada, &who, &app.snap, now + 5);
+        assert_eq!(app.pulse.model.summary().directed, 2, "deliberate reply");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5185,7 +5394,7 @@ mod tests {
             let rows: Vec<String> = term.backend().buffer().content().chunks(w as usize)
                 .map(|r| r.iter().map(|c| c.symbol()).collect()).collect();
             let top = rows[..2].join(" ");
-            for hint in ["Brief", "Worktrees", "Tools", "/budget", "/config", "Quit"] {
+            for hint in ["Brief", "Worktrees", "Tools", "/budget", "/config", "Quit", "Pulse"] {
                 assert!(top.contains(hint), "{w}: {top}");
             }
             assert!(rows[23].contains("Message #main") && !rows[23].contains("/config"));
@@ -5221,7 +5430,7 @@ mod tests {
         assert_eq!(budget_summary(&snap).0, "Budget paused");
     }
 
-    fn bare_app(input: &str) -> App {
+    pub(super) fn bare_app(input: &str) -> App {
         App {
             active_space: "main".into(),
             main_feed: Vec::new(),
@@ -5241,13 +5450,14 @@ mod tests {
             tick: 0,
             status_flash: None,
             pending_settings: HashMap::new(),
-            snap: Snapshot { trees: HashMap::new(), folder_name: "swarm".into(), live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), holds: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None },
+            snap: Snapshot { trees: HashMap::new(), folder_name: "swarm".into(), live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), holds: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), },
             hits: HitTargets::default(),
             pane: None,
             read: HashSet::new(),
             focused: true,
             notify_mode: NotifyMode::Unfocused,
             unread_main: 0,
+            pulse: Default::default(),
         }
     }
 
@@ -5565,8 +5775,8 @@ mod tests {
     fn unread_main_badge_draws_in_header_and_nav_and_clears_on_focus() {
         let mut app = bare_app("");
         app.snap.spaces = vec![
-            SpaceRow { name: "main".into(), count: 3, badge: String::new() },
-            SpaceRow { name: "work".into(), count: 5, badge: String::new() },
+            SpaceRow { name: "main".into(), count: 3, badge: String::new(), id: String::new(), },
+            SpaceRow { name: "work".into(), count: 5, badge: String::new(), id: String::new(), },
         ];
         // Focused on #main: no unread badge incremented.
         app.mark_main_unread();
@@ -5950,7 +6160,7 @@ mod tests {
         k.close_wake(&w, How::Ended, &BTreeMap::new()).unwrap();
 
         let mut app = bare_app("please check status");
-        app.snap.spaces = vec![SpaceRow { name: "main".into(), badge: String::new(), count: 0 }];
+        app.snap.spaces = vec![SpaceRow { name: "main".into(), badge: String::new(), count: 0, id: String::new(), }];
         let mut notifier = Notifier { protocol: NotifyProtocol::BellOnly, in_tmux: false, last: None };
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         handle_key(&k, &ada, Some("ada"), Some(&ada.id()), &main, &mut app, &mut notifier, "test", enter).unwrap();

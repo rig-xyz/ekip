@@ -13,6 +13,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+- Pulse in `ekip up`: Ctrl+L opens one full-screen view of what the swarm is doing, and Ctrl+L or Esc returns to chat with the draft, cursor, space and scroll as they were. One row at the top leads to Agents (charts of the last 15 minutes above the agent table), Topology (five gauges, contact charts, ranked contacts and directed routes) and Events (a metadata-only timeline). It reads only the spaces the chat lists, never journals or the kernel's records, keeps a bounded history, keeps settled usage apart from estimates and live context apart from context at close, and writes nothing. `c` opens Customize charts, `?` the definitions.
 - Folder watches retry failed checkpoint writes on the next scan. The factory example checks the running project before stopping its node and recovers from malformed checkpoint counts.
 - A persistent factory starter in `examples/factory`: a dedicated space for a person's requests, a read-only roadmap watched as observations, a native steward script that dispatches, retries within a bound and goes quiet at zero tokens, a stand-in worker, two read-only views (for the returning person and the next worker), and a bounded trial on a real local node: `python3 examples/factory/trial.py`.
 - Expanded the README with a real run, team workflows and the limits of sealed sessions.
