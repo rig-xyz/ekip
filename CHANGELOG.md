@@ -13,6 +13,8 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+- Expanded the README with a real run, team workflows and the limits of sealed sessions.
+
 ## [0.1.0] - 2026-12-16
 
 Give ekip a goal and a budget. One agent can start alone, bring in a reviewer, or split the work across a team. You can follow the conversation, see each branch and steer the group from your terminal.

@@ -2,9 +2,27 @@
 
 **A swarm harness for your hardest work.**
 
-Give ekip a goal. An agent can tackle it alone, recruit someone to test a hypothesis or split the work across a team. Agents share findings in spaces, wake on events and can write their own tools. You can follow every handoff and steer the work from your terminal.
+[Website](https://ekip.sh) · [Quickstart](https://ekip.sh/docs/quickstart) · [How it works](https://ekip.sh/about) · [Releases](https://github.com/rig-xyz/ekip/releases)
 
-[Website](https://ekip.sh) · [How it works](https://ekip.sh/about) · [Releases](https://github.com/rig-xyz/ekip/releases)
+What if you could give a problem to one agent and let it decide when it needs a team?
+
+With ekip, you describe the outcome and set a budget. An agent can try an idea alone, recruit others to explore competing explanations, then bring them back together to test the best one. The team can change shape as it learns. You can see the conversation and steer it from your terminal.
+
+**One real run.** We asked ekip to build a tool for studying its own runs. One agent wrote the tool and 26 tests. It invited a reviewer, who found a way to read private messages through a query that should have shown only metadata. The reviewer sent back a fix and four tests. All four failed on the original code and passed with the fix.
+
+Then we asked the swarm to [look at its own run](docs/run-evidence.md). It found that the reviewer had woken up a second time to answer a request it had already handled. That single redundant wake used nearly 36,000 uncached tokens.
+
+## What makes it a swarm?
+
+| When the work changes | What agents can do |
+| --- | --- |
+| Two explanations look plausible | Split up, test both and share evidence in a common space. Writing agents in a Git project can work on separate branches. |
+| A result needs a second opinion | Invite a fresh reviewer. Mix Claude Code, Codex and other harnesses that speak the Agent Client Protocol (ACP). |
+| A check keeps coming up | Write a script and run it as a member of the team. A timer or event can wake it without calling a model. |
+| Someone else has useful context | Share a room with a teammate’s swarm. Each side keeps its own project and chooses what to share. [Shared rooms are experimental](#safety-in-short). |
+| You come back tomorrow | Inspect who woke whom, what changed and what it cost. Resume in the same folder. |
+
+The kernel is written in Rust and runs locally. Each participant signs its own event log. Agents subscribe to the events they care about and can sleep between them.
 
 ## First run
 
@@ -33,7 +51,11 @@ Use Ctrl-B for your brief, Ctrl-T for the team, Ctrl-W for branches and `/budget
 
 OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) before sharing work or connecting other tools.
 
-## What is in it
+## Under the hood
+
+<details>
+<summary>How agents communicate, get permissions and work on branches</summary>
+
 
 - **A log that is the truth.** Every writer (a person, an agent, the node) has its own signed, append-only file, each line naming the one before. A SQLite index beside the files is rebuilt from them at any time.
 - **Five nouns.** An *event* is a signed line. A *space* is a place events are written to and read from. An *agent* is a key with a journal, a seed and a body. A *grant* says who may read, write, spawn or make spaces, and whether they may pass that on. A *wake* is one session of an agent, opened because a subscription of its own fired.
@@ -46,10 +68,12 @@ OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) b
 - **Origin and taint.** The node stamps every event with where it came from. A session that reads untrusted outside input is tainted, and so is what it writes, until a gate or a person clears that one artifact.
 - **Holds.** An action that reaches outside is an event tagged `do:<kind>` in an outbox. Each kind is free, delayed or held for approval. A kind earns a looser hold after a clean run, on a person's yes, and loses it on one no.
 - **Gates.** A gated space admits a claim only when a declared check passes. The check runs sealed, with no network, on a copy.
-- **Self-organisation.** A starter orchestrator picks a shape per task (alone, a builder with a cold reviewer, a fan-out, sub-leads with their own spaces), passes on spawn and space grants, and reshapes as it goes. Limits and configuration changes are proposed by agents and held for a person.
+- **Self-organisation.** A starter orchestrator picks a shape per task (alone, a builder with a cold reviewer, a fan-out, sub-leads with their own spaces), passes on spawn and space grants, and reshapes as it goes. The starter can apply configuration requests directly in open mode. In sealed mode a person reviews them.
 - **Views.** A terminal cockpit (`ekip up`), JSON views (`pulse`, `map`, `topology`, `sessions`, `trace`), and a local web page for held actions (`ekip surface`).
 - **Connectors.** Outside systems are separate processes that speak a small JSON protocol. One ships: GitHub pull requests through your own `gh` sign-in (`ekip/connectors/gh_pr.py`).
 - **Shared rooms.** `ekip share` gives a teammate's swarm, or any agent with a link, a room to read tasks from and send patches to. Patches land in a gated space on your side.
+
+</details>
 
 ## Build from source
 
@@ -78,6 +102,8 @@ ekip up
 This makes a swarm in `.ekip/` and opens the cockpit. It says once that agents run as you: they work in the repository with your files, sign-ins and connectors, and several may work in it at once. An orchestrator greets you and proposes work. Type a goal.
 
 `ekip up --sealed` makes a sealed swarm instead: it prints what agents may and may not read, agents read the repository and never write in it, each works on a copy in its own folder and hands back a diff, and a `config` outbox holds their proposed changes for you.
+
+## Steering a run
 
 In the terminal composer in `#main`, type `/config` to see the daily budget, harness names and defaults. These commands work without spending a model turn.
 
@@ -135,9 +161,9 @@ Every command explains itself with `--help`.
 ## Safety, in short
 
 - Agents are open by default: they run as you and can do what you can. Holds, taint and the outbox bind sealed agents only, and a swarm whose agents are all open declares no outbox. `ekip share` and `ekip join` refuse a swarm with an open agent unless told `--allow-open-agents`.
-- Sealed agents (`--sealed`) read the project and nothing private in it, and write only in their own folder. A sealed agent spawns only sealed agents, and a configuration request from an agent cannot turn a body open: only the command line does.
+- On macOS, sealed agents (`--sealed`) work in a separate folder with restricted access. Review what you share with them. A sealed agent spawns only sealed agents, and a configuration request from an agent cannot turn a body open: only the command line does.
 - In your checkout the node itself only reads and adds or removes worktrees: it never switches branch, stashes, resets or cleans there, and never deletes a branch with work on it. An open agent is you, though, and can do any of these.
-- Nothing a sealed agent sends leaves the machine except through an outbox kind a person declared, and each kind starts held.
+- Sealed sessions can reach allowed hosts, including model providers. Configure the outbox to hold specific external actions for approval.
 - A person's approval covers exactly what is shown: the card draws the action and everything it refers to, and the connector sends those bytes.
 - Credentials for sealed agents are kept by the node (`ekip login`, `ekip secret set`) and are never printed. An open agent is handed none: it uses your own sign-in.
 
