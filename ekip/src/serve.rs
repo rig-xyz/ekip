@@ -231,6 +231,7 @@ impl Serving {
                         handle(msg, &mut node);
                     }
                     if stop {
+                        node.cancel_on_shutdown();
                         for note in std::mem::take(&mut node.notes) {
                             if let Some(on_note) = &on_note {
                                 on_note(&note);

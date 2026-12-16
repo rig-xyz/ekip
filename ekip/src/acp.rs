@@ -761,6 +761,9 @@ fn drive(shared: &Shared, text: String, cwd: String, servers: Servers) -> (bool,
     if let Some(effort) = &shared.spec.effort {
         let _ = set_effort(shared, &session, &opened, effort, start);
     }
+    if shared.time_over.load(Ordering::SeqCst) || shared.stop.load(Ordering::SeqCst) {
+        return fail("session/prompt", Failure::Stopped("stopped before sending the prompt"));
+    }
     let asked = shared.wire.ask("session/prompt", json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
     let outcome = shared.wait(&asked, None, true);
     let (ok, capped, detail, stop) = match outcome {

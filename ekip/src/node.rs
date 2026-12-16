@@ -2051,6 +2051,31 @@ impl Node {
     }
 }
 
+impl Node {
+    /// On an orderly shutdown stop accepting calls first, then give all harnesses one
+    /// shared interval to return final usage on cancellation. No ticks or new wakes.
+    /// Drop still stops stragglers and records each interruption as lost.
+    pub(crate) fn cancel_on_shutdown(&mut self) {
+        use std::time::{Duration, Instant};
+        self.tokens.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let started = Instant::now();
+        let mut pending = Vec::new();
+        for live in &mut self.live {
+            if live.running.wind_down() {
+                pending.push(live);
+            } else {
+                live.running.stop();
+            }
+        }
+        while !pending.is_empty() && started.elapsed() < Duration::from_secs(2) {
+            pending.retain_mut(|live| live.running.poll().is_none());
+            if !pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 impl Drop for Node {
     /// A node that goes away ends its sessions: no body keeps running against a dead token.
     fn drop(&mut self) {

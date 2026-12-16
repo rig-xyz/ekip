@@ -455,6 +455,19 @@ async fn play(script: &str, s: &mut Session, prompt: &str) -> Result<Value, Fail
             }
             Ok(json!({ "stopReason": "end_turn" }))
         }
+        // The split is known only once the node cancels the prompt.
+        "cancel-usage" => {
+            for _ in 0..3 {
+                update(&s.id, json!({ "sessionUpdate": "usage_update", "used": 900, "size": 200000 }));
+            }
+            std::fs::write("ready-to-cancel", "")?;
+            while !s.stopped() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(json!({ "stopReason": "cancelled", "usage": {
+                "totalTokens": 1000, "inputTokens": 60, "outputTokens": 40, "cachedReadTokens": 900
+            }}))
+        }
         // does nothing until told to stop, then says so and stops
         "hang" => {
             while !s.stopped() {

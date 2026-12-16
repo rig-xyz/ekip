@@ -321,3 +321,21 @@ fn an_open_session_found_signed_out_says_to_sign_the_harness_in_itself() {
     let fix = row["fix"].as_str().unwrap();
     assert!(fix.contains("open session") && fix.contains("the claude program itself") && !fix.contains("ekip login"), "{row}");
 }
+
+#[test]
+fn shutdown_keeps_cancel_usage_for_each_interrupted_session() {
+    let b = one("cancel-usage", fake("cancel-usage"));
+    let agents = ["one", "two"].map(|name| b.spawn(name, "fake", ""));
+    b.advance(SETTLE);
+    until("both prompts in flight", || agents.iter().all(|a| b.habitat(a).join("ready-to-cancel").exists()));
+    b.serving.stop();
+    let sessions = b.cli.sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let mut usage = kernel::usage::DailyUsage::default();
+    for session in sessions {
+        assert_eq!(session.how, Some(How::Lost));
+        assert_eq!(session.usage.get("reported_tokens"), Some(&1000));
+        usage.add(&session.usage);
+    }
+    assert_eq!(usage.charged(kernel::usage::Basis::Uncached), 200);
+}
