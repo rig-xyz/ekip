@@ -120,3 +120,28 @@ Each of these waits for the repository to be public, and for the owner's word.
 - **Artifact attestations and release immutability**: one step in the workflow and one
   setting of the repository.
 - **A Homebrew tap, crates.io.** On demand.
+
+## Before the first push from a new clone
+
+Set the repository's local Git email to the verified noreply address from GitHub
+settings. Check both author and committer identities, including in agent clones.
+Review the hook before enabling it. If you already have hooks, chain the check
+into your existing pre-push hook instead of replacing it.
+
+```sh
+git config --local core.hooksPath .githooks
+python3 -I -B scripts/release_guard.py
+```
+
+The hook scans the complete history reachable from each pushed tip, including
+annotated tags, metadata, removed files and intermediate revisions. Use a full clone.
+It reports object IDs without echoing matches. Review failures locally.
+Keep raw logs, databases and personal settings outside the source tree.
+The check uses patterns and can miss unfamiliar or encoded secrets. The hook
+can be bypassed. Review changes before pushing as CI runs after upload.
+
+After building all four targets and running `scripts/dist.sh sums`, run
+`python3 -I -B scripts/release_guard.py --dist dist`. It checks package contents,
+embedded path patterns, checksums and notice files. Check the notice inventory
+again if dependencies, toolchains, targets or bundled assets change.
+Review the release notes, installer and CI logs before publishing.

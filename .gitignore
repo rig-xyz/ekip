@@ -16,3 +16,12 @@ __pycache__/
 /blueprint.html
 /explainers.html
 /.impeccable/
+
+# Local run evidence and credentials
+*.sqlite3
+*.sqlite-*
+*.jsonl
+*.log
+*.bundle
+*.pem
+*.key

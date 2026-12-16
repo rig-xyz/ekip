@@ -18,6 +18,8 @@ on:
       - .github/workflows/release.yml
       - scripts/dist.sh
       - scripts/install.sh
+      - scripts/release_guard.py
+      - scripts/test_release_guard.py
       - THIRD-PARTY-NOTICES.txt
       - LICENSE
 
@@ -36,6 +38,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - run: python3 -I -B -m unittest discover -s scripts -p test_release_guard.py
+      - run: |
+          ref=HEAD
+          if [ "$GITHUB_REF_TYPE" = tag ]; then ref="$GITHUB_REF"; fi
+          python3 -I -B scripts/release_guard.py --ref "$ref"
       - if: github.ref_type == 'tag'
         run: scripts/dist.sh check "$GITHUB_REF_NAME"
       - if: github.ref_type != 'tag'
@@ -98,6 +106,8 @@ jobs:
           merge-multiple: true
       # Serves the archives just built on this runner and installs from them with
       # scripts/install.sh, as a person would from a release.
+      - run: scripts/dist.sh sums
+      - run: python3 -I -B scripts/release_guard.py --dist dist
       - run: scripts/dist.sh install-test
 
   release:
@@ -116,6 +126,7 @@ jobs:
           path: dist
           merge-multiple: true
       - run: scripts/dist.sh sums
+      - run: python3 -I -B scripts/release_guard.py --dist dist
       - name: create the draft
         env:
           GH_TOKEN: ${{ github.token }}
