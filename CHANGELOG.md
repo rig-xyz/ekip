@@ -20,7 +20,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 ### Added
 
 - Press Ctrl+L in `ekip up` to see Pulse. Explore agents, contact patterns and event metadata. Press Esc to return to your draft. History loads only while the view is open, in pages of up to 500 rows per space and 2,000 across a poll. An undo can trigger a reload.
-- The [persistent factory example](examples/factory/README.md) includes a local trial, a script steward and a stand-in worker. Repeat subscriptions survive interrupted sessions. Status excludes routine steward wake messages. Restarts ask the steward to check for unfinished work. Only dispatched work gets a deadline. A retry checks evidence again while preserving any existing effect.
+- The [persistent factory example](examples/factory/README.md) includes a local trial, a script steward and a stand-in worker. Repeat subscriptions survive interrupted sessions. Status keeps routine steward wakes in history without flagging them as rejected instructions. Restarts ask the steward to check for unfinished work. Only dispatched work gets a deadline. A retry checks evidence again while preserving any existing effect.
 - The experimental `--peer-notices` flag on `ekip up` and `ekip serve` lets a running agent see clean mentions on its next ekip tool reply. Up to four previews per call and 16 per session. It is hidden from help and off by default. The default session prompt is unchanged. See [peer mentions](docs/peer-mentions.md) for the replay and its limits.
 
 ### Changed
