@@ -231,6 +231,7 @@ impl Serving {
                         handle(msg, &mut node);
                     }
                     if stop {
+                        node.cancel_on_shutdown();
                         for note in std::mem::take(&mut node.notes) {
                             if let Some(on_note) = &on_note {
                                 on_note(&note);
@@ -387,6 +388,8 @@ impl ServerHandler for Mcp {
         let mut content = vec![text(&reply.value)];
         // a steer is a block of its own, after the result and apart from it
         content.extend(reply.notice.as_ref().map(text));
+        // and what peers wrote, after it and apart from it: a person's word comes first
+        content.extend(reply.peers.as_ref().map(text));
         content.extend(reply.warning.as_ref().map(text));
         Ok(if reply.ok { CallToolResult::success(content) } else { CallToolResult::error(content) }.into())
     }

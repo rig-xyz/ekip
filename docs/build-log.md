@@ -3512,9 +3512,22 @@ slots (one by default, never all of them). A pure function over a typed `Due`.
 writes the folder to `watches.json` in the node's state folder: a path means nothing on another
 machine. Every two seconds the node looks: names, sizes and times, the bytes of a file only to
 hash it (through `inside.rs`, no link followed, at most 4 MiB). A link is no file. At most
-10,000 entries, 8 folders deep, 64 events a look and one more that says how many. The swarm's
+10,000 files, 8 folders deep, 64 events a look and one more that says how many. The swarm's
 folder, the node's state, habitats and `.git` are passed over; a folder inside the first two is
-refused. The first look only remembers: what changed while no node looked is not known.
+refused. The last look of each folder and space is kept in `watched.json` in the state folder
+(written whole, through a temporary file, when it changes; a watch taken out of `watches.json`
+drops its look). The first look after a start compares to it, and its events carry the tag
+`offline`: only the sum of what changed in between is known. An unreadable root preserves the last look. An unreadable child preserves its
+known paths while readable siblings keep reporting. A new watch exceeding the file limit is
+refused before registration. If an existing watch grows past the limit, the node checks only
+known paths until it can list the folder within the limit again. A watch with no saved
+list, including an upgrade from v0.1.0, starts with the first 10,000 files it finds. The
+local checkpoint marks this initial list as truncated even across restarts. On the first
+scan within the limit, unseen paths join that list silently. This can miss genuine creations
+during the gap but avoids reporting old files as new. Subsequent additions report normally. One `file`, `gap` event marks each stretch of incomplete coverage.
+A `watched.json` that cannot be read is renamed `watched.json.bad`, each watch writes
+`{"gap":"baseline unreadable"}` and looks afresh. Only such a look, and a new watch's first,
+only remember.
 
 ### For the owner
 
@@ -3537,7 +3550,8 @@ refused. The first look only remembers: what changed while no node looked is not
 - `prices.json` that cannot be read or parsed (or is too large) is reported once on stderr per path, and the listed prices hold. A missing file is silent.
 - A provider's answer is passed back whole; one that echoed the credential would reach the
   body. None of the three does.
-- The watcher's first look after a start writes nothing; changes in between are lost.
+- The watcher's first look after a start compares to the kept look, but a file changed and
+  changed back in between, to the same size and time, is not seen.
 - Antigravity through the proxy was seen in `-p` mode, not through `agy acp`.
 - A kill of the node between a call's settling and its journal write loses that one call.
 - Caps on agent count and spawn depth are still options of the node; the webhook waits.
@@ -4555,7 +4569,9 @@ was shown only the first. No record changes and no rule of waking changes.
   older event, as a view does, `passed`: a wake of the agent has started past it since, and
   whether it read it the kernel cannot say. `emit` never says it of a post just stored.
   Of a running agent, `yes` says when: a person's post also rides on the result of its next
-  kernel call (`steers`); an agent's post waits for the session to end.
+  kernel call (`steers`). By default, the node waits until the session ends to deliver an
+  agent's post automatically. The experimental [peer preview](peer-mentions.md) can also
+  show it during the session without changing the wake decision.
 - **A stored post is never reported as a failed emit.** Should the look fail, the identity is
   `unknown` with the reason, and the id is returned as always, so a writer does not post twice.
 - **Only of what this node runs.** The wakes a node writes are the ones it can speak for: of
@@ -4567,6 +4583,49 @@ was shown only the first. No record changes and no rule of waking changes.
   said, only whether this one post is a trigger; the space is the writer's own; that an agent
   is armed at all is what `inspect` already shows.
 - **Asking writes nothing**, and a wake is decided where it was before.
+
+## Pulse in the terminal
+
+Pulse answers what the swarm is doing now, who is in contact, and what evidence supports that
+picture, inside `ekip up`. No record changes, nothing is collected that the log and the node's
+`live.json` do not already hold, and Pulse writes nothing: no event, no acknowledgement.
+
+- **One view, one row.** Ctrl+L opens Pulse over the whole terminal and closes it from
+  anywhere. The top row leads to Agents, Topology and Events (1, 2, 3, Tab; a click on the row
+  does the same); Agents is first. At most one transient surface, drawn in place of the table:
+  details (Enter), help (`?`) or Customize charts (`c`, session-local). Esc closes it, then
+  returns to chat. While Pulse is open every key, click, scroll and paste is its own: the
+  composer's draft, cursor, space and scroll are left as they were, and the unread count of
+  `#main` keeps counting.
+- **What it reads.** While closed, Pulse samples live counters and skips event history.
+  While open, it checks access to each space the chat lists, even when out of budget.
+  A local index position per space advances by up to 500 rows per poll, with 2,000 rows
+  across all spaces including withdrawn rows. Busy spaces take turns. A change in the
+  undo count or an invalid index anchor causes a reload. These positions stay in memory.
+  The reader skips journals and internal records. A space the
+  reader is refused, or that is no longer listed, takes what came from it out of every figure;
+  read again later, it is read from the start. Sessions come from the close records the
+  snapshot already reads, and live readings from `live.json`, sampling history every five seconds. Live counters refresh on every poll.
+- **Bounded.** 20,000 directed mentions, 2,000 events, 50,000 ids for de-duplication, 5,000
+  sessions and the samples of one horizon. Past a cap the oldest are dropped in chunks and the
+  history says it is trimmed; it says when it starts, and when live readings began.
+- **A contact** is an event by an agent of the swarm that mentions another agent. People, the
+  node, self mentions and strangers do not count. Events matching the automatic session-end
+  notice (fixed prefix, sole tag naming the spawner and no references) stay in Events but
+  form no contact. An identical manual post is indistinguishable. A contact means one agent
+  addressed another, not proof of delivery. Linked = agents with a peer over all agents.
+  Two-way = pairs that mentioned each other both ways over connected pairs. Centralization =
+  the sum of each agent's gap to the largest degree over (N-1)(N-2), for N ≥ 3 and at least
+  one link. Hub share = directed mentions touching the busiest endpoint. Paths retained =
+  among connected pairs without the hub as an endpoint, those still connected once the hub is
+  removed, counted from component sizes. A figure without a denominator is a dash.
+- **Usage and context.** Settled usage is what close records reported, on the node's budget
+  basis. Context estimates and open-session estimates are shown apart and never added to it;
+  a close that reported nothing is a `?`, not a zero. Context now (live) and context at close
+  are separate columns and charts. A tool name is shown only when the chat shows tool names
+  (Ctrl+O); no event's text, command, argument or path is ever drawn.
+- **Cost.** Drawing reads nothing from disk. Graph figures are recomputed only when the graph
+  changed; chart columns at most once a second per width.
 
 ## Not here yet
 

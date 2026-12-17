@@ -66,6 +66,9 @@ pub struct Ended {
     /// The last thing the session said, when its harness reports it. The node sends it to the
     /// agent's spawner when the session wrote nothing the spawner can read.
     pub said: Option<String>,
+    /// The harness said it is not signed in. Kept by the node for `inspect`, and nowhere in
+    /// the log.
+    pub signed_out: bool,
 }
 
 impl Ended {
@@ -489,7 +492,7 @@ impl Drop for RunningChild {
 // ---------------------------------------------------------------- what the node keeps about them
 
 /// Which harness an ACP body is: what it is told at `session/new` beyond the protocol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Harness {
     Claude,

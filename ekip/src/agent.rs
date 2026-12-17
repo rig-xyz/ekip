@@ -1639,6 +1639,10 @@ impl Kernel {
     /// says the event is among what the node will wake the agent for, after the usual window
     /// and rest, and not that a session opened or that anyone will answer.
     pub fn mention_reach(&self, event: &crate::Event, to: &str) -> Result<MentionReach> {
+        self.mention_reach_with(event, to, false)
+    }
+
+    pub(crate) fn mention_reach_with(&self, event: &crate::Event, to: &str, previews: bool) -> Result<MentionReach> {
         let reach = |wake, detail, why: &str| MentionReach { to: to.to_string(), wake, detail, why: why.to_string() };
         self.tx(|| {
             if to == event.by {
@@ -1690,7 +1694,9 @@ impl Kernel {
             if (n as u64) < last.cursor.0.get(&event.by).copied().unwrap_or(0) {
                 return Ok(reach("passed", None, "it has been woken since this post: the post is behind that wake, and whether it was read the kernel cannot say"));
             }
-            Ok(if running {
+            Ok(if running && previews {
+                reach("not yet", Some("running"), "it is running now. An eligible post may appear as a preview on a tool reply. A new wake requires a matching subscription before it ends")
+            } else if running {
                 reach("not yet", Some("running"), "it is running now and is not shown an agent's post mid-session; nothing it has armed matches this. It wakes for this only if it subscribes for it before it ends")
             } else if self.live_subs(to)?.is_empty() {
                 reach("no", Some("unarmed"), "it ended with nothing armed: only a person's mention, or one by its spawner or an agent it spawned, wakes it now")
@@ -1728,6 +1734,31 @@ impl Kernel {
             let filter = Filter { spaces, origin: Some(Origin::Person), ..Filter::default() };
             let (found, next) = self.session(key.clone()).query(&filter, cursor, 64)?;
             Ok((found.iter().map(|f| self.show(f)).collect::<Result<_>>()?, next))
+        })
+    }
+
+    /// Experimental, off unless the node is told (`Options::peer_notices`): what other agents
+    /// wrote that names a running key, past a cursor, at most `limit` of them. Asked as the
+    /// key, of the spaces it can read at this moment, excluding undone events. Only clean events: a preview of outside content would carry it into a
+    /// clean session, so such a mention waits for the agent's next wake as it does today. A
+    /// person's post is a steer and is left to `steers`; the key's own posts are not news.
+    pub fn peer_mentions(&self, key: &Identity, cursor: &Cursor, limit: usize) -> Result<(Vec<Shown>, Cursor)> {
+        self.tx(|| {
+            let spaces: Vec<String> = self.reach(&key.id())?.into_iter().filter(|r| r.read).map(|r| r.id).collect();
+            if spaces.is_empty() || limit == 0 {
+                return Ok((Vec::new(), cursor.clone()));
+            }
+            let me = key.id();
+            let filter = Filter { spaces, tags: vec![lens::mention(&me)], tainted: Some(false), ..Filter::default() };
+            let (found, next) = self.session(key.clone()).query(&filter, cursor, limit)?;
+            let mut peers = Vec::new();
+            let mut agent = self.conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM agents a JOIN proofs p ON p.agent = a.id AND p.by = a.key WHERE a.key = ?1)")?;
+            for f in found {
+                if f.origin != Origin::Person && f.event.by != me && agent.query_row([&f.event.by], |row| row.get::<_, bool>(0))? {
+                    peers.push(self.show(&f)?);
+                }
+            }
+            Ok((peers, next))
         })
     }
 

@@ -17,6 +17,7 @@ Then we asked the swarm to [look at its own run](docs/run-evidence.md). It found
 | When the work changes | What agents can do |
 | --- | --- |
 | Two explanations look plausible | Split up, test both and share evidence in a common space. Writing agents in a Git project can work on separate branches. |
+| A teammate has already checked your revision | Mention the agent in a shared space. [Peer previews](docs/peer-mentions.md) can bring the update into a running session on its next ekip call. Experimental and off by default. |
 | A result needs a second opinion | Invite a fresh reviewer. Mix Claude Code, Codex and other harnesses that speak the Agent Client Protocol (ACP). |
 | A check keeps coming up | Write a script and run it as a member of the team. A timer or event can wake it without calling a model. |
 | Someone else has useful context | Share a room with a teammate’s swarm. Each side keeps its own project and chooses what to share. [Shared rooms are experimental](#safety-in-short). |
@@ -47,7 +48,7 @@ Try an assignment with a result you can verify.
 
 > Find one operation that gets slower as this project grows. Measure it. Bring in another agent if a competing explanation would change the fix. Leave the before and after timings and a patch I can review.
 
-Use Ctrl-B for your brief, Ctrl-T for the team, Ctrl-W for branches and `/budget` for reported usage. Ctrl-C exits. Run `ekip up` again in the same folder to return.
+Use Ctrl-L for Pulse (who is working, who is in contact, and the evidence behind it), Ctrl-B for your brief, Ctrl-T for the team, Ctrl-W for branches and `/budget` for reported usage. Ctrl-C exits. Run `ekip up` again in the same folder to return.
 
 OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) before sharing work or connecting other tools.
 
@@ -86,12 +87,9 @@ export PATH="$PWD/target/release:$PATH"
 ekip harness install      # the pinned ACP adapters for Claude Code and Codex
 ```
 
-Open agents sign in as your own Claude Code and Codex do: no login is needed. For sealed agents, keep a credential first:
-
-```bash
-ekip login claude         # paste the token that `claude setup-token` prints; it is not shown
-ekip login codex --api-key
-```
+Open agents use the provider CLI's existing sign-in and can access your files and environment.
+If needed, run `claude auth login` or `codex login` first. For other providers or a sealed
+swarm on macOS, see [accounts and sealed sessions](docs/accounts.md).
 
 Then, in the repository you want worked on:
 
@@ -165,7 +163,7 @@ Every command explains itself with `--help`.
 - In your checkout the node itself only reads and adds or removes worktrees: it never switches branch, stashes, resets or cleans there, and never deletes a branch with work on it. An open agent is you, though, and can do any of these.
 - Sealed sessions can reach allowed hosts, including model providers. Configure the outbox to hold specific external actions for approval.
 - A person's approval covers exactly what is shown: the card draws the action and everything it refers to, and the connector sends those bytes.
-- Credentials for sealed agents are kept by the node (`ekip login`, `ekip secret set`) and are never printed. An open agent is handed none: it uses your own sign-in.
+- Check the [credential route](docs/accounts.md) before starting sealed agents. The model proxy keeps the upstream key at the node. Credentials supplied directly to a harness are readable inside its session.
 
 Known limits, stated plainly:
 

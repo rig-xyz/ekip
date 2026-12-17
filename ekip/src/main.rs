@@ -693,6 +693,9 @@ struct ServeArgs {
     /// Agents that write in a Rust project build where cargo would, inside their worktree, not in a folder the node keeps for each worktree in its state folder (CARGO_TARGET_DIR).
     #[arg(long)]
     no_shared_target: bool,
+    /// Experimental: a running session is also shown short previews of what other agents wrote that mentions it, on the result of its next kernel call. Off by default. Not shown in help.
+    #[arg(long, hide = true)]
+    peer_notices: bool,
 }
 
 impl ServeArgs {
@@ -1516,7 +1519,7 @@ fn options_as(args: &ServeArgs, profile: Profile) -> Result<Options> {
     if profile == Profile::Sealed && !kernel::seal::available() {
         return Err(Error::Bad(format!("this system cannot seal a habitat (no sandbox-exec). Without --sealed, agents run open, as you: `{NAME} serve --open`")));
     }
-    Ok(Options { budget_basis: args.budget_basis, wake, habitats: args.habitats.clone(), profile, max_agents: args.max_agents, caps: Caps { mentions: args.max_mentions }, shared_target: !args.no_shared_target, grace_ms: args.grace, ..Options::default() })
+    Ok(Options { budget_basis: args.budget_basis, wake, habitats: args.habitats.clone(), profile, max_agents: args.max_agents, caps: Caps { mentions: args.max_mentions }, shared_target: !args.no_shared_target, grace_ms: args.grace, peer_notices: args.peer_notices, ..Options::default() })
 }
 
 /// The files in a folder that are private by their names (`seal::PRIVATE`), as paths inside

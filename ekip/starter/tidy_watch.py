@@ -1,6 +1,6 @@
 # The swarm's health check, as a script body: no model turns while all is well.
 # On each wake it reads `inspect`, and posts in the main space only when the set of problems
-# changed since it last posted: a harness installed but signed out, an agent whose last
+# changed since it last posted: a harness seen to be signed out, an agent whose last
 # sessions failed or were capped, a gate stuck. Then it arms its next timer and ends.
 #
 # Seed JSON: {"main": "<space id>", "every_ms": 1800000}
@@ -29,8 +29,12 @@ def main():
     state = call("inspect", {})
     problems = []
     for h in state.get("harnesses", []):
-        if h.get("kind") == "builtin" and h.get("installed") and h.get("logged_in") is False:
-            problems.append("harness " + str(h.get("id")) + " is installed but signed out")
+        # false only when a sign-in was seen to fail; null is unknown: an open harness signs
+        # in as its own program does, which the kernel does not see, and that is no problem
+        if h.get("kind") == "builtin" and h.get("logged_in") is False:
+            what = "lacks a credential a sealed body needs" if h.get("login") == "missing" else "is signed out"
+            fix = h.get("fix")
+            problems.append("harness " + str(h.get("id")) + " " + what + (": " + str(fix) if fix else ""))
     for a in state.get("agents", []):
         name = a.get("label") or a.get("id", "")[:8]
         if (a.get("recent_failures") or 0) >= 2:

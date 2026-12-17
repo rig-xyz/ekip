@@ -5,7 +5,7 @@
 //! `call` runs one tool call of one session. The clock is handed in, so a test can hold it.
 
 use crate::agent::{Agent, How};
-use crate::body::{self, Body, Folder, Habitat, Opening, Profile, Running, Spec};
+use crate::body::{self, Body, Folder, Habitat, Harness, Opening, Profile, Running, Spec};
 use crate::event::{hex, Identity};
 use crate::kernel::{Cursor, Kernel};
 use crate::lens::Caps;
@@ -17,7 +17,7 @@ use crate::wake::{self, Config, Trigger, Waiting};
 use crate::worktree::Worktrees;
 use crate::{guard, inside, prompt, tools, Error, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -63,11 +63,23 @@ pub struct Options {
     /// How long a session that is to be ended (it stalled, or the day's budget is spent) has
     /// to write its journal after it is warned, in milliseconds while the machine is awake.
     pub grace_ms: u64,
+    /// Experimental, off by default: a running session is also shown, on the result of its
+    /// next tool call and after any steer, a short preview of what other agents wrote that
+    /// mentions it (`Kernel::peer_mentions`). Nothing about wakes, digests or cursors in the
+    /// log changes: the mention still reaches its next wake as it does without this.
+    pub peer_notices: bool,
 }
+
+/// With `Options::peer_notices`: at most this many previews on one result, and this many in
+/// one session. What is past either waits for the agent's next wake, as it does today.
+pub const PEER_NOTICES_PER_CALL: usize = 4;
+pub const PEER_NOTICES_PER_SESSION: usize = 16;
+/// The first line of a preview's body, at most this many bytes.
+pub const PEER_PREVIEW_MAX: usize = 240;
 
 impl Default for Options {
     fn default() -> Options {
-        Options { budget_basis: Default::default(), wake: Config::default(), habitats: None, profile: Profile::Sealed, egress: Box::new(Connect), max_agents: 64, caps: Caps::default(), models: Box::new(Forward), shared_target: true, grace_ms: 120_000 }
+        Options { budget_basis: Default::default(), wake: Config::default(), habitats: None, profile: Profile::Sealed, egress: Box::new(Connect), max_agents: 64, caps: Caps::default(), models: Box::new(Forward), shared_target: true, grace_ms: 120_000, peer_notices: false }
     }
 }
 
@@ -112,6 +124,9 @@ pub struct Reply {
     pub notice: Option<Value>,
     /// Said once, when most of what the session may spend is spent.
     pub warning: Option<Value>,
+    /// Experimental (`Options::peer_notices`): what other agents wrote that mentions it, since
+    /// its last call. Always `None` when the option is off.
+    pub peers: Option<Value>,
 }
 
 /// Something whoever runs the node should know. Also what tests read.
@@ -157,7 +172,7 @@ impl std::fmt::Display for Note {
             Note::Closed { agent, wake, how, detail } => write!(f, "session of {agent} {} (wake {wake}): {detail}", how.as_str()),
             Note::Unarmed { agent, wake } => write!(f, "{agent} ended wake {wake} without subscribing: nothing wakes it again but a person (`{} wake`)", crate::NAME),
             Note::CannotRun { agent, why } => write!(f, "{agent} cannot run here, and will be tried again: {why}"),
-            Note::Unwatched { folder, why } => write!(f, "the watched folder {folder} is not looked at: {why}"),
+            Note::Unwatched { folder, why } => write!(f, "watched folder {folder}: {why}"),
             Note::Moved(crate::outbox::Moved::Held { act, tier }) => write!(f, "held {act}: {}", tier.as_str()),
             Note::Moved(crate::outbox::Moved::Released { act }) => write!(f, "released {act} to its adapter"),
             Note::Moved(crate::outbox::Moved::TakenBack { act }) => write!(f, "asked the adapter to take back {act}"),
@@ -222,6 +237,11 @@ struct Live {
     tainted: bool,
     /// How far the session has been told what people wrote.
     steer: Cursor,
+    /// With `Options::peer_notices`: how far it has been told what peers wrote that names it,
+    /// and which mentions it already read directly. Kept here, never in the log.
+    peers: Cursor,
+    peer_reads: HashSet<String>,
+    previews: usize,
     opened_at: u64,
     /// What `Node::awake_ms` said when it opened: its cap counts from here.
     awake_at: u64,
@@ -260,6 +280,8 @@ struct Live {
     /// Step 6d: how many events it has written. A script's session writes at most
     /// `SCRIPT_EMITS_MAX`.
     emits: usize,
+    /// The harness its entry names, and whether it runs open: whose sign-in it uses.
+    sign_in: Option<(Harness, bool)>,
 }
 
 /// An agent this node can run, as last read from the log: what should wake it, and when its
@@ -293,6 +315,11 @@ pub struct Node {
     /// Agents whose body failed to open: how many times in a row, and when to try again.
     /// An agent the node could not open: how many tries in a row, when it tries again, and why.
     held: HashMap<String, (u32, u64, String)>,
+    /// Harnesses whose last session here, open or sealed, failed because the harness was
+    /// not signed in: by harness and whether the session ran open. A later
+    /// session of the same kind that gets through takes it away. Kept for `inspect`, not in
+    /// the log, and so forgotten when the node restarts.
+    signed_out: BTreeSet<(Harness, bool)>,
     /// The keys of the agents this node runs, by identity. Only ever read from the folder of
     /// agent keys: a person's key is in another folder and is never loaded here.
     keys: HashMap<String, Identity>,
@@ -315,7 +342,16 @@ pub struct Node {
     told_stuck: std::collections::HashSet<(String, String)>,
     /// Step 4: each watched folder as last looked at, by folder and space, and when the next
     /// look is due.
-    watched: HashMap<(PathBuf, String), BTreeMap<String, crate::watch::Seen>>,
+    watched: HashMap<(PathBuf, String), crate::watch::Baseline>,
+    /// The watches whose baseline was kept by an earlier node and not yet looked at again:
+    /// what their next look finds changed while no node looked.
+    offline: HashMap<(PathBuf, String), HashSet<PathBuf>>,
+    /// The watches whose folder could not be read at the last look, once a gap was said.
+    gapped: HashSet<(PathBuf, String)>,
+    /// The kept baselines could not be read: each watch says so once, then looks afresh.
+    baselines_lost: bool,
+    // Retry a failed save without replaying changes that were already emitted.
+    baseline_dirty: bool,
     next_look: u64,
     /// A clock that stops while the machine sleeps, when the node was given one.
     awake: Option<Clock>,
@@ -497,6 +533,7 @@ impl Node {
             live: Vec::new(),
             due: HashMap::new(),
             held: HashMap::new(),
+            signed_out: BTreeSet::new(),
             keys: HashMap::new(),
             looked: None,
             reported: HashSet::new(),
@@ -507,6 +544,10 @@ impl Node {
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
             watched: HashMap::new(),
+            offline: HashMap::new(),
+            gapped: HashSet::new(),
+            baselines_lost: false,
+            baseline_dirty: false,
             next_look: 0,
             awake: None,
             _only: only,
@@ -520,6 +561,7 @@ impl Node {
             let agent = node.agent_named(&agent);
             node.notes.push(Note::Worktree { agent, what });
         }
+        node.load_baselines();
         Ok(node)
     }
 
@@ -1065,9 +1107,36 @@ impl Node {
         }
     }
 
+    /// Step 4: the baselines an earlier node kept in `watched.json`. One that cannot be read
+    /// is put aside as `watched.json.bad`, and each watch says so with a gap event.
+    fn load_baselines(&mut self) {
+        let state = self.k.store.state.clone();
+        match crate::watch::baselines(&state) {
+            Ok(all) => {
+                for b in all {
+                    let place = (b.folder.clone(), b.space.clone());
+                    self.offline.insert(place.clone(), HashSet::from([PathBuf::new()]));
+                    self.watched.insert(place, b);
+                }
+            }
+            Err(e) => {
+                self.baselines_lost = true;
+                let why = match std::fs::rename(state.join("watched.json"), state.join("watched.json.bad")) {
+                    Ok(()) => format!("{e}: it is put aside as watched.json.bad, and each folder is looked at afresh"),
+                    Err(moved) => format!("{e}: it could not be put aside ({moved}), and each folder is looked at afresh"),
+                };
+                self.notes.push(Note::Unwatched { folder: "watched.json".into(), why });
+            }
+        }
+    }
+
     /// Step 4: look at each watched folder, and write what changed since the last look as
-    /// events of its adapter, which this node stamps outside. The first look only remembers:
-    /// what changed while no node looked is not known.
+    /// events of its adapter, which this node stamps outside. The last look is kept in
+    /// `watched.json`, so the first look after a start compares to what an earlier node saw:
+    /// its events are tagged `offline`, for only the sum of what changed in between is known.
+    /// A look that fails keeps the last one, and says `gap` once until a look succeeds. With
+    /// no last look (a new watch, or kept baselines that could not be read) a look only
+    /// remembers.
     fn look_at_watched(&mut self) {
         let watches = match crate::watch::watches(&self.k.store.state) {
             Ok(watches) => watches,
@@ -1081,20 +1150,59 @@ impl Node {
         let skip = [self.k.store.dir.clone(), self.k.store.state.clone(), self.habitats()];
         let skip: Vec<PathBuf> = skip.iter().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
         let mut seen_now = HashMap::new();
+        let lost = std::mem::take(&mut self.baselines_lost);
+        let places: HashSet<(PathBuf, String)> = watches.iter().map(|w| (w.folder.clone(), w.space.clone())).collect();
         for w in watches {
             let place = (w.folder.clone(), w.space.clone());
-            let Some((now, cut)) = crate::watch::look(&w.folder, &skip) else {
-                if self.reported.insert(format!("{}|gone", w.folder.display())) {
-                    self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: "it cannot be read".into() });
+            if lost {
+                self.say_gap(&w, "baseline unreadable");
+            }
+            use crate::watch::Coverage;
+            let scan = crate::watch::scan(&w.folder, &skip, crate::watch::FILES);
+            let gap = match &scan {
+                None | Some((_, Coverage::Partial(_))) => Some("unreadable"),
+                Some((_, Coverage::FileLimit)) => Some("file limit"),
+                _ => None,
+            };
+            if let Some(reason) = gap {
+                if self.reported.insert(format!("{}|{reason}", w.folder.display())) {
+                    let why = match &scan {
+                        None => "folder unavailable. Retrying".into(),
+                        Some((_, Coverage::FileLimit)) => format!("over {} files. Tracking a limited set of paths. Narrow the watch", crate::watch::FILES),
+                        _ => "some paths are unreadable. Still watching readable files".into(),
+                    };
+                    self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why });
+                }
+                if !self.gapped.contains(&place) && self.say_gap(&w, reason) {
+                    self.gapped.insert(place.clone());
+                }
+            } else {
+                self.gapped.remove(&place);
+            }
+            let Some((mut now, coverage)) = scan else {
+                if let Some(before) = self.watched.get(&place) {
+                    seen_now.insert(place, before.clone());
                 }
                 continue;
             };
-            if cut && self.reported.insert(format!("{}|cut", w.folder.display())) {
-                self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: format!("only its first {} files, {} folders deep, are looked at", crate::watch::FILES, crate::watch::DEPTH) });
+            // Older nodes saved no baseline. Start with the files we can see,
+            // then keep that set stable even if directory enumeration changes.
+            let previous = self.watched.get(&place);
+            let truncated_seed = coverage == Coverage::FileLimit && previous.is_none_or(|b| b.truncated_seed);
+            if let Some(before) = previous {
+                crate::watch::reconcile(&w.folder, &skip, &before.files, &mut now, &coverage);
             }
-            if let Some(before) = self.watched.get(&place) {
-                let changes = crate::watch::changes(before, &now);
-                if let Err(e) = self.write_changes(&w, &changes, &now) {
+            if coverage == Coverage::DepthLimit && self.reported.insert(format!("{}|cut", w.folder.display())) {
+                self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: format!("only files up to {} folders deep are watched", crate::watch::DEPTH) });
+            }
+            if let Some(before) = previous {
+                let mut changes = crate::watch::changes(&before.files, &now);
+                if before.truncated_seed {
+                    // The first listing within the limit completes the baseline.
+                    // We cannot prove that any newly visible file is new.
+                    changes.retain(|c| !matches!(c, crate::watch::Change::Added(_)));
+                }
+                if let Err(e) = self.write_changes(&w, &changes, &now, self.offline.get(&place)) {
                     if self.reported.insert(format!("{}|{e}", w.folder.display())) {
                         self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: e.to_string() });
                     }
@@ -1103,24 +1211,68 @@ impl Node {
                     continue;
                 }
             }
-            seen_now.insert(place, now);
+            if let Some(previous) = self.offline.remove(&place) {
+                if let Coverage::Partial(mut missing) = coverage {
+                    missing.retain(|path| path.ancestors().any(|a| previous.contains(a)));
+                    if !missing.is_empty() { self.offline.insert(place.clone(), missing); }
+                }
+            }
+            seen_now.insert(place, crate::watch::Baseline { folder: w.folder, space: w.space, files: now, truncated_seed });
+        }
+        // a watch no longer in watches.json is no longer kept
+        self.offline.retain(|p, _| seen_now.contains_key(p));
+        self.gapped.retain(|p| places.contains(p));
+        if self.baseline_dirty || seen_now != self.watched {
+            let all: Vec<_> = seen_now.values().cloned().collect();
+            let saved = crate::watch::set_baselines(&self.k.store.state, &all);
+            self.baseline_dirty = saved.is_err();
+            if let Err(e) = saved {
+                if self.reported.insert(format!("watched.json|{e}")) {
+                    self.notes.push(Note::Unwatched { folder: "watched.json".into(), why: format!("the last look cannot be kept: {e}") });
+                }
+            }
         }
         self.watched = seen_now;
     }
 
-    fn write_changes(&self, w: &crate::watch::Watch, changes: &[crate::watch::Change], now: &BTreeMap<String, crate::watch::Seen>) -> Result<()> {
+    /// One event in the watch's space that says its changes are not all known. False when it
+    /// could not be written.
+    fn say_gap(&mut self, w: &crate::watch::Watch, why: &str) -> bool {
+        let written = self.k.store.load_agent_key(&w.key).and_then(|key| {
+            let body = json!({ "gap": why }).to_string();
+            self.k.session(key).emit(&w.space, crate::Content::Text(body), &[], &["file".to_string(), "gap".to_string()], None, None).map(|_| ())
+        });
+        match written {
+            Ok(()) => true,
+            Err(e) => {
+                if self.reported.insert(format!("{}|{e}", w.folder.display())) {
+                    self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: e.to_string() });
+                }
+                false
+            }
+        }
+    }
+
+    fn write_changes(&self, w: &crate::watch::Watch, changes: &[crate::watch::Change], now: &BTreeMap<String, crate::watch::Seen>, offline: Option<&HashSet<PathBuf>>) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
         let adapter = self.k.session(self.k.store.load_agent_key(&w.key)?);
+        let tags = |word: &str, path: Option<&str>| {
+            let mut tags = vec!["file".to_string(), word.to_string()];
+            if offline.is_some_and(|roots| path.is_none_or(|p| std::path::Path::new(p).ancestors().any(|a| roots.contains(a)))) {
+                tags.push("offline".to_string());
+            }
+            tags
+        };
         self.k.batch(|| {
             for change in changes.iter().take(crate::watch::EVENTS) {
                 let body = crate::watch::body(&w.folder, change, now);
-                adapter.emit(&w.space, crate::Content::Text(body), &[], &["file".to_string(), change.word().to_string()], None, None)?;
+                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags(change.word(), Some(change.path())), None, None)?;
             }
             if changes.len() > crate::watch::EVENTS {
                 let body = json!({ "changes": changes.len(), "shown": crate::watch::EVENTS }).to_string();
-                adapter.emit(&w.space, crate::Content::Text(body), &[], &["file".to_string(), "more".to_string()], None, None)?;
+                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags("more", None), None, None)?;
             }
             Ok(())
         })
@@ -1275,6 +1427,16 @@ impl Node {
             if let (Some(said), Some(key)) = (&ended.said, self.keys.get(&live.agent.key)) {
                 let said = guard::cut(said, &live.handed);
                 let _ = self.k.send_last_words(&live.agent, key, &live.wake, &said, live.tainted);
+            }
+        }
+        // what `inspect` says of the harness's sign-in: a session that was told it is not
+        // signed in says so, and one of the same kind that ran a turn takes it back. Not the
+        // harness's own words, which are not the kernel's to show
+        if let Some(kind) = live.sign_in {
+            if ended.signed_out {
+                self.signed_out.insert(kind);
+            } else if how == How::Ended || ended.usage.get("turns").is_some_and(|&turns| turns > 0) {
+                self.signed_out.remove(&kind);
             }
         }
         self.notes.push(Note::Closed { agent: live.agent.key.clone(), wake: live.wake.clone(), how, detail });
@@ -1502,6 +1664,9 @@ impl Node {
             tainted: opened.digest.tainted,
             started_tainted: opened.digest.tainted,
             steer: opened.digest.cursor.parse()?,
+            peers: opened.digest.cursor.parse()?,
+            peer_reads: HashSet::new(),
+            previews: 0,
             opened_at: now,
             awake_at,
             cap_ms: spec.as_ref().and_then(|s| s.caps.ms).map_or(self.options.wake.session_cap_ms, |ms| ms.min(self.options.wake.session_cap_ms)),
@@ -1519,9 +1684,53 @@ impl Node {
             armed: false,
             model: metered.map(|m| m.lease),
             sealed: habitat.profile() == Profile::Sealed,
+            sign_in: spec.as_ref().and_then(|s| s.harness).filter(|_| !is_script).map(|h| (h, open)),
             emits: 0,
         });
         Ok(())
+    }
+
+    /// Experimental: the previews of peers' mentions a session has not been told of, bounded
+    /// per call and per session. An event the result itself holds is not said again, and is
+    /// not said later either. A failure to look is said as nothing: the wake path is untouched.
+    fn peer_notice(&mut self, at: usize, key: &Identity, result: &Value) -> Option<Value> {
+        let live = &mut self.live[at];
+        let room = PEER_NOTICES_PER_SESSION.saturating_sub(live.previews).min(PEER_NOTICES_PER_CALL);
+        if room == 0 {
+            return None;
+        }
+        // A query may have returned more mentions than fit on this page of previews.
+        // Remember direct reads across calls. If the bounded set fills, fall back to
+        // ordinary wakes for the rest of this session rather than repeat a read.
+        let tag = crate::lens::mention(&key.id());
+        let reads = result["events"].as_array().into_iter().flatten().chain(result.get("event"));
+        for found in reads {
+            let event = &found["event"];
+            let Some(id) = event["id"].as_str() else { continue };
+            if event["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == tag.as_str())) {
+                if live.peer_reads.len() >= tools::QUERY_MAX {
+                    live.previews = PEER_NOTICES_PER_SESSION;
+                    return None;
+                }
+                live.peer_reads.insert(id.to_owned());
+            }
+        }
+        let (found, next) = self.k.peer_mentions(key, &live.peers, room).ok()?;
+        live.peers = next;
+        let mut events = Vec::new();
+        for shown in found {
+            if live.peer_reads.remove(&shown.id) {
+                continue;
+            }
+            live.previews += 1;
+            let line = shown.body.as_deref().map(crate::lens::first_line).or_else(|| shown.large.as_ref().map(|l| l.line.clone())).unwrap_or_default();
+            let mut end = line.len().min(PEER_PREVIEW_MAX);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            events.push(json!({ "id": shown.id, "by": shown.by, "label": shown.label, "in": shown.space, "origin": shown.origin, "line": &line[..end] }));
+        }
+        (!events.is_empty()).then(|| json!({ "notice": prompt::PEERS, "events": events }))
     }
 
     /// One tool call. The token says which session is calling, and with that which agent:
@@ -1530,7 +1739,7 @@ impl Node {
     pub fn call(&mut self, token: &str, tool: &str, args: Value) -> Reply {
         let hashed = token_hash(token);
         let Some(at) = self.live.iter().position(|l| l.token == hashed) else {
-            return Reply { ok: false, value: json!({ "error": "this token is not of an open session" }), notice: None, warning: None };
+            return Reply { ok: false, value: json!({ "error": "this token is not of an open session" }), notice: None, warning: None, peers: None };
         };
         // A key can become a person's while its session runs: a person names it one. What the
         // session wrote from then on would be stamped as a person's, so there is no then on.
@@ -1544,14 +1753,14 @@ impl Node {
                 let why = "its spawn was undone";
                 let ended = stopped(&mut live, why.to_string());
                 let _ = self.close(live, How::Capped, ended);
-                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None };
+                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None, peers: None };
             }
             _ => {
                 let mut live = self.live.remove(at);
                 let why = "its key is a person's, and a person is never run as an agent";
                 let ended = stopped(&mut live, why.to_string());
                 let _ = self.close(live, How::Capped, ended);
-                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None };
+                return Reply { ok: false, value: json!({ "error": format!("this session is over: {why}") }), notice: None, warning: None, peers: None };
             }
         }
         if tool == "spawn" {
@@ -1561,7 +1770,7 @@ impl Node {
         // A credential handed to this session does not go into the log, in a body, a tag, a
         // seed or anywhere else a call can carry it. A safety net, not a wall: see `guard.rs`.
         if guard::holds(&args, &self.live[at].handed) {
-            return Reply { ok: false, value: json!({ "error": "refused: this holds a credential that was handed to this session, and no credential goes into the log", "refused": true }), notice: None, warning: None };
+            return Reply { ok: false, value: json!({ "error": "refused: this holds a credential that was handed to this session, and no credential goes into the log", "refused": true }), notice: None, warning: None, peers: None };
         }
         let asked_timer = args.get("timer").and_then(Value::as_u64);
         let (key, was_tainted, cursor) = (self.live[at].key.clone(), self.live[at].tainted, self.live[at].steer.clone());
@@ -1576,6 +1785,7 @@ impl Node {
         let marked_writes = |name: &str| !bodies.contains_key(name) && filed.get(name).is_some_and(|s| s.writes);
         let sealed_bodies: Vec<String> = bodies.keys().chain(filed.keys()).filter(|n| self.runs_sealed(n)).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let host = tools::Host {
+            peer_notices: self.options.peer_notices,
             has_body: &|name| bodies.contains_key(name) || filed.contains_key(name),
             max_agents: self.options.max_agents,
             files: Some(&folder),
@@ -1606,8 +1816,8 @@ impl Node {
         }
         let tainted = session.tainted();
         let mut reply = match outcome {
-            Ok(value) => Reply { ok: true, value, notice: None, warning: None },
-            Err(e) => Reply { ok: false, value: json!({ "error": e.to_string(), "refused": held || wrapping_up || shaped || flooding || matches!(e, Error::Refused(_)) }), notice: None, warning: None },
+            Ok(value) => Reply { ok: true, value, notice: None, warning: None, peers: None },
+            Err(e) => Reply { ok: false, value: json!({ "error": e.to_string(), "refused": held || wrapping_up || shaped || flooding || matches!(e, Error::Refused(_)) }), notice: None, warning: None, peers: None },
         };
         // a timer under the node's floor is kept as written and fires at the floor: say so
         let floor = self.options.wake.timer_floor_ms;
@@ -1623,6 +1833,9 @@ impl Node {
             if !steers.is_empty() {
                 reply.notice = Some(json!({ "notice": prompt::STEER, "events": steers }));
             }
+        }
+        if self.options.peer_notices {
+            reply.peers = self.peer_notice(at, &key, &reply.value);
         }
         // most of what the session may spend is spent: by the clock its cap is held to, or by
         // the body's own count
@@ -1646,6 +1859,60 @@ impl Node {
             reply.warning = Some(json!({ "notice": told }));
         }
         reply
+    }
+
+    /// What `inspect` says of a harness's sign-in: `logged_in`, a word for it and what to do.
+    /// An open session signs in as the harness's own program does, which ekip does not see:
+    /// a credential missing from the vault does not make it signed out. Only what was seen
+    /// says so: a session here that the harness told it is not signed in, or a sealed body
+    /// whose entry names a secret that is not kept. Then `logged_in` is false and the words
+    /// say what to run. A credential kept says true; anything else is unknown, and null.
+    fn sign_in_of(&self, harness: Harness, kept: bool, has_secret: &dyn Fn(&str) -> bool) -> (Value, &'static str, Vec<String>) {
+        let id = match harness {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Agy => "agy",
+        };
+        let login = |secret: &str| match secret {
+            "claude" => format!("`{} login claude`", crate::NAME),
+            "openai" => format!("`{} login codex --api-key`", crate::NAME),
+            "codex" => format!("`{} login codex --codex-main-sign-in`", crate::NAME),
+            "gemini" => format!("`{} login agy --api-key`", crate::NAME),
+            other => format!("`{} secret set {other}`", crate::NAME),
+        };
+        let mut fix = Vec::new();
+        if self.signed_out.contains(&(harness, true)) {
+            fix.push(format!("an open session found {id} signed out: sign in with the {id} program itself, as you usually do, and wake the agent again"));
+        }
+        if self.signed_out.contains(&(harness, false)) {
+            let secret = match harness {
+                Harness::Claude => "claude",
+                Harness::Codex => "openai",
+                Harness::Agy => "gemini",
+            };
+            fix.push(format!("a sealed session found {id} signed out: keep a fresh credential with {}", login(secret)));
+        }
+        let signed_out = !fix.is_empty();
+        for (name, spec) in &self.filed {
+            if spec.harness != Some(harness) || self.bodies.contains_key(name) || !self.runs_sealed(name) {
+                continue;
+            }
+            let needs: BTreeSet<&String> = spec.secret_env.values().chain(spec.secret_files.values()).chain(spec.metered.iter().map(|route| &route.secret)).collect();
+            for secret in needs.into_iter().filter(|secret| !has_secret(secret)) {
+                fix.push(format!("the sealed body \"{name}\" needs the secret \"{secret}\", and none is kept: {}", login(secret)));
+            }
+        }
+        match (signed_out, fix.is_empty(), kept) {
+            (true, ..) => (json!(false), "signed_out", fix),
+            (false, false, _) => (json!(false), "missing", fix),
+            (.., true) => (json!(true), "kept", fix),
+            _ => (Value::Null, "unknown", fix),
+        }
+    }
+
+    /// Read-only snapshot of the swarm, as the `inspect` tool gives it.
+    pub fn inspect(&self, scope: Option<&str>) -> Value {
+        self.inspect_state(scope)
     }
 
     /// Step 6h: read-only, kernel-observed snapshot of the swarm's live health and configuration.
@@ -1689,13 +1956,21 @@ impl Node {
                 std::env::var_os("PATH")
                     .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
             };
-            let vault = crate::store::Vault::of_machine().ok();
-            let has_secret = |s: &str| vault.as_ref().and_then(|v| v.load(s).ok().flatten()).is_some();
+            // as a session finds them: this swarm's own vault, then the machine's
+            let has_secret = |s: &str| self.k.store.load_secret(s).is_ok();
             let mut harnesses = vec![
-                json!({ "id": "claude", "kind": "builtin", "installed": on_path("claude"), "logged_in": has_secret("claude") }),
-                json!({ "id": "codex", "kind": "builtin", "installed": on_path("codex"), "logged_in": has_secret("openai") || has_secret("codex"), "auth_mode": if has_secret("openai") { "api_key" } else if has_secret("codex") { "main_sign_in" } else { "none" } }),
-                json!({ "id": "agy", "kind": "builtin", "installed": on_path("agy"), "logged_in": has_secret("gemini") }),
+                json!({ "id": "claude", "kind": "builtin", "installed": on_path("claude") }),
+                json!({ "id": "codex", "kind": "builtin", "installed": on_path("codex"), "auth_mode": if has_secret("openai") { "api_key" } else if has_secret("codex") { "main_sign_in" } else { "none" } }),
+                json!({ "id": "agy", "kind": "builtin", "installed": on_path("agy") }),
             ];
+            for (row, harness, kept) in [(0, Harness::Claude, has_secret("claude")), (1, Harness::Codex, has_secret("openai") || has_secret("codex")), (2, Harness::Agy, has_secret("gemini"))] {
+                let (logged_in, login, fix) = self.sign_in_of(harness, kept, &has_secret);
+                harnesses[row]["logged_in"] = logged_in;
+                harnesses[row]["login"] = json!(login);
+                if !fix.is_empty() {
+                    harnesses[row]["fix"] = json!(fix.join("; "));
+                }
+            }
             let tools_dir = std::env::var_os(format!("{}_TOOLS", crate::NAME.to_uppercase()))
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -1874,6 +2149,31 @@ impl Node {
         }
 
         Value::Object(out)
+    }
+}
+
+impl Node {
+    /// On an orderly shutdown stop accepting calls first, then give all harnesses one
+    /// shared interval to return final usage on cancellation. No ticks or new wakes.
+    /// Drop still stops stragglers and records each interruption as lost.
+    pub(crate) fn cancel_on_shutdown(&mut self) {
+        use std::time::{Duration, Instant};
+        self.tokens.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let started = Instant::now();
+        let mut pending = Vec::new();
+        for live in &mut self.live {
+            if live.running.wind_down() {
+                pending.push(live);
+            } else {
+                live.running.stop();
+            }
+        }
+        while !pending.is_empty() && started.elapsed() < Duration::from_secs(2) {
+            pending.retain_mut(|live| live.running.poll().is_none());
+            if !pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
 

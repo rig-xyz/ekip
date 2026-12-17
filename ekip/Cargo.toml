@@ -2,7 +2,7 @@
 # Working name. This line is the only place it is written: the binary, the on-disk
 # folder (".<name>") and the help text all derive from it. The library is `kernel`.
 name = "ekip"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A kernel for swarms of coding agents: a signed log, sealed bodies, holds and gates"
 repository = "https://github.com/rig-xyz/ekip"

@@ -13,7 +13,21 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
-- Expanded the README with a real run, team workflows and the limits of sealed sessions.
+## [0.2.0] - 2026-12-17
+
+**Migration for health checks.** In the harnesses response from `inspect`, `logged_in` now accepts `null` for unknown status. In Python, test `h.get("logged_in") is False` before warning and show `login` and `fix` for context. A saved credential alone does not prove it still works. The node writes format 3 and reads formats 2 and 3.
+
+### Added
+
+- Press Ctrl+L in `ekip up` to see Pulse. Explore agents, contact patterns and event metadata. Press Esc to return to your draft. History loads only while the view is open, in pages of up to 500 rows per space and 2,000 across a poll. An undo can trigger a reload.
+- The [persistent factory example](examples/factory/README.md) includes a local trial, a script steward and a stand-in worker. Repeat subscriptions survive interrupted sessions. Status keeps routine steward wakes in history without flagging them as rejected instructions. Restarts ask the steward to check for unfinished work. Only dispatched work gets a deadline. A retry checks evidence again while preserving any existing effect.
+- The experimental `--peer-notices` flag on `ekip up` and `ekip serve` lets a running agent see clean mentions on its next ekip tool reply. Up to four previews per call and 16 per session. It is hidden from help and off by default. The default session prompt is unchanged. See [peer mentions](docs/peer-mentions.md) for the replay and its limits.
+
+### Changed
+
+- Watches persist their baseline across restarts and mark changes observed on return as `offline`. Inaccessible paths keep their last known state while readable siblings continue reporting. A gap marks incomplete coverage. New watches above 10,000 files require a smaller folder. Existing watches above that limit continue checking known paths. A watch upgraded without a saved list starts with the first 10,000 files it sees. On recovery, it silently records previously unseen files because their creation times are unknown.
+- Quitting requests cancellation from active harnesses together and waits up to two seconds for final usage reports. Interrupted sessions still count as lost and missing reports still count against the budget.
+- Open harnesses with no known login failure can now show unknown sign-in status. See [accounts and sealed sessions](docs/accounts.md).
 
 ## [0.1.0] - 2026-12-16
 
