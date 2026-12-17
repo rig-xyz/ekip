@@ -899,7 +899,7 @@ fn draw_agents(buf: &mut Buffer, body: Rect, p: &mut PulseView, snap: &Snapshot,
         parts.push(format!("open sessions ~{} estimated, not settled", num(live_est)));
     }
     if p.catching_up {
-        parts.push("reading older events…".to_string());
+        parts.push("loading history, newest events may be missing…".to_string());
     }
     if p.refused > 0 {
         parts.push(format!("{} spaces not readable", p.refused));

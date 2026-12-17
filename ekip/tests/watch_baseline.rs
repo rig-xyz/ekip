@@ -270,6 +270,9 @@ fn a_readable_sibling_keeps_reporting_while_a_child_is_unreadable() {
     w.advance(kernel::watch::EVERY_MS);
     let during = written(&w);
     fs::set_permissions(&child, Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        assert!(w.node.notes.iter().any(|n| n.to_string().contains("Still watching readable files")));
+    }
     w.advance(kernel::watch::EVERY_MS);
     assert_eq!(during.len(), 1 + usize::from(denied));
     let edit = during.last().unwrap();
@@ -304,4 +307,53 @@ fn over_capacity_keeps_tracking_known_files_without_admitting_arbitrary_replacem
     assert_eq!(said[1].1["path"], "roadmap.md");
     assert_eq!(written(&w), said);
     assert!(rejected.unwrap_err().to_string().contains("10000"));
+}
+
+/// A v0.1.0 watch has no saved file list. Its first truncated scan establishes
+/// a bounded baseline, including across a restart before full discovery.
+#[test]
+fn an_oversized_watch_without_a_baseline_tracks_edits_and_recovers_without_false_additions() {
+    use std::fs;
+    let mut w = world("upgrade-over-limit");
+    let files = folder("upgrade-files");
+    let deps = files.join("deps");
+    fs::create_dir(&deps).unwrap();
+    fs::write(files.join("roadmap.md"), "v1").unwrap();
+    kernel::watch::add(&w.node.k, "ada", &files, &w.board).unwrap();
+    for n in 0..kernel::watch::FILES + 2 {
+        fs::File::create(deps.join(n.to_string())).unwrap();
+    }
+    w.advance(kernel::watch::EVERY_MS);
+    assert_eq!(written(&w), vec![(tags(&["file", "gap"]), serde_json::json!({"gap":"file limit"}))]);
+    fs::write(files.join("roadmap.md"), "version two").unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let said = written(&w);
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1].0, tags(&["file", "changed"]));
+    assert_eq!(said[1].1["path"], "roadmap.md");
+
+    // Choose an omitted path without assuming a filesystem enumeration order.
+    let saved = kernel::watch::baselines(&w.node.k.store.state).unwrap();
+    let known = &saved[0].files;
+    assert_eq!(known.len(), kernel::watch::FILES);
+    let missed = (0..kernel::watch::FILES + 2).map(|n| format!("deps/{n}"))
+        .find(|p| !known.contains_key(p)).unwrap();
+    let mut w = restart(w);
+    fs::write(files.join("roadmap.md"), "edited offline").unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    assert!(written(&w).iter().any(|(t, e)| *t == tags(&["file", "changed", "offline"]) && e["path"] == "roadmap.md"));
+    for p in known.keys().filter(|p| p.starts_with("deps/")).take(4) {
+        fs::remove_file(files.join(p)).unwrap();
+    }
+    w.advance(kernel::watch::EVERY_MS);
+    let recovered = written(&w);
+    assert_eq!(recovered.iter().filter(|(_, e)| e["change"] == "removed").count(), 4);
+    assert!(!recovered.iter().any(|(_, e)| e["change"] == "added"));
+    fs::write(files.join(&missed), "now visible").unwrap();
+    fs::write(files.join("new.txt"), "new").unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let after = written(&w);
+    assert!(after.iter().any(|(_, e)| e["change"] == "changed" && e["path"] == missed));
+    assert!(after.iter().any(|(_, e)| e["change"] == "added" && e["path"] == "new.txt"));
+    fs::remove_dir_all(files).unwrap();
 }

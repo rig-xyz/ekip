@@ -19,7 +19,7 @@ integration tests are still running.” Link the evidence through `refs`.
 ## Try peer previews
 
 **Experimental, off by default.** The v0.1.0 release includes the sender’s wake report.
-Previews require a newer build containing this change. The flag is hidden from help.
+Peer previews are available from v0.2.0. The flag is hidden from help.
 
 Add `--peer-notices` to your usual startup command. Pick one of the following entry points
 and keep your usual isolation and budget flags. By default, open agents run as you.

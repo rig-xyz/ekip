@@ -34,13 +34,13 @@ an unknown figure, `-` for none, `›` for the selection).
 | One 15-minute horizon for every chart, labelled; coverage line says when history and live readings begin | yes |
 | Reference sizes 189x54, 130x41, 80x24, and tiny terminals keep the nav and a way out | yes |
 | Plugins, collectors, telemetry export, replay controls, a horizon picker | deferred (not built) |
-| An event undone after Pulse read it | stays counted until the terminal restarts |
+| An event undone after Pulse read it | triggers a history reload on the next open poll |
 | Per-route "recent" ticks and contact tables at very large swarm sizes | drawn per frame from bounded data; not profiled beyond the 60,000-event stream test |
 
 ### Agents, 189x54
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                                                                                     Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                                                                                   Charts 15m
  Sessions                                              2 open   Messages                                             2 / min   Settled usage                                            58k
                                                   █ ▃ █ ▃ █ ▃                      █                                                                                              ▂   ▅   █
                                                   █ █ █ █ █ █                      █                                                                                  ▁   ▄   ▇   █   █   █
@@ -92,14 +92,14 @@ an unknown figure, `-` for none, `›` for the selection).
 
 
 
- History from 09:25  ·  live readings since 09:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
+ History from 14:25  ·  live readings since 14:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
  Esc Chat   Tab View   ↑↓ Select   Enter Details   c Customize charts   ? Help   Ctrl+L Chat
 ```
 
 ### Agents, 130x41
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                          Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                        Charts 15m
  Sessions                          2 open   Messages                         2 / min   Settled usage                         58k
                                  ██▄█▇▅█▄               █                                                              ▂  ▄ ▆  █
                                 █████████   ▃▃      ▃   █   ▃     ▃ ▃       ▃▃                              ▂  ▄ ▆  █  █  █ █  █
@@ -138,14 +138,14 @@ an unknown figure, `-` for none, `›` for the selection).
 
 
 
- History from 09:25  ·  live readings since 09:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
+ History from 14:25  ·  live readings since 14:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
  Esc Chat   Tab View   ↑↓ Select   Enter Details   c Customize charts   ? Help   Ctrl+L Chat
 ```
 
 ### Agents, 80x24
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                        Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                      Charts 15m
  Sessions                       2 open   Messages                      2 / min
                               ▄█▅▇█▄█▄              █        █
                               ████████   ▃▃ ▃       █        █         ▃
@@ -167,14 +167,14 @@ an unknown figure, `-` for none, `›` for the selection).
 
 
 
- History from 09:25  ·  live readings since 09:25  ·  1 closes reported no usa…
+ History from 14:25  ·  live readings since 14:25  ·  1 closes reported no usa…
  Esc Chat   Tab View   ↑↓ Select   Enter Details   c Charts   ? Help
 ```
 
 ### Agents with details, 130x41
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                          Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                        Charts 15m
  Sessions                          2 open   Messages                         2 / min   Settled usage                         58k
                                  ██▄█▇▅█▄               █                                                              ▂  ▄ ▆  █
                                 █████████   ▃▃      ▃   █   ▃     ▃ ▃       ▃▃                              ▂  ▄ ▆  █  █  █ █  █
@@ -213,14 +213,14 @@ an unknown figure, `-` for none, `›` for the selection).
 
 
 
- History from 09:25  ·  live readings since 09:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
+ History from 14:25  ·  live readings since 14:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
  Esc Back   ↑↓ Select   Enter Close   Ctrl+L Chat
 ```
 
 ### Customize charts, 130x41
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                          Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                        Charts 15m
  Sessions                          2 open   Messages                         2 / min   Settled usage                         58k
                                  ██▄█▇▅█▄               █                                                              ▂  ▄ ▆  █
                                 █████████   ▃▃      ▃   █   ▃     ▃ ▃       ▃▃                              ▂  ▄ ▆  █  █  █ █  █
@@ -259,14 +259,14 @@ an unknown figure, `-` for none, `›` for the selection).
 
 
 
- History from 09:25  ·  live readings since 09:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
+ History from 14:25  ·  live readings since 14:25  ·  1 closes reported no usage  ·  open sessions ~4.5k estimated, not settled
  ↑↓ Slot   ←→ Chart   Enter Done   Esc Done   Ctrl+L Chat
 ```
 
 ### Topology, 189x54
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                                                                                     Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                                                                                   Charts 15m
  Mixed   ·   7 agents   ·   7 links   ·   2.00 avg contacts   ·   33% density                                                                            Hub  lead hhhhhhhh   34/38 mentions
 
  Linked agents                   7/7  Two-way links                   1/7  Centralization                   93%  Hub share                       89%  Paths w/o hub                   1/15
@@ -325,7 +325,7 @@ an unknown figure, `-` for none, `›` for the selection).
 ### Topology, 130x41
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                          Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                        Charts 15m
  Mixed   ·   7 agents   ·   7 links   ·   2.00 avg contacts   ·   33% density                 Hub  lead hhhhhhhh   34/38 mentions
 
  Linked agents       7/7  Two-way links        1/7  Centralization      93%  Hub share            89%  Paths w/o hub       1/15
@@ -371,7 +371,7 @@ an unknown figure, `-` for none, `›` for the selection).
 ### Topology, 80x24
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                        Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                      Charts 15m
  Mixed   ·   7 agents   ·   7 links                          Hub  lead hhhhhhhh
 
  Linked        7/7  Two-way        1/7  Hub share     89%  Paths         1/15
@@ -400,45 +400,45 @@ an unknown figure, `-` for none, `›` for the selection).
 ### Events, 130x41
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                                                                          Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                                                                        Charts 15m
  TIME     SPACE        WRITER                 KIND     MENTIONS                                                       NOTE
- 09:39:28 #work        › critic eeeeeeee      mention  lead hhhhhhhh
- 09:39:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
- 09:38:35 #work        planner ffffffff       mention  lead hhhhhhhh
- 09:38:14 #work        writer cccccccc        mention  lead hhhhhhhh
- 09:37:40 #work        checker bbbbbbbb       mention  writer cccccccc
- 09:37:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
- 09:37:21 #work        tester dddddddd        mention  lead hhhhhhhh
- 09:37:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
- 09:36:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
- 09:36:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
- 09:35:35 #work        planner ffffffff       mention  lead hhhhhhhh
- 09:35:14 #work        writer cccccccc        mention  lead hhhhhhhh
- 09:34:21 #work        tester dddddddd        mention  lead hhhhhhhh
- 09:34:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
- 09:33:40 #work        checker bbbbbbbb       mention  writer cccccccc
- 09:33:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
- 09:33:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
- 09:33:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
- 09:32:35 #work        planner ffffffff       mention  lead hhhhhhhh
- 09:32:14 #work        writer cccccccc        mention  lead hhhhhhhh
- 09:31:21 #work        tester dddddddd        mention  lead hhhhhhhh
- 09:31:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
- 09:30:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
- 09:30:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
- 09:29:40 #work        checker bbbbbbbb       mention  writer cccccccc
- 09:29:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
- 09:29:35 #work        planner ffffffff       mention  lead hhhhhhhh
- 09:29:14 #work        writer cccccccc        mention  lead hhhhhhhh
- 09:28:21 #work        tester dddddddd        mention  lead hhhhhhhh
- 09:28:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
- 09:27:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
- 09:27:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
- 09:26:35 #work        planner ffffffff       mention  lead hhhhhhhh
- 09:26:14 #work        writer cccccccc        mention  lead hhhhhhhh
- 09:25:40 #work        checker bbbbbbbb       mention  writer cccccccc
- 09:25:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
- 09:25:21 #work        tester dddddddd        mention  lead hhhhhhhh
+ 14:39:28 #work        › critic eeeeeeee      mention  lead hhhhhhhh
+ 14:39:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
+ 14:38:35 #work        planner ffffffff       mention  lead hhhhhhhh
+ 14:38:14 #work        writer cccccccc        mention  lead hhhhhhhh
+ 14:37:40 #work        checker bbbbbbbb       mention  writer cccccccc
+ 14:37:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
+ 14:37:21 #work        tester dddddddd        mention  lead hhhhhhhh
+ 14:37:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
+ 14:36:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
+ 14:36:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
+ 14:35:35 #work        planner ffffffff       mention  lead hhhhhhhh
+ 14:35:14 #work        writer cccccccc        mention  lead hhhhhhhh
+ 14:34:21 #work        tester dddddddd        mention  lead hhhhhhhh
+ 14:34:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
+ 14:33:40 #work        checker bbbbbbbb       mention  writer cccccccc
+ 14:33:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
+ 14:33:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
+ 14:33:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
+ 14:32:35 #work        planner ffffffff       mention  lead hhhhhhhh
+ 14:32:14 #work        writer cccccccc        mention  lead hhhhhhhh
+ 14:31:21 #work        tester dddddddd        mention  lead hhhhhhhh
+ 14:31:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
+ 14:30:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
+ 14:30:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
+ 14:29:40 #work        checker bbbbbbbb       mention  writer cccccccc
+ 14:29:35 #work        planner ffffffff       mention  lead hhhhhhhh
+ 14:29:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
+ 14:29:14 #work        writer cccccccc        mention  lead hhhhhhhh
+ 14:28:21 #work        tester dddddddd        mention  lead hhhhhhhh
+ 14:28:00 #work        builder aaaaaaaa       mention  lead hhhhhhhh
+ 14:27:28 #work        critic eeeeeeee        mention  lead hhhhhhhh
+ 14:27:07 #work        checker bbbbbbbb       mention  lead hhhhhhhh
+ 14:26:35 #work        planner ffffffff       mention  lead hhhhhhhh
+ 14:26:14 #work        writer cccccccc        mention  lead hhhhhhhh
+ 14:25:40 #work        checker bbbbbbbb       mention  writer cccccccc
+ 14:25:30 #work        lead hhhhhhhh          mention  builder aaaaaaaa
+ 14:25:21 #work        tester dddddddd        mention  lead hhhhhhhh
  Metadata only  ·  newest first  ·  38 kept
  Esc Chat   Tab View   ↑↓ Select   Enter Details   ? Help   Ctrl+L Chat
 ```
@@ -446,28 +446,28 @@ an unknown figure, `-` for none, `›` for the selection).
 ### Events, 80x24
 
 ```text
- ekip  Pulse   1 Agents   2 Topology   3 Events                        Last 15m
+ ekip  Pulse   1 Agents   2 Topology   3 Events                      Charts 15m
  TIME     SPACE        WRITER                 KIND     MENTIONS
- 09:39:28 #work        › critic eeeeeeee      mention  lead hhhhh…
- 09:39:07 #work        checker bbbbbbbb       mention  lead hhhhh…
- 09:38:35 #work        planner ffffffff       mention  lead hhhhh…
- 09:38:14 #work        writer cccccccc        mention  lead hhhhh…
- 09:37:40 #work        checker bbbbbbbb       mention  writer ccc…
- 09:37:30 #work        lead hhhhhhhh          mention  builder aa…
- 09:37:21 #work        tester dddddddd        mention  lead hhhhh…
- 09:37:00 #work        builder aaaaaaaa       mention  lead hhhhh…
- 09:36:28 #work        critic eeeeeeee        mention  lead hhhhh…
- 09:36:07 #work        checker bbbbbbbb       mention  lead hhhhh…
- 09:35:35 #work        planner ffffffff       mention  lead hhhhh…
- 09:35:14 #work        writer cccccccc        mention  lead hhhhh…
- 09:34:21 #work        tester dddddddd        mention  lead hhhhh…
- 09:34:00 #work        builder aaaaaaaa       mention  lead hhhhh…
- 09:33:40 #work        checker bbbbbbbb       mention  writer ccc…
- 09:33:30 #work        lead hhhhhhhh          mention  builder aa…
- 09:33:28 #work        critic eeeeeeee        mention  lead hhhhh…
- 09:33:07 #work        checker bbbbbbbb       mention  lead hhhhh…
- 09:32:35 #work        planner ffffffff       mention  lead hhhhh…
- 09:32:14 #work        writer cccccccc        mention  lead hhhhh…
+ 14:39:28 #work        › critic eeeeeeee      mention  lead hhhhh…
+ 14:39:07 #work        checker bbbbbbbb       mention  lead hhhhh…
+ 14:38:35 #work        planner ffffffff       mention  lead hhhhh…
+ 14:38:14 #work        writer cccccccc        mention  lead hhhhh…
+ 14:37:40 #work        checker bbbbbbbb       mention  writer ccc…
+ 14:37:30 #work        lead hhhhhhhh          mention  builder aa…
+ 14:37:21 #work        tester dddddddd        mention  lead hhhhh…
+ 14:37:00 #work        builder aaaaaaaa       mention  lead hhhhh…
+ 14:36:28 #work        critic eeeeeeee        mention  lead hhhhh…
+ 14:36:07 #work        checker bbbbbbbb       mention  lead hhhhh…
+ 14:35:35 #work        planner ffffffff       mention  lead hhhhh…
+ 14:35:14 #work        writer cccccccc        mention  lead hhhhh…
+ 14:34:21 #work        tester dddddddd        mention  lead hhhhh…
+ 14:34:00 #work        builder aaaaaaaa       mention  lead hhhhh…
+ 14:33:40 #work        checker bbbbbbbb       mention  writer ccc…
+ 14:33:30 #work        lead hhhhhhhh          mention  builder aa…
+ 14:33:28 #work        critic eeeeeeee        mention  lead hhhhh…
+ 14:33:07 #work        checker bbbbbbbb       mention  lead hhhhh…
+ 14:32:35 #work        planner ffffffff       mention  lead hhhhh…
+ 14:32:14 #work        writer cccccccc        mention  lead hhhhh…
  Metadata only  ·  newest first  ·  38 kept
  Esc Chat   Tab View   ↑↓ Select   Enter Details   ? Help   Ctrl+L Chat
 ```

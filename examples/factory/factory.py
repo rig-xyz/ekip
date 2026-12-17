@@ -37,6 +37,8 @@ MAX_ATTEMPTS = 3
 DEADLINE_MS = 20_000
 PERSON_KINDS = ("request", "correct", "cancel", "pause", "resume", "retry")
 TAG = "factory"
+# The kernel emits this body for a bare wake (prompt::WOKEN).
+WAKE_ONLY = "A person woke you, with nothing more to say: look at where your work stands, and go on."
 
 
 # ---------------------------------------------------------------------------------------------
@@ -170,6 +172,8 @@ def reduce(rows, now_ms=None, steward=None, worker=None, max_attempts=MAX_ATTEMP
         if d is None:
             # a person's words that are not a factory instruction: kept in view, never acted on
             if e["origin"] == "person" and not e["tainted"] and e["in"] == space_of(events):
+                if steward and e["body"] == WAKE_ONLY and e["tags"] == ["@" + steward] and not e["refs"]:
+                    continue
                 st["pinned"].append({"id": e["id"], "kind": "message", "text": e["body"] if isinstance(e["body"], str) else None, "source": None, "refs": e["refs"], "at": e["at"]})
                 st["ignored"].append({"id": e["id"], "kind": "message", "why": "a person's message that is not a factory instruction: send it as a request, correct or cancel"})
             continue

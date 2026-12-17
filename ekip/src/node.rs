@@ -172,7 +172,7 @@ impl std::fmt::Display for Note {
             Note::Closed { agent, wake, how, detail } => write!(f, "session of {agent} {} (wake {wake}): {detail}", how.as_str()),
             Note::Unarmed { agent, wake } => write!(f, "{agent} ended wake {wake} without subscribing: nothing wakes it again but a person (`{} wake`)", crate::NAME),
             Note::CannotRun { agent, why } => write!(f, "{agent} cannot run here, and will be tried again: {why}"),
-            Note::Unwatched { folder, why } => write!(f, "the watched folder {folder} is not looked at: {why}"),
+            Note::Unwatched { folder, why } => write!(f, "watched folder {folder}: {why}"),
             Note::Moved(crate::outbox::Moved::Held { act, tier }) => write!(f, "held {act}: {}", tier.as_str()),
             Note::Moved(crate::outbox::Moved::Released { act }) => write!(f, "released {act} to its adapter"),
             Note::Moved(crate::outbox::Moved::TakenBack { act }) => write!(f, "asked the adapter to take back {act}"),
@@ -342,7 +342,7 @@ pub struct Node {
     told_stuck: std::collections::HashSet<(String, String)>,
     /// Step 4: each watched folder as last looked at, by folder and space, and when the next
     /// look is due.
-    watched: HashMap<(PathBuf, String), BTreeMap<String, crate::watch::Seen>>,
+    watched: HashMap<(PathBuf, String), crate::watch::Baseline>,
     /// The watches whose baseline was kept by an earlier node and not yet looked at again:
     /// what their next look finds changed while no node looked.
     offline: HashMap<(PathBuf, String), HashSet<PathBuf>>,
@@ -1114,9 +1114,9 @@ impl Node {
         match crate::watch::baselines(&state) {
             Ok(all) => {
                 for b in all {
-                    let place = (b.folder, b.space);
+                    let place = (b.folder.clone(), b.space.clone());
                     self.offline.insert(place.clone(), HashSet::from([PathBuf::new()]));
-                    self.watched.insert(place, b.files);
+                    self.watched.insert(place, b);
                 }
             }
             Err(e) => {
@@ -1166,7 +1166,11 @@ impl Node {
             };
             if let Some(reason) = gap {
                 if self.reported.insert(format!("{}|{reason}", w.folder.display())) {
-                    let why = if reason == "file limit" { format!("over {} files, checking known paths only. Narrow the watch", crate::watch::FILES) } else { "some paths could not be read".into() };
+                    let why = match &scan {
+                        None => "folder unavailable. Retrying".into(),
+                        Some((_, Coverage::FileLimit)) => format!("over {} files. Tracking a limited set of paths. Narrow the watch", crate::watch::FILES),
+                        _ => "some paths are unreadable. Still watching readable files".into(),
+                    };
                     self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why });
                 }
                 if !self.gapped.contains(&place) && self.say_gap(&w, reason) {
@@ -1181,18 +1185,23 @@ impl Node {
                 }
                 continue;
             };
-            if let Some(before) = self.watched.get(&place) {
-                crate::watch::reconcile(&w.folder, &skip, before, &mut now, &coverage);
-            } else if coverage == Coverage::FileLimit {
-                // Overflow yields an arbitrary subset. A partial scan, by contrast,
-                // can safely seed the readable siblings of inaccessible paths.
-                continue;
+            // Older nodes saved no baseline. Start with the files we can see,
+            // then keep that set stable even if directory enumeration changes.
+            let previous = self.watched.get(&place);
+            let truncated_seed = coverage == Coverage::FileLimit && previous.is_none_or(|b| b.truncated_seed);
+            if let Some(before) = previous {
+                crate::watch::reconcile(&w.folder, &skip, &before.files, &mut now, &coverage);
             }
             if coverage == Coverage::DepthLimit && self.reported.insert(format!("{}|cut", w.folder.display())) {
                 self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: format!("only files up to {} folders deep are watched", crate::watch::DEPTH) });
             }
-            if let Some(before) = self.watched.get(&place) {
-                let changes = crate::watch::changes(before, &now);
+            if let Some(before) = previous {
+                let mut changes = crate::watch::changes(&before.files, &now);
+                if before.truncated_seed {
+                    // The first listing within the limit completes the baseline.
+                    // We cannot prove that any newly visible file is new.
+                    changes.retain(|c| !matches!(c, crate::watch::Change::Added(_)));
+                }
                 if let Err(e) = self.write_changes(&w, &changes, &now, self.offline.get(&place)) {
                     if self.reported.insert(format!("{}|{e}", w.folder.display())) {
                         self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: e.to_string() });
@@ -1208,13 +1217,13 @@ impl Node {
                     if !missing.is_empty() { self.offline.insert(place.clone(), missing); }
                 }
             }
-            seen_now.insert(place, now);
+            seen_now.insert(place, crate::watch::Baseline { folder: w.folder, space: w.space, files: now, truncated_seed });
         }
         // a watch no longer in watches.json is no longer kept
         self.offline.retain(|p, _| seen_now.contains_key(p));
         self.gapped.retain(|p| places.contains(p));
         if self.baseline_dirty || seen_now != self.watched {
-            let all: Vec<crate::watch::Baseline> = seen_now.iter().map(|((folder, space), files)| crate::watch::Baseline { folder: folder.clone(), space: space.clone(), files: files.clone() }).collect();
+            let all: Vec<_> = seen_now.values().cloned().collect();
             let saved = crate::watch::set_baselines(&self.k.store.state, &all);
             self.baseline_dirty = saved.is_err();
             if let Err(e) = saved {

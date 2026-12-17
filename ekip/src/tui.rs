@@ -4159,7 +4159,7 @@ impl NodeNote {
             },
             Note::CannotRun { agent, why } => NodeNote { alert: true, notify: true, agent: Some(agent.clone()), said: "cannot run here, and will be tried again".into(), quoted: quoted(why) },
             Note::Judged { claim, admitted: false, why } => NodeNote { alert: true, notify: false, agent: None, said: format!("did not admit {}", &claim[..claim.len().min(8)]), quoted: why.as_deref().and_then(quoted) },
-            Note::Unwatched { folder, why } => NodeNote { alert: true, notify: false, agent: None, said: format!("the watched folder {folder} is not looked at"), quoted: quoted(why) },
+            Note::Unwatched { folder, why } => NodeNote { alert: true, notify: false, agent: None, said: format!("watched folder {folder}"), quoted: quoted(why) },
             Note::Stuck { agent, gate, refused } => NodeNote {
                 alert: true,
                 notify: true,

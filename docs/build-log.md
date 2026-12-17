@@ -3520,8 +3520,11 @@ drops its look). The first look after a start compares to it, and its events car
 `offline`: only the sum of what changed in between is known. An unreadable root preserves the last look. An unreadable child preserves its
 known paths while readable siblings keep reporting. A new watch exceeding the file limit is
 refused before registration. If an existing watch grows past the limit, the node checks only
-known paths until it can list the folder within the limit again. Files first seen on recovery
-can predate the gap. One `file`, `gap` event marks each stretch of incomplete coverage.
+known paths until it can list the folder within the limit again. A watch with no saved
+list, including an upgrade from v0.1.0, starts with the first 10,000 files it finds. The
+local checkpoint marks this initial list as truncated even across restarts. On the first
+scan within the limit, unseen paths join that list silently. This can miss genuine creations
+during the gap but avoids reporting old files as new. Subsequent additions report normally. One `file`, `gap` event marks each stretch of incomplete coverage.
 A `watched.json` that cannot be read is renamed `watched.json.bad`, each watch writes
 `{"gap":"baseline unreadable"}` and looks afresh. Only such a look, and a new watch's first,
 only remember.

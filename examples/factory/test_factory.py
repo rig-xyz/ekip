@@ -51,6 +51,22 @@ class Log:
         return factory.reduce(self.rows, now if now is not None else self.t, STEWARD, WORKER)
 
 
+class RestartNoise(unittest.TestCase):
+    """A bare steward wake should leave the owner's inbox unchanged."""
+
+    def test_a_restart_is_not_shown_as_a_rejected_instruction(self):
+        log = Log()
+        log.person("request", {"text": "one"})
+        log.add(OWNER, "person", None, raw="A person woke you, with nothing more to say: look at where your work stands, and go on.", tags=["@" + STEWARD])
+        lens = factory.owner_lens(log.rows, log.t, STEWARD, WORKER)
+        self.assertEqual([g for g in lens["gaps"] if g["gap"] == "not an instruction"], [])
+        self.assertEqual(len(lens["pinned"]), 1)
+        log.add(OWNER, "person", None, raw="please check again", tags=["@" + STEWARD])
+        lens = factory.owner_lens(log.rows, log.t, STEWARD, WORKER)
+        self.assertEqual(lens["pinned"][-1]["text"], "please check again")
+        self.assertEqual(len(lens["gaps"]), 1)
+
+
 class RevisionToResult(unittest.TestCase):
     """The pattern: a late verdict for revision A cannot settle revision B."""
 

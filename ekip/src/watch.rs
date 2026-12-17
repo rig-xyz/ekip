@@ -64,6 +64,10 @@ pub struct Baseline {
     pub folder: PathBuf,
     pub space: String,
     pub files: BTreeMap<String, Seen>,
+    /// The first scan was truncated. Newly visible paths on recovery may
+    /// predate the watch. This flag belongs only to the local checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated_seed: bool,
 }
 
 /// The baselines this node kept. None kept is an empty list; a file that cannot be read or
