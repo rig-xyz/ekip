@@ -901,11 +901,15 @@ impl Body for AcpBody {
             // the session is over: the harness is told by its input closing, and then made to go
             lock(&driving.wire.stdin).take();
             let waited = Instant::now();
-            let mut child = lock(&theirs);
-            while matches!(child.try_wait(), Ok(None)) && waited.elapsed() < Duration::from_secs(2) {
+            // Drop the guard before sleeping so shutdown can stop all
+            // remaining children when its single grace period expires.
+            while waited.elapsed() < Duration::from_secs(2) {
+                if !matches!(lock(&theirs).try_wait(), Ok(None)) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            kill(&mut child);
+            kill(&mut lock(&theirs));
             if !ok && !capped {
                 let said = String::from_utf8_lossy(&lock(&driving.stderr)).trim().to_string();
                 if !said.is_empty() {

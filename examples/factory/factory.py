@@ -174,6 +174,12 @@ def reduce(rows, now_ms=None, steward=None, worker=None, max_attempts=MAX_ATTEMP
                 st["ignored"].append({"id": e["id"], "kind": "message", "why": "a person's message that is not a factory instruction: send it as a request, correct or cancel"})
             continue
         kind = d.get("kind")
+        # A malformed field must not poison future replays of this space.
+        strings = ("kind", "key", "source", "text", "revision", "action", "state", "request", "effect", "verdict")
+        if any(d.get(k) is not None and not isinstance(d[k], str) for k in strings) or any(
+                k in d and type(d[k]) is not int for k in ("attempt", "deadline_at")):
+            st["ignored"].append({"id": e["id"], "kind": "invalid", "why": "invalid factory fields"})
+            continue
         trusted_person = e["origin"] == "person" and not e["tainted"]
         if kind in PERSON_KINDS:
             if not trusted_person:
@@ -346,9 +352,22 @@ def plan(st, now, max_attempts=MAX_ATTEMPTS, deadline_ms=DEADLINE_MS):
     return out
 
 
+def one_worker(planned, st):
+    """Do not start a deadline for an item still waiting for the single worker."""
+    busy = any(r["state"] == "in-flight" for r in st["requests"].values())
+    ready = []
+    for item in planned:
+        if item[0] == "dispatch":
+            if busy:
+                continue
+            busy = True
+        ready.append(item)
+    return ready
+
+
 def next_trigger(st):
     """When the steward must look again without being told: the earliest deadline of an action in
-    flight. None: it waits for a person's message, and nothing runs meanwhile."""
+    flight. None means there is no deadline scheduled."""
     deadlines = [r["deadline"] for r in st["requests"].values() if r["state"] in ("in-flight", "overdue") and r["deadline"]]
     if st["paused"].get("dispatch"):
         return None
@@ -402,13 +421,23 @@ def owner_lens(rows, as_of=None, steward=None, worker=None, context=None):
     obs = observations(events)
     gaps.extend(obs["gaps"])
     nt = next_trigger(st)
+    if (context or {}).get("stopped"):
+        nt, reason = None, context["stopped"]
+    elif st["paused"].get("dispatch"):
+        reason = "dispatch paused until you resume it"
+    elif nt:
+        reason = "the steward looks again at its earliest deadline"
+    elif any(item["owes"] == "steward" for item in owed):
+        reason = "awaiting dispatch by the steward"
+    else:
+        reason = "waiting for a message in the factory space"
     lens = {
         "lens": LENS_VERSION, "reader": "owner", "frontier": st["frontier"], "as_of": st["now"],
         "pinned": [dict(p, refs=_refs(p["refs"], readable)) for p in st["pinned"]],
         "owed": owed, "results": results, "gaps": gaps,
         "position": {"log": st["frontier"], "roadmap": obs["position"]},
         "paused": {k: v for k, v in sorted(st["paused"].items()) if v},
-        "next": {"at": nt, "what": "the steward looks again at its earliest deadline"} if nt else {"at": None, "what": "quiet: nothing runs until a person writes in the factory space"},
+        "next": {"at": nt, "what": reason},
         "observations": obs["items"],
         "built_on_tainted": any(e["tainted"] for e in events),
         "context": context or {},
@@ -575,10 +604,7 @@ def steward(opening):
     space = seed["factory"]
     max_attempts = int(seed.get("max_attempts", MAX_ATTEMPTS))
     deadline_ms = int(seed.get("deadline_ms", DEADLINE_MS))
-    rows, cursor = read_all(call, space)
-    # armed first, on what a person or the worker writes: a session that fails later is still
-    # woken by the next message. Its own events never wake it.
-    call("subscribe", {"filter": {"in": [space], "by": list(seed.get("persons", [])) + ([seed["worker"]] if seed.get("worker") else [])}, "cursor": cursor})
+    rows, _ = read_all(call, space)
     now = int(time.time() * 1000)
     st = reduce(rows, now, me, seed.get("worker"), max_attempts)
     # the checkpoint is a convenience, never the truth: the log is. A checkpoint that cannot be
@@ -602,7 +628,7 @@ def steward(opening):
             pass
     # past the day's budget no worker can open: hold dispatch, say so once a day, and keep
     # attempts unspent. Wakes a person causes still open the steward; its own timer waits.
-    planned = plan(st, now, max_attempts, deadline_ms)
+    planned = one_worker(plan(st, now, max_attempts, deadline_ms), st)
     held = budget_spent(call)
     if held:
         planned = [p for p in planned if p[0] == "outcome" and p[1].get("state") == "cancelled"]
@@ -671,6 +697,10 @@ class Trial:
         owner = self._owner_key()
         seed = {"factory": spaces["factory"], "worker": worker["key"], "persons": [owner], "deadline_ms": deadline_ms, "max_attempts": max_attempts}
         steward_rec = json.loads(self.run("spawn", "--seed", json.dumps(seed), "--script", item, "--interpreter", "python", "--name", "steward", "--label", "factory-steward", "--grant", "read:factory", "--grant", "write:factory", "--as", "owner"))
+        # A wake consumes a one-shot subscription before its program runs.
+        # Persist the filters before the first session, even if it is interrupted.
+        self.run("subscribe", "--repeat", "--in", "factory", "--by", owner, "--by", worker["key"], "--as", "steward")
+        self.run("subscribe", "--repeat", "--in", "factory", "--tag", "@" + worker["key"], "--as", "worker")
         ids = {"spaces": spaces, "watch": watch, "owner": owner, "worker": worker["key"], "steward": steward_rec["key"], "item": item}
         with open(os.path.join(self.root, "factory.json"), "w") as f:
             json.dump(ids, f, indent=1)
@@ -691,6 +721,10 @@ class Trial:
             raise RuntimeError("a node of this trial may be running (node.pid): stop it first")
         p = None
         try:
+            # Recover work that already triggered a wake before stop. Only the
+            # zero-token steward needs to replay the log and rearm deadlines.
+            if os.path.exists(os.path.join(self.root, "node.log")):
+                self.run("wake", "steward", "--in", "factory", "--as", "owner")
             with marker, open(os.path.join(self.root, "node.log"), "a") as log:
                 p = subprocess.Popen(self.serve_args(), cwd=self.swarm, env=self.env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -742,6 +776,8 @@ class Trial:
 
     def say(self, kind, data, refs=()):
         body = json.dumps(dict({"factory": FORMAT, "kind": kind}, **data), sort_keys=True)
+        if len(body.encode("utf-8")) > 4096:
+            raise ValueError("factory message exceeds 4096 bytes including JSON. Shorten it before sending.")
         args = ["emit", "--in", "factory", "--body", body, "--tag", TAG, "--tag", kind, "--as", "owner"]
         for r in refs:
             args += ["--ref", r]
@@ -798,7 +834,7 @@ def simulate_day(seed_events=None):
 
     def wake(at, why):
         st = reduce(rows, at, steward, worker)
-        planned = plan(st, at)
+        planned = one_worker(plan(st, at), st)
         for kind, data, refs in planned:
             add(at, steward, "internal", kind, data, refs, ["@" + worker] if kind == "dispatch" else [])
         wakes.append({"at": at, "why": why, "wrote": [k for k, _, _ in planned]})
@@ -906,4 +942,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]) or 0)
+    try:
+        sys.exit(main(sys.argv[1:]) or 0)
+    except ValueError as e:
+        sys.exit(str(e))

@@ -927,9 +927,8 @@ pub fn run(folder: &Path, person: Option<&str>, server_url: &str, notes: std::sy
                     }
                     app.snap = new_snap;
                 }
-                // Pulse reads what is new in the spaces it may show, whether or not it is open,
-                // so its history starts with the terminal and not with the first Ctrl+L
-                app.pulse.poll(&reader, &who, &app.snap, kernel::kernel::wall_clock());
+                // Only live samples while closed. History is demand-driven.
+                app.pulse.poll(&reader, &app.snap, kernel::kernel::wall_clock());
 
                 // Refresh live mention wake markers on `#main` items until their targets wake past them.
                 refresh_main_mentions(&k, &who, &mut app.main_feed);
@@ -1323,6 +1322,8 @@ fn handle_key(k: &Kernel, reader: &kernel::Session, person: Option<&str>, me_key
     }
     if ctrl && key.code == KeyCode::Char('l') {
         app.pulse.toggle();
+        // Recheck grants before the very first frame, including on reopen.
+        app.pulse.poll(reader, &app.snap, kernel::kernel::wall_clock());
         return Ok(false);
     }
     let requested = match (ctrl, key.code) {
@@ -5224,14 +5225,19 @@ mod tests {
         app.snap = build_snapshot(&k, &ada, "demo", &who, 1000).unwrap();
         assert!(app.snap.spaces.iter().all(|s| !s.name.starts_with("journal-")));
         let now = kernel::kernel::wall_clock();
-        app.pulse.poll(&ada, &who, &app.snap, now);
+        app.pulse.poll(&ada, &app.snap, now);
+        assert_eq!(app.pulse.model.events().count(), 0, "closed Pulse must not read history");
+        assert!(app.pulse.model.latest_sample().is_some());
+        app.pulse.toggle();
+        app.pulse.poll(&ada, &app.snap, now);
         let summary = app.pulse.model.summary().clone();
         assert_eq!((summary.agents, summary.edges, summary.two_way, summary.directed), (2, 1, 1, 2), "{summary:?}");
         assert_eq!(app.pulse.model.events().count(), 4, "the journal's event is not read");
         // read again: nothing is counted twice
-        app.pulse.poll(&ada, &who, &app.snap, now + 1);
+        app.pulse.poll(&ada, &app.snap, now + 1);
         assert_eq!(app.pulse.model.summary().directed, 2);
 
+        app.pulse.toggle();
         let press = |app: &mut App, code, mods| {
             let mut n = Notifier { protocol: NotifyProtocol::BellOnly, in_tmux: false, last: None };
             handle_key(&k, &ada, Some("ada"), Some(&ada.id()), &main, app, &mut n, "test", KeyEvent::new(code, mods)).unwrap()
@@ -5262,12 +5268,12 @@ mod tests {
 
         // a space no longer listed takes what came from it out of every figure
         app.snap.spaces.retain(|s| s.name != "work");
-        app.pulse.poll(&ada, &who, &app.snap, now + 2);
+        app.pulse.poll(&ada, &app.snap, now + 2);
         let summary = app.pulse.model.summary().clone();
         assert_eq!((summary.edges, summary.two_way, summary.directed), (1, 0, 1));
         // one the reader is refused is counted as such, and changes nothing else
         app.snap.spaces.push(SpaceRow { id: "not-an-id".into(), name: "odd".into(), badge: String::new(), count: 0 });
-        app.pulse.poll(&ada, &who, &app.snap, now + 3);
+        app.pulse.poll(&ada, &app.snap, now + 3);
         assert_eq!(app.pulse.model.summary().directed, 1);
 
         // The node posts a session-end notice under the child’s own key.
@@ -5276,10 +5282,10 @@ mod tests {
         child.parent = Some(b.key.clone());
         let text = format!("{}finished", prompt::LAST_WORDS);
         alpha.emit(&main, text, &[], &[kernel::lens::mention(&b.key)], None, None).unwrap();
-        app.pulse.poll(&ada, &who, &app.snap, now + 4);
+        app.pulse.poll(&ada, &app.snap, now + 4);
         assert_eq!(app.pulse.model.summary().directed, 1, "automatic fallback");
         alpha.emit(&main, "I finished", &[], &[kernel::lens::mention(&b.key)], None, None).unwrap();
-        app.pulse.poll(&ada, &who, &app.snap, now + 5);
+        app.pulse.poll(&ada, &app.snap, now + 5);
         assert_eq!(app.pulse.model.summary().directed, 2, "deliberate reply");
         let _ = std::fs::remove_dir_all(&root);
     }

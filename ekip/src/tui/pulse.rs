@@ -92,7 +92,8 @@ pub(super) struct PulseView {
     agent_slots: [Chart; 6],
     topo_slots: [Chart; 3],
     pub model: Model,
-    cursors: BTreeMap<String, kernel::Cursor>,
+    cursors: BTreeMap<String, kernel::kernel::HistoryPosition>,
+    next_space: usize,
     visible: HashSet<String>,
     /// Spaces the reader was refused: what came from them was dropped.
     refused: usize,
@@ -118,6 +119,7 @@ impl Default for PulseView {
             topo_slots: [Chart::Mentions, Chart::Involved, Chart::Links],
             model: Model::default(),
             cursors: BTreeMap::new(),
+            next_space: 0,
             visible: HashSet::new(),
             refused: 0,
             catching_up: false,
@@ -176,29 +178,62 @@ impl PulseView {
 
     /// Read what is new in the spaces Pulse may show and reduce it, then the snapshot's
     /// sessions and live readings. Bounded per call.
-    pub(super) fn poll(&mut self, reader: &kernel::Session, who: &Who, snap: &Snapshot, now: u64) {
+    pub(super) fn poll(&mut self, reader: &kernel::Session, snap: &Snapshot, now: u64) {
+        self.poll_with_budget(reader, snap, now, READ_PER_POLL);
+    }
+
+    fn poll_with_budget(&mut self, reader: &kernel::Session, snap: &Snapshot, now: u64, mut budget: usize) {
         self.now = now;
+        let ctx: Vec<f64> = snap.live.iter().filter_map(|l| live_ctx(&l.progress)).collect();
+        self.model.sample(Sample {
+            at: now,
+            open: snap.live.len(),
+            ctx_max: ctx.iter().copied().reduce(f64::max),
+            ctx_known: ctx.len(),
+            tool_calls: snap.live.iter().map(|l| l.tool_calls).sum(),
+            live_estimate: snap.live.iter().map(|l| l.budget_estimate.unwrap_or(0)).sum(),
+        });
+        if !self.open {
+            return;
+        }
+        self.model.set_sessions(snap.pulse_sessions.clone());
         let agents: HashMap<_, _> = snap.threads.iter().map(|t| (t.key.as_str(), t.parent.as_deref())).collect();
         self.model.set_agents(agents.keys().map(|a| a.to_string()).collect());
         self.names = snap.threads.iter().map(|t| (t.key.clone(), t.label.clone())).collect();
         let listed: Vec<(&str, &str)> = snap.spaces.iter().filter(|s| !s.id.is_empty()).map(|s| (s.id.as_str(), s.name.as_str())).collect();
         let mut visible: HashSet<String> = HashSet::new();
-        let mut budget = READ_PER_POLL;
         let mut catching_up = false;
         let mut refused = 0;
-        for (id, name) in &listed {
-            let cursor = self.cursors.get(*id).cloned().unwrap_or_default();
-            let filter = Filter { spaces: vec![id.to_string()], ..Filter::default() };
-            let take = budget.clamp(1, 500);
-            match reader.query(&filter, &cursor, take) {
-                Ok((found, next)) => {
+        let start = self.next_space;
+        for offset in 0..listed.len() {
+            let index = (start + offset) % listed.len();
+            let (id, name) = listed[index];
+            let empty = kernel::kernel::HistoryPosition::default();
+            let cursor = self.cursors.get(id).unwrap_or(&empty);
+            match reader.history_page(id, cursor, budget) {
+                Ok(page) => {
                     visible.insert(id.to_string());
-                    catching_up |= found.len() == take;
-                    budget = budget.saturating_sub(found.len());
-                    for f in &found {
+                    if page.reset {
+                        // A single undo can reset several spaces. Keep pages
+                        // already reloaded during this poll, including new grants.
+                        let mut keep: HashSet<_> = self.visible.union(&visible).cloned().collect();
+                        keep.remove(id);
+                        self.model.retain_spaces(&keep);
+                        self.cache.clear();
+                    }
+                    catching_up |= page.more;
+                    if page.scanned == 0 {
+                        if page.reset { self.cursors.remove(id); }
+                        continue;
+                    }
+                    budget -= page.scanned;
+                    if budget == 0 {
+                        self.next_space = index + 1;
+                    }
+                    for f in &page.events {
                         self.model.ingest(meta_of(f, name, &agents));
                     }
-                    self.cursors.insert(id.to_string(), next);
+                    self.cursors.insert(id.to_string(), page.position);
                 }
                 Err(_) => refused += 1,
             }
@@ -215,17 +250,6 @@ impl PulseView {
         }
         self.refused = refused;
         self.catching_up = catching_up;
-        let _ = who;
-        self.model.set_sessions(snap.pulse_sessions.clone());
-        let ctx: Vec<f64> = snap.live.iter().filter_map(|l| live_ctx(&l.progress)).collect();
-        self.model.sample(Sample {
-            at: now,
-            open: snap.live.len(),
-            ctx_max: ctx.iter().copied().reduce(f64::max),
-            ctx_known: ctx.len(),
-            tool_calls: snap.live.iter().map(|l| l.tool_calls).sum(),
-            live_estimate: snap.live.iter().map(|l| l.budget_estimate.unwrap_or(0)).sum(),
-        });
     }
 
     fn name(&self, key: &str) -> String {
@@ -301,6 +325,7 @@ impl PulseView {
             KeyCode::Down | KeyCode::Char('j') => self.step(snap, 1),
             KeyCode::PageUp => self.step(snap, -10),
             KeyCode::PageDown => self.step(snap, 10),
+            KeyCode::Home if self.dest == Dest::Events && self.surface != Surface::Detail => self.sel_event = None,
             KeyCode::Home => self.step(snap, isize::MIN / 2),
             KeyCode::End => self.step(snap, isize::MAX / 2),
             KeyCode::Enter => {
@@ -370,6 +395,12 @@ impl PulseView {
     /// the selected one is gone.
     fn ensure_selection(&mut self, snap: &Snapshot) {
         let ids = self.row_ids(snap);
+        if self.dest == Dest::Events && self.surface != Surface::Detail {
+            if self.sel_event.as_ref().is_some_and(|id| !ids.contains(id)) {
+                self.sel_event = None;
+            }
+            return;
+        }
         if self.selected_id().is_none_or(|s| !ids.contains(&s)) {
             if let Some(first) = ids.first() {
                 self.select(first.clone());
@@ -386,6 +417,7 @@ impl PulseView {
         let at = self.selected_id().and_then(|s| ids.iter().position(|i| *i == s));
         let next = match at {
             Some(i) => (i as isize).saturating_add(delta).clamp(0, ids.len() as isize - 1) as usize,
+            None if self.dest == Dest::Events => delta.clamp(0, ids.len() as isize - 1) as usize,
             None => 0,
         };
         self.select(ids[next].clone());
@@ -636,7 +668,7 @@ fn draw_nav(buf: &mut Buffer, area: Rect, p: &mut PulseView, snap: &Snapshot, un
     if unread > 0 {
         right.push((format!("● {unread} new in #{}", prompt::FIRST_SPACE), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
     }
-    right.push(("Last 15m".to_string(), dim()));
+    right.push(("Charts 15m".to_string(), dim()));
     let mut r = area.right().saturating_sub(1);
     for (text, style) in right.into_iter().rev() {
         let tw = width_of(&text) as u16;
@@ -720,8 +752,9 @@ fn draw_card(buf: &mut Buffer, area: Rect, p: &mut PulseView, chart: Chart) {
         Chart::Messages => {
             let v = f64s(&s.messages);
             let peak = v.iter().copied().fold(0.0, f64::max);
-            bars(buf, plot, stride, &v, peak, Color::Cyan, Some((&f64s(&s.messages_main), Color::Blue)), &none);
-            (format!("{} / min", s.messages_minute), format!("#main {}", s.main_minute), format!("Other {}", s.messages_minute - s.main_minute))
+            bars(buf, plot, stride, &v, peak, Color::Cyan, Some((&f64s(&s.messages_main), Color::Blue)), &s.messages_missing);
+            let bound = if s.partial_minute { "≥" } else { "" };
+            (format!("{bound}{} / min", s.messages_minute), format!("#main {bound}{}", s.main_minute), format!("Other {bound}{}", s.messages_minute - s.main_minute))
         }
         Chart::Usage => {
             let v = f64s(&s.settled);
@@ -1097,7 +1130,7 @@ fn route_detail(p: &PulseView) -> Vec<(String, Style)> {
 fn event_detail(p: &PulseView) -> Vec<(String, Style)> {
     let Some(e) = p.sel_event.as_ref().and_then(|id| p.model.event(id)) else { return vec![("Select an event.".into(), dim())] };
     let to = if e.to.is_empty() { "-".to_string() } else { e.to.iter().map(|k| p.name(k)).collect::<Vec<_>>().join(", ") };
-    let by = if e.by_agent { p.name(&e.by) } else { "not an agent".to_string() };
+    let by = p.name(&e.by);
     vec![
         (format!("{}  ·  #{}  ·  {by}", clock(e.at), prompt::for_terminal(&e.space_name)), strong()),
         (format!("Mentions agents: {to}   ·   others: {}   ·   {} tags   ·   {} refs   ·   {}", e.other_mentions, e.tags, e.refs, if e.file { "a file" } else { "text" }), Style::default().fg(Color::Cyan)),
@@ -1281,16 +1314,13 @@ fn draw_events(buf: &mut Buffer, body: Rect, p: &mut PulseView) -> String {
         return "Metadata only".to_string();
     }
     let ids: Vec<String> = p.model.events().rev().map(|e| e.id.clone()).collect();
-    if p.sel_event.as_ref().is_none_or(|id| !ids.contains(id)) {
-        p.sel_event = ids.first().cloned();
-    }
     let capacity = area.height.saturating_sub(1) as usize;
     let idx = ids.iter().position(|i| Some(i) == p.sel_event.as_ref()).unwrap_or(0);
     let begin = idx.saturating_sub(capacity / 2).min(ids.len().saturating_sub(capacity));
     let rows: Vec<EventMeta> = p.model.events().rev().skip(begin).take(capacity).cloned().collect();
     for (n, e) in rows.iter().enumerate() {
         let y = area.y + 1 + n as u16;
-        let selected = p.sel_event.as_deref() == Some(e.id.as_str());
+        let selected = ids[idx] == e.id;
         if selected {
             buf.set_style(Rect::new(area.x, y, area.width, 1), Style::default().bg(Color::DarkGray));
         }
@@ -1300,7 +1330,7 @@ fn draw_events(buf: &mut Buffer, body: Rect, p: &mut PulseView) -> String {
         if e.other_mentions > 0 {
             to.push(format!("+{} not agents", e.other_mentions));
         }
-        let by = if e.by_agent { p.name(&e.by) } else { "person or node".to_string() };
+        let by = p.name(&e.by);
         put(buf, area.x + 1, y, &clock(e.at), 8, label_style());
         put(buf, area.x + 10, y, &format!("#{}", prompt::for_terminal(&e.space_name)), 12, Style::default().fg(Color::Cyan));
         put(buf, area.x + 23, y, &format!("{}{by}", if selected { "› " } else { "" }), 22, if selected { strong() } else { Style::default().fg(Color::White) });
@@ -1343,6 +1373,123 @@ mod tests {
 
     fn key(n: char) -> String {
         n.to_string().repeat(64)
+    }
+
+    /// Run in release mode with EKIP_PULSE_TEST_EVENTS=100000 to time the
+    /// same six-space fixture at scale. No external agent processes.
+    #[test]
+    fn pulse_indexed_history_follows_new_writers_and_undo() {
+        use kernel::agent::Give;
+        let root = std::env::temp_dir().join(format!("ekip-history-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
+        let folder = root.join("swarm");
+        std::fs::create_dir_all(&folder).unwrap();
+        let k = Kernel::init_with(&folder, "ada", kernel::Setup { state: Some(root.join("state")), ..kernel::Setup::default() }).unwrap();
+        let ada = k.session_as("ada").unwrap();
+        let mut spaces = Vec::new();
+        for name in ["main", "work", "aa", "bb", "cc", "dd"] {
+            spaces.push(ada.create_space(name, kernel::Rule::Open, None).unwrap());
+        }
+        let grants: Vec<_> = spaces.iter().flat_map(|s| [Give::new(kernel::What::Read, Some(s), false), Give::new(kernel::What::Write, Some(s), false)]).collect();
+        ada.spawn_labelled(Some("alpha"), Some("alpha"), "seed", "claude", &grants, None).unwrap();
+        let b = ada.spawn_labelled(Some("beta"), Some("beta"), "seed", "claude", &grants, None).unwrap();
+        let alpha = k.session(k.store.load_agent_key("alpha").unwrap());
+        let n = std::env::var("EKIP_PULSE_TEST_EVENTS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(600);
+        for start in (0..n).step_by(1000) {
+            k.batch(|| {
+                for i in start..n.min(start + 1000) {
+                    alpha.emit(&spaces[i % spaces.len()], "update", &[], &[kernel::lens::mention(&b.key)], None, None)?;
+                }
+                Ok(())
+            }).unwrap();
+        }
+        let who = Who::of(&k, Some(&ada.id())).unwrap();
+        let snap = build_snapshot(&k, &ada, "demo", &who, 1000).unwrap();
+        let mut p = PulseView::default();
+        let now = kernel::kernel::wall_clock();
+        let t = Instant::now();
+        for _ in 0..100 { p.poll(&ada, &snap, now); }
+        let closed = t.elapsed() / 100;
+        assert!(p.cursors.is_empty());
+        assert_eq!(p.model.ingested, 0);
+        p.toggle();
+        let mut polls = 0;
+        let mut worst = Duration::ZERO;
+        let start = Instant::now();
+        loop {
+            let t = Instant::now();
+            p.poll(&ada, &snap, now);
+            worst = worst.max(t.elapsed());
+            polls += 1;
+            assert!(polls < 2000);
+            if !p.catching_up { break; }
+        }
+        let initial = start.elapsed();
+        assert_eq!(p.model.ingested, n as u64);
+        let t = Instant::now();
+        for _ in 0..10 { p.poll(&ada, &snap, now); }
+        let idle = t.elapsed() / 10;
+        println!("Pulse events={n} closed={closed:?} open_idle={idle:?} catchup={initial:?} polls={polls} worst={worst:?}");
+        assert_eq!(p.model.duplicates, 0);
+        let id = ada.emit(&spaces[0], "late writer", &[], &[], None, None).unwrap().id;
+        p.poll(&ada, &snap, now + 1);
+        assert!(p.model.event(&id).is_some());
+        ada.undo(&id).unwrap();
+        p.poll(&ada, &snap, now + 2);
+        assert!(p.model.event(&id).is_none());
+        for _ in 0..2000 {
+            if !p.catching_up { break; }
+            p.poll(&ada, &snap, now + 3);
+        }
+        assert!(!p.catching_up);
+        assert_eq!(p.model.events().len(), n.min(model::MAX_EVENTS));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pulse_caps_each_poll_rotates_and_rechecks_skipped_spaces() {
+        let root = std::env::temp_dir().join(format!("ekip-budget-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
+        let folder = root.join("swarm");
+        std::fs::create_dir_all(&folder).unwrap();
+        let k = Kernel::init_with(&folder, "ada", kernel::Setup { state: Some(root.join("state")), ..kernel::Setup::default() }).unwrap();
+        let ada = k.session_as("ada").unwrap();
+        let reader = k.session(kernel::Identity::generate());
+        let mut snap = Snapshot::empty_for_pulse();
+        let limited = k.session(kernel::Identity::generate());
+        for name in ["a", "b", "c"] {
+            let id = ada.create_space(name, kernel::Rule::Open, None).unwrap();
+            ada.grant(&reader.id(), kernel::What::Read, Some(&id), false).unwrap();
+            if name != "a" {
+                ada.grant(&limited.id(), kernel::What::Read, Some(&id), false).unwrap();
+            }
+            for message in ["one", "two"] {
+                ada.emit(&id, message, &[], &[], None, None).unwrap();
+            }
+            snap.spaces.push(SpaceRow { id, name: name.into(), badge: String::new(), count: 2 });
+        }
+        let mut pulse = PulseView::default();
+        let now = kernel::kernel::wall_clock();
+        pulse.open = true;
+        // One event per poll makes the production cap easy to exercise.
+        pulse.poll_with_budget(&reader, &snap, now, 1);
+        assert_eq!(pulse.model.events().count(), 1);
+        assert!(pulse.catching_up);
+        pulse.poll_with_budget(&reader, &snap, now + 1, 1);
+        assert_eq!(pulse.model.events().count(), 2);
+        assert!(pulse.model.events().any(|e| e.space_name == "b"));
+        // The reader now lacks access to a, even though c takes the whole budget.
+        let reader = limited;
+        pulse.poll_with_budget(&reader, &snap, now + 2, 1);
+        assert_eq!(pulse.refused, 1);
+        assert!(!pulse.cursors.contains_key(&snap.spaces[0].id));
+        assert_eq!(pulse.model.events().count(), 2);
+        assert!(pulse.model.events().any(|e| e.space_name == "c"));
+        assert!(pulse.model.events().all(|e| e.space_name != "a"));
+        for n in 3..6 {
+            pulse.poll_with_budget(&reader, &snap, now + n, 1);
+        }
+        assert_eq!(pulse.model.events().count(), 4);
+        assert!(!pulse.catching_up);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn snap_with(threads: Vec<ThreadRow>) -> Snapshot {

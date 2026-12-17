@@ -13,7 +13,7 @@
 //! event that says how many there were.
 
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -137,50 +137,125 @@ pub struct Seen {
 /// every commit and says nothing a file does not.
 pub const PASSED_OVER: [&str; 1] = [".git"];
 
-/// A folder as it is now, by path inside it. `None` when it cannot be read at all. A folder
-/// with more entries than `FILES` is cut there, and says so. `skip` are folders passed over:
-/// the swarm's own, and the node's state.
+/// A caller without a baseline cannot safely compare incomplete listings.
 pub fn look(folder: &Path, skip: &[PathBuf]) -> Option<(BTreeMap<String, Seen>, bool)> {
+    let (files, coverage) = scan(folder, skip, FILES)?;
+    (!matches!(coverage, Coverage::Partial(_))).then_some((files, coverage != Coverage::Full))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    Full,
+    DepthLimit,
+    FileLimit,
+    Partial(HashSet<PathBuf>),
+}
+
+fn seen(meta: &std::fs::Metadata) -> std::io::Result<Seen> {
+    let mtime = meta.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    Ok(Seen { size: meta.len(), mtime })
+}
+
+pub(crate) fn scan(folder: &Path, skip: &[PathBuf], limit: usize) -> Option<(BTreeMap<String, Seen>, Coverage)> {
+    use std::io::ErrorKind::NotFound;
     std::fs::symlink_metadata(folder).ok().filter(|m| m.is_dir())?;
     let mut out = BTreeMap::new();
-    let mut cut = false;
+    let mut gaps = HashSet::new();
+    let mut coverage = Coverage::Full;
     let mut stack = vec![(folder.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        // a folder that cannot be listed is not a folder with nothing in it: at the top that is
-        // a failed look, not every file removed
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            if depth == 0 {
-                return None;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if depth == 0 => return None,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(_) => {
+                gaps.insert(dir.strip_prefix(folder).ok()?.to_owned());
+                continue;
             }
-            continue;
         };
-        for entry in entries.flatten() {
-            if out.len() >= FILES {
-                cut = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                gaps.insert(dir.strip_prefix(folder).ok()?.to_owned());
                 break;
-            }
-            // what the entry is, not what a link in its place points to
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            };
             let path = entry.path();
+            let rel = path.strip_prefix(folder).ok()?;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == NotFound => continue, // vanished since read_dir
+                Err(_) => {
+                    gaps.insert(rel.to_owned());
+                    continue;
+                }
+            };
             if meta.is_dir() {
                 let name = entry.file_name();
-                let passed = PASSED_OVER.iter().any(|passed| name.to_str().is_some_and(|name| name.eq_ignore_ascii_case(passed))) || skip.contains(&path);
-                if passed {
+                if PASSED_OVER.iter().any(|passed| name.eq_ignore_ascii_case(passed)) || skip.contains(&path) {
                     continue;
                 }
                 if depth + 1 < DEPTH {
                     stack.push((path, depth + 1));
                 } else {
-                    cut = true;
+                    coverage = Coverage::DepthLimit;
                 }
             } else if meta.is_file() {
-                let Ok(rel) = path.strip_prefix(folder) else { continue };
-                let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-                out.insert(rel.to_string_lossy().to_string(), Seen { size: meta.len(), mtime });
+                if out.len() >= limit {
+                    return Some((out, Coverage::FileLimit));
+                }
+                if let Ok(value) = seen(&meta) {
+                    out.insert(rel.to_string_lossy().into_owned(), value);
+                } else {
+                    gaps.insert(rel.to_owned());
+                }
             }
         }
     }
-    Some((out, cut))
+    if !gaps.is_empty() {
+        coverage = Coverage::Partial(gaps);
+    }
+    Some((out, coverage))
+}
+
+/// On overflow only compare known paths. A new file entering a truncated listing
+/// is not evidence it was just created. Never follow links in a saved path.
+pub(crate) fn reconcile(folder: &Path, skip: &[PathBuf], before: &BTreeMap<String, Seen>, now: &mut BTreeMap<String, Seen>, coverage: &Coverage) {
+    match coverage {
+        Coverage::Partial(gaps) => {
+            for (name, old) in before {
+                if Path::new(name).ancestors().any(|a| gaps.contains(a)) {
+                    now.entry(name.clone()).or_insert_with(|| old.clone());
+                }
+            }
+        }
+        Coverage::FileLimit => {
+            now.retain(|key, _| before.contains_key(key));
+            for (name, old) in before {
+                if now.contains_key(name) || !crate::inside::plain(name) {
+                    continue;
+                }
+                let mut path = folder.to_owned();
+                let mut value = Some(old.clone());
+                for part in Path::new(name).components().take(DEPTH) {
+                    path.push(part);
+                    if skip.contains(&path) || PASSED_OVER.iter().any(|p| part.as_os_str().eq_ignore_ascii_case(p)) {
+                        break;
+                    }
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(m) if m.is_dir() => continue,
+                        Ok(m) if m.is_file() && path == folder.join(name) => {
+                            if let Ok(current) = seen(&m) { value = Some(current); }
+                        }
+                        Ok(_) => value = None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => value = None,
+                        Err(_) => {}
+                    }
+                    break;
+                }
+                if let Some(value) = value { now.insert(name.clone(), value); }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A change between two looks.
@@ -253,6 +328,10 @@ pub fn add(k: &crate::Kernel, person: &str, folder: &Path, space: &str) -> Resul
     if all.iter().any(|w| w.folder == real && w.space == space) {
         return Err(Error::Bad(format!("{} is watched into that space already", real.display())));
     }
+    let skip = [k.store.dir.clone(), k.store.state.clone(), k.store.habitats()].map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    if matches!(scan(&real, &skip, FILES), Some((_, Coverage::FileLimit))) {
+        return Err(Error::Bad(format!("more than {FILES} files in {}: watch a smaller folder", real.display())));
+    }
     let adapter = crate::Identity::generate();
     let name = format!("watch-{}", &blake3::hash(format!("{}\0{space}", real.display()).as_bytes()).to_hex()[..12]);
     let session = k.session_as(person)?;
@@ -298,6 +377,18 @@ mod tests {
         if unlisted {
             assert!(seen.is_none(), "an unlistable folder must not read as every file removed: {seen:?}");
         }
+    }
+
+    #[test]
+    fn a_fixed_depth_boundary_is_distinct_from_a_partial_file_listing() {
+        let root = std::env::temp_dir().join(format!("ekip-watch-limits-{}-{}", std::process::id(), crate::kernel::wall_clock()));
+        let deep = (0..DEPTH).fold(root.clone(), |dir, _| dir.join("sub"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("a"), "one").unwrap();
+        assert_eq!(scan(&root, &[], 1).unwrap().1, Coverage::DepthLimit);
+        std::fs::write(root.join("b"), "two").unwrap();
+        assert_eq!(scan(&root, &[], 1).unwrap().1, Coverage::FileLimit);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -29,6 +29,8 @@ shim that a sealed script cannot run.
 ```sh
 F=examples/factory/factory.py
 python3 $F init /tmp/my-factory          # a disposable swarm: home, state, swarm, project, roadmap
+# Optional daily limit. The example starts without a cap.
+HOME=/tmp/my-factory/home EKIP_STATE=/tmp/my-factory/state target/debug/ekip --dir /tmp/my-factory/swarm budget 3000000 --as owner
 python3 $F start /tmp/my-factory         # node in the background: node.pid, node.log
 python3 $F ask /tmp/my-factory "add a changelog line"        # prints the request's id
 python3 $F correct /tmp/my-factory <request id> "add it under Unreleased"
@@ -45,6 +47,11 @@ To inspect it with ekip itself, run as the trial's person:
 `HOME=/tmp/my-factory/home EKIP_STATE=/tmp/my-factory/state ekip --dir /tmp/my-factory/swarm query --in factory --as owner`.
 Use `sessions` the same way to see each wake and what it cost, and `budget --as owner` to see
 the day's count. Use the same executable to start and stop. Stop checks the process group and command including the project path. If it cannot verify the running node, it leaves the PID file in place. Remove the folder when you are done: no service is installed.
+
+Start with a fresh `init` if you tried an earlier development copy. It installs repeat
+subscriptions before the first session. On subsequent starts the launcher records an owner
+wake for the zero-token steward to check pending work and deadlines. Leave `node.log` in place
+between runs, as the launcher uses it to recognize a restart.
 
 ## How it is put together
 
@@ -71,7 +78,9 @@ The steward plans from the whole log on every wake. An action whose id the log a
 is never written again, so a restart, a replayed wake or a corrupt checkpoint repeats nothing.
 The worker keys its side effect by request and revision, not by attempt. A retry after an
 ambiguous crash (the effect was made, no report came) is marked `reconcile`. The worker then
-finds the effect in its ledger and reports it instead of making it again.
+finds the effect in its ledger and checks the result again. An existing effect alone cannot
+turn a failed check into a pass. Only one job is dispatched at a time. Queued jobs have no
+deadline until dispatch.
 
 **Bounded recovery.** Each dispatch carries a deadline and the attempt bound. When the
 deadline passes with no result (a lost wake, a hung checker the node ended at the body's

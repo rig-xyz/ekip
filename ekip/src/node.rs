@@ -345,7 +345,7 @@ pub struct Node {
     watched: HashMap<(PathBuf, String), BTreeMap<String, crate::watch::Seen>>,
     /// The watches whose baseline was kept by an earlier node and not yet looked at again:
     /// what their next look finds changed while no node looked.
-    offline: HashSet<(PathBuf, String)>,
+    offline: HashMap<(PathBuf, String), HashSet<PathBuf>>,
     /// The watches whose folder could not be read at the last look, once a gap was said.
     gapped: HashSet<(PathBuf, String)>,
     /// The kept baselines could not be read: each watch says so once, then looks afresh.
@@ -544,7 +544,7 @@ impl Node {
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
             watched: HashMap::new(),
-            offline: HashSet::new(),
+            offline: HashMap::new(),
             gapped: HashSet::new(),
             baselines_lost: false,
             baseline_dirty: false,
@@ -1115,7 +1115,7 @@ impl Node {
             Ok(all) => {
                 for b in all {
                     let place = (b.folder, b.space);
-                    self.offline.insert(place.clone());
+                    self.offline.insert(place.clone(), HashSet::from([PathBuf::new()]));
                     self.watched.insert(place, b.files);
                 }
             }
@@ -1157,26 +1157,43 @@ impl Node {
             if lost {
                 self.say_gap(&w, "baseline unreadable");
             }
-            let Some((now, cut)) = crate::watch::look(&w.folder, &skip) else {
-                if self.reported.insert(format!("{}|gone", w.folder.display())) {
-                    self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: "it cannot be read".into() });
+            use crate::watch::Coverage;
+            let scan = crate::watch::scan(&w.folder, &skip, crate::watch::FILES);
+            let gap = match &scan {
+                None | Some((_, Coverage::Partial(_))) => Some("unreadable"),
+                Some((_, Coverage::FileLimit)) => Some("file limit"),
+                _ => None,
+            };
+            if let Some(reason) = gap {
+                if self.reported.insert(format!("{}|{reason}", w.folder.display())) {
+                    let why = if reason == "file limit" { format!("over {} files, checking known paths only. Narrow the watch", crate::watch::FILES) } else { "some paths could not be read".into() };
+                    self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why });
                 }
-                // the last look is kept: what changed is said when the folder can be read again
+                if !self.gapped.contains(&place) && self.say_gap(&w, reason) {
+                    self.gapped.insert(place.clone());
+                }
+            } else {
+                self.gapped.remove(&place);
+            }
+            let Some((mut now, coverage)) = scan else {
                 if let Some(before) = self.watched.get(&place) {
-                    seen_now.insert(place.clone(), before.clone());
-                }
-                if !self.gapped.contains(&place) && self.say_gap(&w, "unreadable") {
-                    self.gapped.insert(place);
+                    seen_now.insert(place, before.clone());
                 }
                 continue;
             };
-            self.gapped.remove(&place);
-            if cut && self.reported.insert(format!("{}|cut", w.folder.display())) {
-                self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: format!("only its first {} files, {} folders deep, are looked at", crate::watch::FILES, crate::watch::DEPTH) });
+            if let Some(before) = self.watched.get(&place) {
+                crate::watch::reconcile(&w.folder, &skip, before, &mut now, &coverage);
+            } else if coverage == Coverage::FileLimit {
+                // Overflow yields an arbitrary subset. A partial scan, by contrast,
+                // can safely seed the readable siblings of inaccessible paths.
+                continue;
+            }
+            if coverage == Coverage::DepthLimit && self.reported.insert(format!("{}|cut", w.folder.display())) {
+                self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: format!("only files up to {} folders deep are watched", crate::watch::DEPTH) });
             }
             if let Some(before) = self.watched.get(&place) {
                 let changes = crate::watch::changes(before, &now);
-                if let Err(e) = self.write_changes(&w, &changes, &now, self.offline.contains(&place)) {
+                if let Err(e) = self.write_changes(&w, &changes, &now, self.offline.get(&place)) {
                     if self.reported.insert(format!("{}|{e}", w.folder.display())) {
                         self.notes.push(Note::Unwatched { folder: w.folder.display().to_string(), why: e.to_string() });
                     }
@@ -1185,11 +1202,16 @@ impl Node {
                     continue;
                 }
             }
-            self.offline.remove(&place);
+            if let Some(previous) = self.offline.remove(&place) {
+                if let Coverage::Partial(mut missing) = coverage {
+                    missing.retain(|path| path.ancestors().any(|a| previous.contains(a)));
+                    if !missing.is_empty() { self.offline.insert(place.clone(), missing); }
+                }
+            }
             seen_now.insert(place, now);
         }
         // a watch no longer in watches.json is no longer kept
-        self.offline.retain(|p| seen_now.contains_key(p));
+        self.offline.retain(|p, _| seen_now.contains_key(p));
         self.gapped.retain(|p| places.contains(p));
         if self.baseline_dirty || seen_now != self.watched {
             let all: Vec<crate::watch::Baseline> = seen_now.iter().map(|((folder, space), files)| crate::watch::Baseline { folder: folder.clone(), space: space.clone(), files: files.clone() }).collect();
@@ -1222,14 +1244,14 @@ impl Node {
         }
     }
 
-    fn write_changes(&self, w: &crate::watch::Watch, changes: &[crate::watch::Change], now: &BTreeMap<String, crate::watch::Seen>, offline: bool) -> Result<()> {
+    fn write_changes(&self, w: &crate::watch::Watch, changes: &[crate::watch::Change], now: &BTreeMap<String, crate::watch::Seen>, offline: Option<&HashSet<PathBuf>>) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
         let adapter = self.k.session(self.k.store.load_agent_key(&w.key)?);
-        let tags = |word: &str| {
+        let tags = |word: &str, path: Option<&str>| {
             let mut tags = vec!["file".to_string(), word.to_string()];
-            if offline {
+            if offline.is_some_and(|roots| path.is_none_or(|p| std::path::Path::new(p).ancestors().any(|a| roots.contains(a)))) {
                 tags.push("offline".to_string());
             }
             tags
@@ -1237,11 +1259,11 @@ impl Node {
         self.k.batch(|| {
             for change in changes.iter().take(crate::watch::EVENTS) {
                 let body = crate::watch::body(&w.folder, change, now);
-                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags(change.word()), None, None)?;
+                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags(change.word(), Some(change.path())), None, None)?;
             }
             if changes.len() > crate::watch::EVENTS {
                 let body = json!({ "changes": changes.len(), "shown": crate::watch::EVENTS }).to_string();
-                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags("more"), None, None)?;
+                adapter.emit(&w.space, crate::Content::Text(body), &[], &tags("more", None), None, None)?;
             }
             Ok(())
         })
@@ -1754,6 +1776,7 @@ impl Node {
         let marked_writes = |name: &str| !bodies.contains_key(name) && filed.get(name).is_some_and(|s| s.writes);
         let sealed_bodies: Vec<String> = bodies.keys().chain(filed.keys()).filter(|n| self.runs_sealed(n)).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let host = tools::Host {
+            peer_notices: self.options.peer_notices,
             has_body: &|name| bodies.contains_key(name) || filed.contains_key(name),
             max_agents: self.options.max_agents,
             files: Some(&folder),

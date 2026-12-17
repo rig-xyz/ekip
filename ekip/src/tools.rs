@@ -204,6 +204,8 @@ pub type Inspector<'a> = &'a dyn Fn(Option<&str>) -> Value;
 
 /// What a tool call needs to know of the node it runs on.
 pub struct Host<'a> {
+    /// Whether running agents may receive previews on tool replies.
+    pub peer_notices: bool,
     /// Can this node run a body of this name? An agent nobody here can run is not created.
     pub has_body: &'a dyn Fn(&str) -> bool,
     /// How many agents may exist before a session's `spawn` is refused.
@@ -444,7 +446,7 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
                 if seen.insert(to) {
                     // the post is stored: a failed look must not read as a failed emit, which
                     // a writer would retry into a second post
-                    mentions.push(session.k.mention_reach(&event, to).unwrap_or_else(|e| crate::agent::MentionReach {
+                    mentions.push(session.k.mention_reach_with(&event, to, host.peer_notices).unwrap_or_else(|e| crate::agent::MentionReach {
                         to: to.to_string(),
                         wake: "unknown",
                         detail: None,

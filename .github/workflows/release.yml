@@ -59,7 +59,13 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: python3 -I -B -m unittest discover -s scripts -p test_run_evidence.py
+      - run: python3 -I -B -m unittest discover -s scripts -p test_mention_replay.py
       - run: cargo test --locked
+      - name: Exercise the factory with a local node and stand-ins
+        run: |
+          cargo build --locked --bin ekip
+          test -x target/debug/ekip
+          python3 -I -B examples/factory/test_factory.py
       - run: cargo clippy --locked --all-targets -- -D warnings
 
   build:

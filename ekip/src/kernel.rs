@@ -816,6 +816,23 @@ impl Kernel {
     }
 }
 
+/// Process-local position for a terminal reading one space. Unlike a log
+/// Cursor this is tied to the local index and must never be persisted or sent.
+#[derive(Default)]
+pub struct HistoryPosition {
+    seq: i64,
+    anchor: String,
+    undos: i64,
+}
+
+pub struct HistoryPage {
+    pub events: Vec<Found>,
+    pub position: HistoryPosition,
+    pub scanned: usize,
+    pub reset: bool,
+    pub more: bool,
+}
+
 pub struct Session<'k> {
     pub(crate) k: &'k Kernel,
     pub(crate) who: Identity,
@@ -892,6 +909,54 @@ impl Session<'_> {
         })
     }
 
+    /// Read a terminal page by (space, seq). Check the grant even on idle
+    /// polls and when another space used the entire read budget. A changed
+    /// index or undo invalidates cached observations before the next draw.
+    pub fn history_page(&self, space: &str, previous: &HistoryPosition, limit: usize) -> Result<HistoryPage> {
+        let k = self.k;
+        k.tx(|| {
+            if !k.can_read(&self.id(), space)? {
+                return Err(Refusal::NoReadGrant.into());
+            }
+            let undos = k.conn.prepare_cached("SELECT COUNT(*) FROM undone")?.query_row([], |r| r.get(0))?;
+            let reset = previous.seq != 0 && (previous.undos != undos || !k.conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND space=?2 AND id=?3)"
+            )?.query_row(rusqlite::params![previous.seq, space, previous.anchor], |r| r.get::<_, bool>(0))?);
+            let mut position = HistoryPosition {
+                seq: if reset { 0 } else { previous.seq },
+                anchor: if reset { String::new() } else { previous.anchor.clone() },
+                undos,
+            };
+            let end: i64 = k.conn.prepare_cached("SELECT COALESCE(MAX(seq),0) FROM events WHERE space=?1")?
+                .query_row([space], |r| r.get(0))?;
+            let mut events = Vec::new();
+            let mut scanned = 0;
+            if position.seq < end && limit > 0 {
+                // Include withdrawn rows in the page limit but never load their
+                // bodies. A long sequence of withdrawals stays bounded too.
+                let mut q = k.conn.prepare_cached(
+                    "SELECT e.seq, e.id, CASE WHEN u.undid IS NULL THEN e.event END, e.origin, e.tainted
+                     FROM events e LEFT JOIN undone u ON u.undid=e.id
+                     WHERE e.space=?1 AND e.seq>?2 ORDER BY e.seq LIMIT ?3")?;
+                let mut rows = q.query(rusqlite::params![space, position.seq, limit.min(500) as i64])?;
+                while let Some(row) = rows.next()? {
+                    scanned += 1;
+                    position.seq = row.get(0)?;
+                    position.anchor = row.get(1)?;
+                    if let Some(body) = row.get::<_, Option<String>>(2)? {
+                        let mut f = read_found(&body, &row.get::<_, String>(3)?, row.get(4)?)?;
+                        if f.origin == Origin::Admitted {
+                            f.score = k.admitted_score(&f.event.id)?;
+                        }
+                        self.saw(f.origin, f.tainted);
+                        events.push(f);
+                    }
+                }
+            }
+            Ok(HistoryPage { events, scanned, more: position.seq < end, position, reset })
+        })
+    }
+
     /// Matching events the cursor has not passed, in merged order, and the cursor after them.
     /// Never waits. Refused when the filter names a space the caller holds no read grant on.
     /// An event a person has undone is not among them.
@@ -934,6 +999,10 @@ impl Kernel {
                 if !adapter_view && !k.can_read(&me, space)? {
                     return Err(Refusal::NoReadGrant.into());
                 }
+            }
+            // A zero-row query checks the same grants but consumes no history.
+            if limit == 0 {
+                return Ok((Vec::new(), cursor.clone()));
             }
             k.conn.execute_batch("DELETE FROM temp.cur")?;
             for (by, n) in &cursor.0 {

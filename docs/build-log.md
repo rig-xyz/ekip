@@ -3512,13 +3512,16 @@ slots (one by default, never all of them). A pure function over a typed `Due`.
 writes the folder to `watches.json` in the node's state folder: a path means nothing on another
 machine. Every two seconds the node looks: names, sizes and times, the bytes of a file only to
 hash it (through `inside.rs`, no link followed, at most 4 MiB). A link is no file. At most
-10,000 entries, 8 folders deep, 64 events a look and one more that says how many. The swarm's
+10,000 files, 8 folders deep, 64 events a look and one more that says how many. The swarm's
 folder, the node's state, habitats and `.git` are passed over; a folder inside the first two is
 refused. The last look of each folder and space is kept in `watched.json` in the state folder
 (written whole, through a temporary file, when it changes; a watch taken out of `watches.json`
 drops its look). The first look after a start compares to it, and its events carry the tag
-`offline`: only the sum of what changed in between is known. A look that fails keeps the last
-one and writes one event tagged `file`, `gap` (`{"gap":"unreadable"}`) until a look succeeds.
+`offline`: only the sum of what changed in between is known. An unreadable root preserves the last look. An unreadable child preserves its
+known paths while readable siblings keep reporting. A new watch exceeding the file limit is
+refused before registration. If an existing watch grows past the limit, the node checks only
+known paths until it can list the folder within the limit again. Files first seen on recovery
+can predate the gap. One `file`, `gap` event marks each stretch of incomplete coverage.
 A `watched.json` that cannot be read is renamed `watched.json.bad`, each watch writes
 `{"gap":"baseline unreadable"}` and looks afresh. Only such a look, and a new watch's first,
 only remember.
@@ -4591,8 +4594,12 @@ picture, inside `ekip up`. No record changes, nothing is collected that the log 
   returns to chat. While Pulse is open every key, click, scroll and paste is its own: the
   composer's draft, cursor, space and scroll are left as they were, and the unread count of
   `#main` keeps counting.
-- **What it reads.** The spaces the chat lists, with the terminal's reader, a cursor per space,
-  up to 2,000 events per poll plus a one-event probe per remaining space: never the kernel's records or an agent's journal. A space the
+- **What it reads.** While closed, Pulse samples live counters and skips event history.
+  While open, it checks access to each space the chat lists, even when out of budget.
+  A local index position per space advances by up to 500 rows per poll, with 2,000 rows
+  across all spaces including withdrawn rows. Busy spaces take turns. A change in the
+  undo count or an invalid index anchor causes a reload. These positions stay in memory.
+  The reader skips journals and internal records. A space the
   reader is refused, or that is no longer listed, takes what came from it out of every figure;
   read again later, it is read from the start. Sessions come from the close records the
   snapshot already reads, and live readings from `live.json`, sampling history every five seconds. Live counters refresh on every poll.

@@ -87,12 +87,9 @@ export PATH="$PWD/target/release:$PATH"
 ekip harness install      # the pinned ACP adapters for Claude Code and Codex
 ```
 
-Open agents sign in as your own Claude Code and Codex do: no login is needed. For sealed agents, keep a credential first:
-
-```bash
-ekip login claude         # paste the token that `claude setup-token` prints; it is not shown
-ekip login codex --api-key
-```
+Open agents use the provider CLI's existing sign-in and can access your files and environment.
+If needed, run `claude auth login` or `codex login` first. For other providers or a sealed
+swarm on macOS, see [accounts and sealed sessions](docs/accounts.md).
 
 Then, in the repository you want worked on:
 
@@ -166,7 +163,7 @@ Every command explains itself with `--help`.
 - In your checkout the node itself only reads and adds or removes worktrees: it never switches branch, stashes, resets or cleans there, and never deletes a branch with work on it. An open agent is you, though, and can do any of these.
 - Sealed sessions can reach allowed hosts, including model providers. Configure the outbox to hold specific external actions for approval.
 - A person's approval covers exactly what is shown: the card draws the action and everything it refers to, and the connector sends those bytes.
-- Credentials for sealed agents are kept by the node (`ekip login`, `ekip secret set`) and are never printed. An open agent is handed none: it uses your own sign-in.
+- Check the [credential route](docs/accounts.md) before starting sealed agents. The model proxy keeps the upstream key at the node. Credentials supplied directly to a harness are readable inside its session.
 
 Known limits, stated plainly:
 

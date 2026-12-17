@@ -193,3 +193,115 @@ fn a_failed_save_is_retried_even_when_nothing_else_changes() {
     w.advance(kernel::watch::EVERY_MS);
     assert_eq!(written(&w).len(), 1);
 }
+
+#[test]
+fn an_unreadable_child_keeps_the_baseline_through_restart() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = world("baseline-child");
+    let files = folder("baseline-child-files");
+    let child = files.join("sub");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("kept"), "a").unwrap();
+    fs::write(child.join("gone"), "b").unwrap();
+    kernel::watch::add(&w.node.k, "ada", &files, &w.board).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let path = w.node.k.store.state.join("watched.json");
+    let saved = fs::read(&path).unwrap();
+    fs::set_permissions(&child, Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&child).is_err();
+    w.advance(kernel::watch::EVERY_MS);
+    let mut w = restart(w);
+    w.advance(kernel::watch::EVERY_MS);
+    w.advance(kernel::watch::EVERY_MS);
+    fs::set_permissions(&child, Permissions::from_mode(0o700)).unwrap();
+    if !denied {
+        return; // privileged test user
+    }
+    assert_eq!(written(&w), vec![(tags(&["file", "gap"]), serde_json::json!({"gap":"unreadable"})); 2]);
+    assert_eq!(fs::read(path).unwrap(), saved);
+    fs::remove_file(child.join("gone")).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    w.advance(kernel::watch::EVERY_MS);
+    let said = written(&w);
+    assert_eq!(said.len(), 3);
+    assert_eq!(said[2].0, tags(&["file", "removed", "offline"]));
+    assert_eq!(said[2].1["path"], "sub/gone");
+}
+
+#[test]
+fn partial_first_scan_still_tracks_readable_files() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = world("partial-first");
+    let files = folder("partial-first-files");
+    let child = files.join("sub");
+    fs::create_dir(&child).unwrap();
+    fs::set_permissions(&child, Permissions::from_mode(0o000)).unwrap();
+    fs::write(files.join("roadmap.md"), "v1").unwrap();
+    kernel::watch::add(&w.node.k, "ada", &files, &w.board).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    fs::write(files.join("roadmap.md"), "version two").unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    fs::set_permissions(&child, Permissions::from_mode(0o700)).unwrap();
+    let said = written(&w);
+    let edit = said.last().unwrap();
+    assert_eq!(edit.0, tags(&["file", "changed"]));
+    assert_eq!(edit.1["path"], "roadmap.md");
+}
+
+#[test]
+fn a_readable_sibling_keeps_reporting_while_a_child_is_unreadable() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = world("partial-sibling");
+    let files = folder("partial-sibling-files");
+    let child = files.join("sub");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("same"), "a").unwrap();
+    fs::write(files.join("roadmap.md"), "v1").unwrap();
+    kernel::watch::add(&w.node.k, "ada", &files, &w.board).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let mut w = restart(w);
+    fs::set_permissions(&child, Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&child).is_err();
+    w.advance(kernel::watch::EVERY_MS);
+    fs::write(files.join("roadmap.md"), "version two").unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let during = written(&w);
+    fs::set_permissions(&child, Permissions::from_mode(0o700)).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    assert_eq!(during.len(), 1 + usize::from(denied));
+    let edit = during.last().unwrap();
+    assert_eq!(edit.0, tags(&["file", "changed"]));
+    assert_eq!(edit.1["path"], "roadmap.md");
+    assert_eq!(written(&w), during);
+}
+
+#[test]
+fn over_capacity_keeps_tracking_known_files_without_admitting_arbitrary_replacements() {
+    use std::fs;
+    let mut w = world("growth");
+    let files = folder("growth-files");
+    fs::write(files.join("roadmap.md"), "initial").unwrap();
+    kernel::watch::add(&w.node.k, "ada", &files, &w.board).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let deps = files.join("deps");
+    fs::create_dir(&deps).unwrap();
+    for n in 0..kernel::watch::FILES + 2 {
+        fs::File::create(deps.join(n.to_string())).unwrap();
+    }
+    fs::write(files.join("roadmap.md"), "edited during overflow").unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    fs::remove_file(deps.join("1")).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    let said = written(&w);
+    let rejected = kernel::watch::add(&w.node.k, "ada", &deps, &w.board);
+    fs::remove_dir_all(deps).unwrap();
+    w.advance(kernel::watch::EVERY_MS);
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[0].1["gap"], "file limit");
+    assert_eq!(said[1].1["path"], "roadmap.md");
+    assert_eq!(written(&w), said);
+    assert!(rejected.unwrap_err().to_string().contains("10000"));
+}

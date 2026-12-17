@@ -144,6 +144,8 @@ pub struct Model {
     current: Option<Sample>,
     /// Mentions dropped to keep memory bounded: the history no longer starts at the beginning.
     pub trimmed: bool,
+    /// Event retention is shorter than contact retention.
+    events_trimmed: bool,
     /// When the first retained observation or event happened.
     pub since: Option<u64>,
     /// When live sampling began: live charts know nothing before it.
@@ -214,6 +216,7 @@ impl Model {
         self.events.insert(at, e);
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
+            self.events_trimmed = true;
             self.trimmed = true;
         }
         self.since = self.events.front().map(|e| e.at).into_iter().chain(self.obs.front().map(|o| o.at)).min();
@@ -543,6 +546,8 @@ pub struct Series {
     pub end: u64,
     /// Posts per column, and those of them in `#main`.
     pub messages: Vec<u64>,
+    pub messages_missing: Vec<bool>,
+    pub partial_minute: bool,
     pub messages_main: Vec<u64>,
     pub mentions: Vec<u64>,
     pub first_links: Vec<u64>,
@@ -599,6 +604,14 @@ fn series(m: &Model, now: u64, columns: usize) -> Series {
     s.open = vec![0.0; columns];
     s.ctx_close = vec![None; columns];
     s.ctx_live = vec![None; columns];
+
+    // The first retained timestamp may share a bucket with discarded
+    // messages. Mark empty buckets through that point as unknown.
+    let floor = m.events.front().map(|e| e.at).unwrap_or(end);
+    s.messages_missing = (0..columns).map(|i| {
+        m.events_trimmed && start + (i as u128 * span as u128 / columns as u128) as u64 <= floor
+    }).collect();
+    s.partial_minute = m.events_trimmed && minute <= floor;
 
     for e in m.events.iter().rev() {
         if e.at < start {
@@ -902,9 +915,14 @@ mod tests {
         assert_eq!(s.first_links.iter().sum::<u64>(), 1);
         assert_eq!(s.links.last(), Some(&2));
         assert_eq!(m.since, Some(1_000));
+        assert!(!s.messages_missing.iter().any(|missing| *missing));
         for i in 0..MAX_EVENTS as u64 {
             m.ingest(post(&format!("n{i}"), now - 5_000, "a", &[]));
         }
+        let after = m.series(now, 10);
+        assert!(after.messages_missing[0]);
+        assert!(after.partial_minute);
+        assert!(!m.series(now + HORIZON_MS, 10).partial_minute);
         assert!(m.events().all(|e| e.id != "old"), "the oldest is trimmed first, whatever order it came in");
     }
 

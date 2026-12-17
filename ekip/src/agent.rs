@@ -1639,6 +1639,10 @@ impl Kernel {
     /// says the event is among what the node will wake the agent for, after the usual window
     /// and rest, and not that a session opened or that anyone will answer.
     pub fn mention_reach(&self, event: &crate::Event, to: &str) -> Result<MentionReach> {
+        self.mention_reach_with(event, to, false)
+    }
+
+    pub(crate) fn mention_reach_with(&self, event: &crate::Event, to: &str, previews: bool) -> Result<MentionReach> {
         let reach = |wake, detail, why: &str| MentionReach { to: to.to_string(), wake, detail, why: why.to_string() };
         self.tx(|| {
             if to == event.by {
@@ -1690,7 +1694,9 @@ impl Kernel {
             if (n as u64) < last.cursor.0.get(&event.by).copied().unwrap_or(0) {
                 return Ok(reach("passed", None, "it has been woken since this post: the post is behind that wake, and whether it was read the kernel cannot say"));
             }
-            Ok(if running {
+            Ok(if running && previews {
+                reach("not yet", Some("running"), "it is running now. An eligible post may appear as a preview on a tool reply. A new wake requires a matching subscription before it ends")
+            } else if running {
                 reach("not yet", Some("running"), "it is running now and is not shown an agent's post mid-session; nothing it has armed matches this. It wakes for this only if it subscribes for it before it ends")
             } else if self.live_subs(to)?.is_empty() {
                 reach("no", Some("unarmed"), "it ended with nothing armed: only a person's mention, or one by its spawner or an agent it spawned, wakes it now")

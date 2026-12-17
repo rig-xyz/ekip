@@ -394,3 +394,21 @@ fn granting_read_before_the_reply_makes_the_mention_visible() {
     assert!(r.ok);
     assert_eq!(ids(&r.peers), [post.id]);
 }
+
+#[test]
+fn the_sender_hears_about_optional_previews_only_when_enabled() {
+    for on in [false, true] {
+        let mut w = tuned(if on { "sender-on" } else { "sender-off" }, on);
+        let a = w.spawn("a", "");
+        let b = w.spawn("b", "");
+        w.advance(SETTLE);
+        let shot = w.last(&a);
+        let reply = w.ok(&shot, "emit", json!({"space": w.board, "body": "update", "tags": [mention(&b.key)]}));
+        let why = reply["mentions"][0]["why"].as_str().unwrap();
+        assert_eq!(why.contains("preview"), on, "{why}");
+        if !on {
+            assert_eq!(why, "it is running now and is not shown an agent's post mid-session; nothing it has armed matches this. It wakes for this only if it subscribes for it before it ends");
+            assert!(kernel::prompt::SESSION.contains("never poll"));
+        }
+    }
+}

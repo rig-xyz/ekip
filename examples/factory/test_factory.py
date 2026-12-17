@@ -249,6 +249,38 @@ class SimulatedDay(unittest.TestCase):
 class Challenger(unittest.TestCase):
     """Cases a challenger found. Each fails on the code as it was handed over."""
 
+    def test_one_worker_deadlines_start_only_at_dispatch(self):
+        log = Log()
+        first = log.person("request", {"text": "first"})
+        second = log.person("request", {"text": "second"})
+        owner = factory.owner_lens(log.rows, log.t, STEWARD, WORKER)
+        self.assertIn("awaiting dispatch", owner["next"]["what"])
+        dropped = log.person("request", {"text": "cancel me"})
+        def step():
+            st = log.state()
+            planned = factory.one_worker(factory.plan(st, log.t), st)
+            for kind, data, refs in planned:
+                log.add(STEWARD, "internal", kind, data, refs, ["@" + WORKER] if kind == "dispatch" else [])
+            return [data for kind, data, _ in planned if kind == "dispatch"]
+        sent = step()
+        self.assertEqual([d["request"] for d in sent], [first])
+        log.person("cancel", {}, [dropped])
+        log.person("correct", {"text": "corrected"}, [second])
+        self.assertEqual(step(), [])
+        log.result(sent[0])
+        sent = step()
+        self.assertEqual([(d["request"], d["attempt"]) for d in sent], [(second, 1)])
+        self.assertEqual(factory.worker_lens(log.rows, WORKER, log.t, STEWARD)["next"]["text"], "corrected")
+
+    def test_malformed_fields_and_oversized_requests(self):
+        log = Log()
+        log.person("request", {"text": "bad key", "key": ["no"]})
+        log.person("pause", {"source": {"wrong": True}})
+        valid = log.person("request", {"text": "valid"})
+        self.assertEqual(log.state()["order"], [valid])
+        with self.assertRaisesRegex(ValueError, "4096"):
+            factory.Trial(".").say("request", {"text": "x" * 4096})
+
     def test_a_retry_after_a_failed_check_dispatches_again(self):
         # the owner lens tells the person "the check failed: correct or retry"; retry must act
         log = Log()
@@ -304,6 +336,49 @@ def built():
 
 @unittest.skipIf(os.environ.get("FACTORY_SKIP_TRIAL") == "1" or not built(), "the end-to-end trial needs a built ekip and is not skipped")
 class EndToEnd(unittest.TestCase):
+    def test_retry_rechecks_without_repeating_the_effect(self):
+        import tempfile
+        import trial
+        import worker
+        with tempfile.TemporaryDirectory() as root:
+            run = trial.Run(root)
+            run.t.setup(deadline_ms=5000)
+            try:
+                run.start()
+                for marker, state in [("[fail]", "failed"), ("[no-evidence]", "unverified")]:
+                    rid = run.req(marker)
+                    self.assertEqual(run.until(rid, {state}, 15)["state"], state)
+                    run.t.say("retry", {}, [rid])
+                    self.assertTrue(factory.wait_for(lambda: len(run.state()["requests"][rid]["results"]) >= 2, 15))
+                    req = run.state()["requests"][rid]
+                    self.assertEqual(req["state"], state)
+                    self.assertEqual(len([e for e in worker.ledger(run.t.project) if e["effect"] == factory.effect_key(rid, rid)]), 1)
+            finally:
+                run.stop()
+
+    def test_stop_on_session_open_does_not_lose_the_next_request(self):
+        import tempfile
+        import trial
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            run = trial.Run(root)
+            ids = run.t.setup(deadline_ms=4000)
+            try:
+                run.start()
+                for role in ("steward", "worker"):
+                    def opens():
+                        return Path(root, "node.log").read_text().count("opened a session for " + ids[role])
+                    before = opens()
+                    first = run.req("interrupt " + role)
+                    self.assertTrue(factory.wait_for(lambda: opens() > before, 10, 0.01))
+                    run.stop()
+                    run.start()
+                    second = run.req("after " + role)
+                    for rid in [first, second]:
+                        self.assertEqual(run.until(rid, {"done"}, 20)["state"], "done", role)
+            finally:
+                run.stop()
+
     def test_the_trial_on_a_real_local_node(self):
         import trial
         self.assertEqual(trial.main([]), 0)

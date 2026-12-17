@@ -13,14 +13,21 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
-- Experimental and off by default: `--peer-notices` on `ekip serve` and `ekip up` (hidden from help) shows a running session short previews of what other agents wrote that mentions it, on the result of its next kernel call, after any person's steer and apart from it. Clean events only, in spaces it can read at that moment, at most 4 per call and 16 per session, each once. Wakes, digests and cursors in the log do not change.
-- Quitting Ekip asks active harnesses to cancel together and waits up to two seconds for final usage reports. Interrupted sessions still count as lost and missing reports still count against the budget.
-- Pulse in `ekip up`: Ctrl+L opens one full-screen view of what the swarm is doing, and Ctrl+L or Esc returns to chat with the draft, cursor, space and scroll as they were. One row at the top leads to Agents (charts of the last 15 minutes above the agent table), Topology (five gauges, contact charts, ranked contacts and directed routes) and Events (a metadata-only timeline). It reads only the spaces the chat lists, never journals or the kernel's records, keeps a bounded history, keeps settled usage apart from estimates and live context apart from context at close, and writes nothing. `c` opens Customize charts, `?` the definitions.
-- Folder watches retry failed checkpoint writes on the next scan. The factory example checks the running project before stopping its node and recovers from malformed checkpoint counts.
-- A persistent factory starter in `examples/factory`: a dedicated space for a person's requests, a read-only roadmap watched as observations, a native steward script that dispatches, retries within a bound and goes quiet at zero tokens, a stand-in worker, two read-only views (for the returning person and the next worker), and a bounded trial on a real local node: `python3 examples/factory/trial.py`.
-- Expanded the README with a real run, team workflows and the limits of sealed sessions.
-- An open harness that keeps its own sign-in is no longer reported as signed out because ekip keeps no credential for it: `inspect` says `logged_in: null` and `login: "unknown"`, and says `false`, with what to run in `fix`, only when a session here found the harness signed out or a sealed body needs a secret that is not kept. The health check warns only then.
-- A watched folder keeps its last look in `watched.json` in the node's state folder: a node that starts again writes what changed while no node looked, tagged `offline`. A look that fails keeps the last one and writes one event tagged `gap` until the folder can be read again; kept looks that cannot be read are put aside as `watched.json.bad` and said with a `gap` event per watch. A watched folder that cannot be listed is a failed look, no longer read as every file in it removed.
+## [0.2.0] - 2026-12-17
+
+**Migration for health checks.** In the harnesses response from `inspect`, `logged_in` now accepts `null` for unknown status. In Python, test `h.get("logged_in") is False` before warning and show `login` and `fix` for context. A saved credential alone does not prove it still works. The node writes format 3 and reads formats 2 and 3.
+
+### Added
+
+- Press Ctrl+L in `ekip up` to see Pulse. Explore agents, contact patterns and event metadata. Press Esc to return to your draft. History loads only while the view is open, in pages of up to 500 rows per space and 2,000 across a poll. An undo can trigger a reload.
+- The [persistent factory example](examples/factory/README.md) includes a local trial, a script steward and a stand-in worker. Repeat subscriptions survive interrupted sessions. Restarts ask the steward to check for unfinished work. Only dispatched work gets a deadline. A retry checks evidence again while preserving any existing effect.
+- The experimental `--peer-notices` flag on `ekip up` and `ekip serve` lets a running agent see clean mentions on its next ekip tool reply. Up to four previews per call and 16 per session. It is hidden from help and off by default. The default session prompt is unchanged. See [peer mentions](docs/peer-mentions.md) for the replay and its limits.
+
+### Changed
+
+- Watches persist their baseline across restarts and mark changes observed on return as `offline`. Inaccessible paths keep their last known state while readable siblings continue reporting. A gap marks incomplete coverage. New watches above 10,000 files require a smaller folder. Existing watches above that limit continue checking known paths and defer discovery until the count falls.
+- Quitting requests cancellation from active harnesses together and waits up to two seconds for final usage reports. Interrupted sessions still count as lost and missing reports still count against the budget.
+- Open harnesses with no known login failure can now show unknown sign-in status. See [accounts and sealed sessions](docs/accounts.md).
 
 ## [0.1.0] - 2026-12-16
 
