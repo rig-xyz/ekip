@@ -112,7 +112,7 @@ impl std::fmt::Display for Refusal {
             Refusal::NoVerifier => f.write_str("a verdict is accepted only from an assigned verifier"),
             Refusal::NotPerson => f.write_str("only a person names another person"),
             Refusal::NoSpawnGrant => f.write_str("no spawn grant"),
-            Refusal::TooManyAgents => f.write_str("this node has as many agents as it allows"),
+            Refusal::TooManyAgents => f.write_str("this node has as many agents as it allows (let an armed agent end unarmed, or undo a child's spawn, to free a slot)"),
             Refusal::NotUnderstood => f.write_str("a kernel record this build does not understand"),
             Refusal::Malformed(why) => write!(f, "not a kernel record: {why}"),
         }

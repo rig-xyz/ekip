@@ -168,9 +168,40 @@ fn literal(path: &Path) -> Result<String> {
     Ok(path.to_string_lossy().chars().flat_map(|c| if ".+*?()[]{}^$|".contains(c) { vec!['\\', c] } else { vec![c] }).collect())
 }
 
-/// A path as the sandbox sees it: resolved, with no link in it.
+/// A path as the sandbox sees it: resolved, with no link in it, and by its usual name.
 fn real(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).map_err(|e| Error::Bad(format!("{}: {e}", path.display())))
+    std::fs::canonicalize(path).map(usual).map_err(|e| Error::Bad(format!("{}: {e}", path.display())))
+}
+
+/// On macOS every folder of the data volume has a second name under `/System/Volumes/Data`,
+/// which resolving a path keeps as it is. The sandbox matches a file by its usual name only:
+/// a rule that names the other one does nothing, and two names of one folder do not overlap
+/// as text. So a resolved path under that folder is named without it, when that is the same
+/// file.
+fn usual(path: PathBuf) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(rest) = path.strip_prefix("/System/Volumes/Data") else { return path };
+    let Ok(other) = std::fs::canonicalize(Path::new("/").join(rest)) else { return path };
+    match (std::fs::metadata(&path), std::fs::metadata(&other)) {
+        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() && other != path => other,
+        _ => path,
+    }
+}
+
+/// A path that does not have to be there yet, as the sandbox would see it once it is: the
+/// part of it that is there resolved, and the rest as it is written.
+fn real_or_planned(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    for at in path.ancestors() {
+        if let Ok(found) = real(at) {
+            return rest.into_iter().rev().fold(found, |acc: PathBuf, name| acc.join(name));
+        }
+        match at.file_name() {
+            Some(name) => rest.push(name),
+            None => break,
+        }
+    }
+    path.to_path_buf()
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -234,7 +265,8 @@ impl Sealed {
     /// or written. The folder it is in does not have to be there yet.
     pub fn shown(id: &str, folder: PathBuf, policy: Policy) -> Result<Sealed> {
         let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else { return bad("a habitat is a folder inside another") };
-        let folder = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(name);
+        // named as `new` names it once it has made the folders that are not there yet
+        let folder = real_or_planned(parent).join(name);
         let mut tmp = folder.clone().into_os_string();
         tmp.push(".tmp");
         Sealed::around(id, folder, PathBuf::from(tmp), policy)
@@ -460,6 +492,54 @@ mod tests {
         // a habitat inside what is kept, and a readable root around it, are both refused
         assert!(Sealed::new("two", kept.join("inside"), Policy { never: vec![kept.clone()], ..Policy::default() }).is_err());
         assert!(Sealed::new("three", base.join("habitats").join("three"), Policy { read: vec![base.clone()], never: vec![kept], ..Policy::default() }).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn what_is_never_reachable_is_held_and_named_by_its_usual_name_whatever_name_it_was_given() {
+        use std::os::unix::fs::MetadataExt;
+        if !available() {
+            return;
+        }
+        let base = real(&std::env::temp_dir()).unwrap().join(format!("ekip-seal-alias-{}", std::process::id()));
+        let (project, swarm) = (base.join("proj"), base.join("proj").join(".ekip"));
+        std::fs::create_dir_all(&swarm).unwrap();
+        // the same folder under the data volume's other name, where this machine has one
+        let alias = Path::new("/System/Volumes/Data").join(swarm.strip_prefix("/").unwrap());
+        let same = |a: &Path, b: &Path| std::fs::metadata(a).ok().zip(std::fs::metadata(b).ok()).is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
+        if !same(&alias, &swarm) {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        assert_eq!(real(&alias).unwrap(), swarm);
+        let habitat = base.join("habitats").join("one");
+        // a readable root that holds it is refused
+        assert!(Sealed::shown("one", habitat.clone(), Policy { read: vec![project.clone()], never: vec![alias.clone()], ..Policy::default() }).is_err());
+        // and inside the project it is denied by the name the sandbox matches
+        let sealed = Sealed::shown("one", habitat, Policy { project: Some(project.clone()), never: vec![alias], ..Policy::default() }).unwrap();
+        let text = sealed.profile_text(None).unwrap();
+        assert!(text.lines().last().unwrap().contains(&format!("(subpath \"{}\")", swarm.display())), "{text}");
+        assert!(!text.contains("/System/Volumes/Data"), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_habitat_shown_before_its_folder_is_there_is_named_and_refused_as_new_would() {
+        if !available() {
+            return;
+        }
+        // /tmp is a link into /private, and nothing under it is resolved while it is not there
+        let base = Path::new("/tmp").join(format!("ekip-seal-shown-{}", std::process::id()));
+        let kept = base.join("state");
+        std::fs::create_dir_all(&kept).unwrap();
+        let inside = kept.join("habitats").join("one");
+        let shown = Sealed::shown("one", inside.clone(), Policy { never: vec![kept.clone()], ..Policy::default() });
+        assert!(shown.is_err(), "a habitat inside what is kept was shown as allowed");
+        assert!(!kept.join("habitats").exists(), "showing made nothing");
+        let elsewhere = base.join("habitats").join("one");
+        let shown = Sealed::shown("one", elsewhere.clone(), Policy::default()).unwrap();
+        let made = Sealed::new("one", elsewhere, Policy::default()).unwrap();
+        assert_eq!(shown.folder(), made.folder());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

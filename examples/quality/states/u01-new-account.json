@@ -1,0 +1,9 @@
+{
+  "id": "u01-new-account",
+  "label": "New account",
+  "account": { "age_days": 0, "plan": "free" },
+  "data": { "items": 0 },
+  "device": { "app": "3.2.0", "network": "wifi" },
+  "replay_setup": null,
+  "learned": []
+}

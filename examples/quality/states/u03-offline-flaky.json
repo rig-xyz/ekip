@@ -1,0 +1,11 @@
+{
+  "id": "u03-offline-flaky",
+  "label": "Offline edits on flaky network",
+  "account": { "age_days": 210, "plan": "free" },
+  "data": { "items": 140, "pending_offline_edits": 3, "mid_sync": true },
+  "device": { "app": "3.2.0", "network": "drops_every_20s" },
+  "replay_setup": null,
+  "learned": [
+    "Example: sync cut mid-flight must resume cleanly without clearing auth or duplicating writes."
+  ]
+}

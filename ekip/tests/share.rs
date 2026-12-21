@@ -1385,3 +1385,29 @@ fn revoking_guest_by_name_or_short_entry_does_not_block_later_or_unrelated_guest
 
     let _ = std::fs::remove_dir_all(hdir.parent().unwrap());
 }
+
+#[test]
+fn claim_refuses_a_public_key_another_guest_already_holds() {
+    let (hdir, hstate, _host) = init_swarm("share-dup-pubkey", "alice");
+    let mut bridge = HostBridge::open_or_init(&hdir, Some(hstate), "alice", ShareOptions::default()).unwrap();
+    let inv = bridge
+        .create_invite(InviteSpec {
+            mode: ShareMode::Open,
+            label: "guest".into(),
+            expires_hours: 1,
+            max_uses: Some(5),
+            title: "t".into(),
+            brief: "b".into(),
+            repo_url: None,
+        })
+        .unwrap();
+    let ann = bridge.claim_invite(&inv.invite_id, &inv.secret, Some("ann"), None).unwrap();
+    let err = bridge
+        .claim_invite(&inv.invite_id, &inv.secret, Some("mallory"), Some(&ann.pubkey))
+        .expect_err("a second guest must not claim ann's key");
+    assert!(err.to_string().contains("already used"), "{err}");
+    // A fresh key still works, and the refused claim used no invite slot.
+    let own = Identity::generate();
+    bridge.claim_invite(&inv.invite_id, &inv.secret, Some("mallory"), Some(&own.id())).unwrap();
+    let _ = std::fs::remove_dir_all(hdir.parent().unwrap());
+}

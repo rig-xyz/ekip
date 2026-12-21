@@ -17,6 +17,21 @@ use serde::Serialize;
 /// A longer one, or bytes that are not text, is not shown, and a page cannot approve it.
 pub const SHOWN_MAX: usize = 64 * 1024;
 
+/// An adapter's error on a done is at most this many bytes: the index refuses a longer one.
+const ERROR_MAX: usize = 1024;
+
+/// The longest start of `text` that is at most `max` bytes and ends on a character boundary.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 /// The hash of what an action asks for: its body's bytes, as a person is shown them. An
 /// answer names it, so that a person approves what they saw.
 pub fn shown(body: &Body) -> String {
@@ -664,7 +679,7 @@ impl Session<'_> {
             if k.outbox(outbox)?.is_none_or(|o| o.key != me) {
                 return Err(Refusal::NoWriteGrant.into());
             }
-            let op = Op::Done { go: go.to_string(), ok, outside: outside.map(String::from), error: error.map(|e| e.chars().take(1024).collect()) };
+            let op = Op::Done { go: go.to_string(), ok, outside: outside.map(String::from), error: error.map(|e| cut(e, ERROR_MAX)) };
             Ok(self.record(Some(outbox.to_string()), &op, &[go.to_string(), outbox.to_string()])?.id)
         })
     }

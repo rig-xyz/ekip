@@ -60,10 +60,17 @@ fn over_mcp_an_agent_replaces_what_it_spawned() {
     w.advance(SETTLE);
     let shot = w.last(&a);
     let old = w.ok(&shot, "spawn", serde_json::json!({ "seed": "v1", "body": "stand-in" }))["journal"].as_str().unwrap().to_string();
-    w.ok(&shot, "spawn", serde_json::json!({ "seed": "v2", "body": "stand-in" }));
+    let v2 = w.ok(&shot, "spawn", serde_json::json!({ "seed": "v2", "body": "stand-in" }));
+    let v2_key = v2["agent"].as_str().unwrap().to_string();
+    let v2_id = v2["journal"].as_str().unwrap().to_string();
     w.ok(&shot, "undo", serde_json::json!({ "agent": old }));
     assert!(w.node.k.agents().unwrap().iter().all(|x| x.id != old));
-    // and not one it did not spawn
+    // passing the agent's public key (`spawn.agent`) resolves to its spawn record cleanly
+    w.ok(&shot, "undo", serde_json::json!({ "agent": v2_key }));
+    assert!(w.node.k.agents().unwrap().iter().all(|x| x.id != v2_id));
+    // and not one it did not spawn (by either record id or public key)
     let reply = w.call(&shot, "undo", serde_json::json!({ "agent": a.id }));
     assert!(!reply.ok && reply.value.to_string().contains("spawned itself"), "{}", reply.value);
+    let reply_key = w.call(&shot, "undo", serde_json::json!({ "agent": a.key }));
+    assert!(!reply_key.ok && reply_key.value.to_string().contains("spawned itself"), "{}", reply_key.value);
 }

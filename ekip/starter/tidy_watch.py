@@ -27,21 +27,35 @@ def main():
         return raw
 
     state = call("inspect", {})
-    problems = []
+    items = []
     for h in state.get("harnesses", []):
         # false only when a sign-in was seen to fail; null is unknown: an open harness signs
         # in as its own program does, which the kernel does not see, and that is no problem
         if h.get("kind") == "builtin" and h.get("logged_in") is False:
             what = "lacks a credential a sealed body needs" if h.get("login") == "missing" else "is signed out"
             fix = h.get("fix")
-            problems.append("harness " + str(h.get("id")) + " " + what + (": " + str(fix) if fix else ""))
+            key = "harness:" + str(h.get("id")) + ":" + str(h.get("login") or "signed_out")
+            msg = "harness " + str(h.get("id")) + " " + what + (": " + str(fix) if fix else "")
+            items.append((key, msg))
     for a in state.get("agents", []):
-        name = a.get("label") or a.get("id", "")[:8]
+        # Finished unarmed agents are no longer running or retrying; ignore stale gate/failure flags.
+        if a.get("unarmed"):
+            continue
+        aid = str(a.get("id") or a.get("key") or "")
+        name = a.get("label") or aid[:8]
         if (a.get("recent_failures") or 0) >= 2:
-            problems.append("agent " + str(name) + " failed its last " + str(a["recent_failures"]) + " sessions")
+            items.append((
+                "failures:" + (aid or str(name)),
+                "agent " + str(name) + " failed its last " + str(a["recent_failures"]) + " sessions",
+            ))
         if a.get("stuck_gates"):
-            problems.append("agent " + str(name) + " has a stuck gate")
-    problems.sort()
+            items.append((
+                "stuck:" + (aid or str(name)),
+                "agent " + str(name) + " has a stuck gate",
+            ))
+    items.sort(key=lambda pair: pair[0])
+    keys = [k for k, _ in items]
+    problems = [m for _, m in items]
 
     last, cursor = None, ""
     for _ in range(20):
@@ -59,9 +73,9 @@ def main():
             break
         cursor = nxt
 
-    if problems != (last or []) :
+    if keys != (last or []):
         text = "[ekip] " + ("; ".join(problems) if problems else "all clear again: nothing needs care now")
-        call("emit", {"space": main_space, "tags": ["tidy-watch"], "body": text + "\n" + MARK + json.dumps(problems)})
+        call("emit", {"space": main_space, "tags": ["tidy-watch"], "body": text + "\n" + MARK + json.dumps(keys)})
     call("subscribe", {"timer": every})
 
 

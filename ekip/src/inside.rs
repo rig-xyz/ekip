@@ -131,7 +131,15 @@ mod walk {
     pub fn remove(habitat: &Path, path: &str) -> Result<bool> {
         let Some((folder, last)) = parent(habitat, path, false)? else { return Ok(false) };
         // SAFETY: as in `write`. The name is removed, whatever it is a name for.
-        Ok(unsafe { libc::unlinkat(folder.as_raw_fd(), last.as_ptr(), 0) } == 0)
+        if unsafe { libc::unlinkat(folder.as_raw_fd(), last.as_ptr(), 0) } == 0 {
+            return Ok(true);
+        }
+        // Nothing at the name is nothing removed. Something there that stays, in a folder a
+        // body locked or because it is a folder, is not: whoever asked is told it is still there.
+        match std::io::Error::last_os_error() {
+            e if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            e => Err(refused(path, e)),
+        }
     }
 
     /// The file at a name in an open folder, opened for reading, and what it is. Only a
@@ -322,7 +330,12 @@ mod walk {
     }
 
     pub fn remove(habitat: &Path, path: &str) -> Result<bool> {
-        Ok(parent(habitat, path, false)?.is_some_and(|target| std::fs::remove_file(target).is_ok()))
+        let Some(target) = parent(habitat, path, false)? else { return Ok(false) };
+        match std::fs::remove_file(target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn identity(_habitat: &Path, _path: &str) -> Result<Option<(u64, u64)>> {
@@ -534,5 +547,28 @@ mod tests {
         assert!(write(&linked, "auth.json", b"secret").is_err() && remove(&linked, "auth.json").is_err());
         assert!(is_folder(&linked).is_err() && is_folder(&habitat).unwrap() && !is_folder(&dir.join("nothing")).unwrap());
         assert_eq!(std::fs::read(theirs.join("auth.json")).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_removed_is_not_reported_as_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("remove-locked");
+        let habitat = dir.join("habitat");
+        assert!(!remove(&habitat, ".harness/auth.json").unwrap(), "nothing there: nothing removed");
+        write(&habitat, ".harness/auth.json", b"secret").unwrap();
+        // a body locks the folder the file is in
+        std::fs::set_permissions(habitat.join(".harness"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let locked = remove(&habitat, ".harness/auth.json");
+        std::fs::set_permissions(habitat.join(".harness"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if habitat.join(".harness").join("auth.json").exists() {
+            assert!(locked.is_err(), "the file is still there, and remove answered {locked:?}");
+        }
+        // a folder at the name is not a file removed, and not nothing there either
+        std::fs::create_dir(habitat.join("folder")).unwrap();
+        assert!(remove(&habitat, "folder").is_err());
+        write(&habitat, ".harness/auth.json", b"secret").unwrap();
+        assert!(remove(&habitat, ".harness/auth.json").unwrap());
+        assert!(!remove(&habitat, ".harness/auth.json").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

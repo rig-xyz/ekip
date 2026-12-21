@@ -150,7 +150,8 @@ pub fn agy(cli: Option<&Path>) -> Result<Spec> {
         // cannot reach: it is told to use the system's file of authorities instead, as Codex is
         env: BTreeMap::from([("SSL_CERT_FILE".to_string(), "/etc/ssl/cert.pem".to_string())]),
         harness: Some(Harness::Agy),
-        model: Some("gemini-3.6-flash".to_string()),
+        model: Some("gemini-4-neon".to_string()),
+        effort: Some("high".to_string()),
         // one program, and nothing of the folder it is in
         read: vec![cli],
         model_hosts: vec!["generativelanguage.googleapis.com".to_string()],

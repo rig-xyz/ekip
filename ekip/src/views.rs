@@ -522,11 +522,27 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
             json!({ "id": id, "by": by, "in": space, "in_name": names.space(&space), "at": ms, "origin": origin, "tainted": tainted })
         })
         .collect();
-    // step 4: the schedules that run, and the day against its ceiling
+    // step 4 / 0.2.1: the schedules that run (with last fire, close outcome, overdue/attention), and the day against its ceiling
     let schedules: Vec<Value> = k
         .schedules(config.timer_floor_ms)?
         .into_iter()
-        .map(|s| json!({ "sub": s.sub, "key": s.by, "name": names.key(&s.by), "every": s.every, "filter": s.filter.is_some(), "next": s.next }))
+        .map(|s| {
+            let overdue_ms = s.overdue_ms(now);
+            let attention = s.attention(now);
+            json!({
+                "sub": s.sub,
+                "key": s.by,
+                "name": names.key(&s.by),
+                "every": s.every,
+                "filter": s.filter.is_some(),
+                "next": s.next,
+                "last_fired": s.last_fired,
+                "last_how": s.last_how,
+                "stopped": s.stopped,
+                "overdue_ms": overdue_ms,
+                "attention": attention,
+            })
+        })
         .collect();
     let today = k.day(now)?;
     let day = json!({

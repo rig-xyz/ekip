@@ -196,9 +196,22 @@ const UNTAKEN_MAX: usize = 8;
 
 /// The body counted the session's turns and tool calls, and both are zero. A body that does
 /// not count them (a script, a command) is taken as having done something.
-fn did_nothing(usage: &BTreeMap<String, u64>) -> bool {
+pub(crate) fn did_nothing(usage: &BTreeMap<String, u64>) -> bool {
     usage.get("turns") == Some(&0) && usage.get("tool_calls") == Some(&0)
 }
+
+/// SQL predicate on `(w, s)` excluding wakes that closed `failed` with zero turns, zero tool
+/// calls, and zero events written by the subscriber between wake and close (`Untaken` failure).
+/// A transient harness/transport error closes this way and must not spend a one-shot subscription.
+const NOT_UNTAKEN_FAILED: &str = "NOT EXISTS (
+    SELECT 1 FROM closes c
+    WHERE c.wake = w.id AND c.by = w.by
+      AND c.seq = (SELECT MIN(c2.seq) FROM closes c2 WHERE c2.wake = w.id AND c2.by = w.by)
+      AND c.how = 'failed'
+      AND json_extract(c.usage, '$.turns') = 0
+      AND json_extract(c.usage, '$.tool_calls') = 0
+      AND NOT EXISTS (SELECT 1 FROM events ew WHERE ew.by = s.by AND ew.seq > w.seq AND ew.seq < c.seq)
+)";
 
 /// A subscription that can still wake its writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,16 +239,64 @@ impl Sub {
     }
 }
 
-/// Step 4: a subscription no wake spends, as a view shows it.
+/// Grace margin past `next` before a repeating timer counts as overdue, avoiding transient
+/// flicker across the node's idle poll interval and brief session-slot waits.
+pub const OVERDUE_GRACE_MS: u64 = 5_000;
+
+/// Step 4 / 0.2.1: a repeating subscription no wake spends (or a standing agent that stopped its
+/// own repeating schedule and is now unarmed), with its last fire, close outcome, and
+/// overdue/attention helpers derived purely from existing log records.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Schedule {
     pub sub: String,
     /// The key of its writer.
     pub by: String,
+    /// Human-readable label of the agent holding this subscription, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub filter: Option<String>,
     pub every: Option<u64>,
     /// When its timer next runs out, with the node's floor under it.
     pub next: Option<u64>,
+    /// Wall-clock milliseconds when this subscription last fired a wake on this node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_fired: Option<u64>,
+    /// How that last wake ended (`ended`, `failed`, `capped`, `lost`, or `open` while running).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_how: Option<String>,
+    /// True when the standing agent stopped its own repeating schedule and now holds no live
+    /// subscriptions (cleared if a person stops the schedule or undoes the agent).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+impl Schedule {
+    /// Milliseconds past due when this repeating timer should already have fired (after
+    /// `OVERDUE_GRACE_MS` so healthy timers never flicker while waiting for the next node tick).
+    pub fn overdue_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.stopped || self.last_how.as_deref() == Some("open") {
+            return None;
+        }
+        self.next.and_then(|n| now_ms.checked_sub(n).filter(|&d| d >= OVERDUE_GRACE_MS))
+    }
+
+    /// Short attention status when a standing subscription stopped itself, is overdue, or ended
+    /// abnormally.
+    pub fn attention(&self, now_ms: u64) -> Option<&'static str> {
+        if self.stopped {
+            return Some("stopped");
+        }
+        match self.last_how.as_deref() {
+            Some("failed") => return Some("failed"),
+            Some("lost") => return Some("lost"),
+            Some("capped") => return Some("capped"),
+            _ => {}
+        }
+        if self.overdue_ms(now_ms).is_some() {
+            return Some("overdue");
+        }
+        None
+    }
 }
 
 /// Step 4: the swarm's day, as a view shows it.
@@ -560,6 +621,35 @@ impl Kernel {
         })
     }
 
+    /// Agents that can wake on their own on this node: pending their first wake, currently in an
+    /// open wake, or armed with at least one live subscription. Finished unarmed agents (and undone
+    /// spawns) are excluded so ephemeral pods can recycle slots without changing the log format.
+    /// Note: a person, spawner, or child can still mention an unarmed agent directly; `max_running`
+    /// and the token budget remain the bounds on live concurrency and spend.
+    pub fn active_agent_count(&self) -> Result<usize> {
+        self.tx(|| {
+            let answered = "EXISTS (SELECT 1 FROM proofs p WHERE p.agent = {a}.id AND p.by = {a}.key)";
+            let sql = format!(
+                "SELECT COUNT(*) FROM agents a
+                 WHERE {} AND a.key NOT IN (SELECT key FROM persons) AND a.id NOT IN (SELECT undid FROM undone)
+                   AND a.seq = (SELECT MIN(b.seq) FROM agents b WHERE b.key = a.key AND {})
+                   AND (
+                        NOT EXISTS (SELECT 1 FROM wakes w WHERE w.by = ?1 AND w.agent = a.id)
+                     OR EXISTS (SELECT 1 FROM wakes w WHERE w.by = ?1 AND w.agent = a.id
+                                AND NOT EXISTS (SELECT 1 FROM closes c WHERE c.wake = w.id AND c.by = w.by))
+                     OR EXISTS (SELECT 1 FROM subs s WHERE s.by = a.key
+                                AND NOT EXISTS (SELECT 1 FROM unsubs u WHERE u.of = s.id)
+                                AND (s.repeat OR NOT EXISTS (SELECT 1 FROM refs r JOIN wakes w ON w.seq = r.seq WHERE r.ref = s.id AND w.by = ?1 AND {not_untaken})))
+                   )",
+                answered.replace("{a}", "a"),
+                answered.replace("{a}", "b"),
+                not_untaken = NOT_UNTAKEN_FAILED
+            );
+            let n: i64 = self.conn.prepare_cached(&sql)?.query_row(params![self.own], |r| r.get(0))?;
+            Ok(n.max(0) as usize)
+        })
+    }
+
     /// Open by default, slice 3: is this key an agent recorded sealed? Then whatever it spawns
     /// is sealed too.
     pub fn is_sealed(&self, key: &str) -> Result<bool> {
@@ -608,16 +698,20 @@ impl Kernel {
     }
 
     /// The subscriptions of a key that no wake of this node has spent, oldest first.
+    /// A wake that failed before starting a turn, calling a tool, or writing any event
+    /// (`Untaken` failure, e.g. a transient TLS/transport error) does not spend a one-shot
+    /// subscription or advance its timer baseline.
     pub fn live_subs(&self, key: &str) -> Result<Vec<Sub>> {
         self.tx(|| {
-            let mut q = self.conn.prepare_cached(
+            let sql = format!(
                 "SELECT s.id, s.filter, s.timer, e.ms, s.cursor, s.repeat, s.count,
-                        (SELECT MAX(we.ms) FROM refs r JOIN wakes w ON w.seq = r.seq JOIN events we ON we.seq = w.seq WHERE r.ref = s.id AND w.by = ?2)
+                        (SELECT MAX(we.ms) FROM refs r JOIN wakes w ON w.seq = r.seq JOIN events we ON we.seq = w.seq WHERE r.ref = s.id AND w.by = ?2 AND {NOT_UNTAKEN_FAILED})
                  FROM subs s JOIN events e ON e.id = s.id
                  WHERE s.by = ?1 AND NOT EXISTS (SELECT 1 FROM unsubs u WHERE u.of = s.id)
-                   AND (s.repeat OR NOT EXISTS (SELECT 1 FROM refs r JOIN wakes w ON w.seq = r.seq WHERE r.ref = s.id AND w.by = ?2))
-                 ORDER BY e.seq",
-            )?;
+                   AND (s.repeat OR NOT EXISTS (SELECT 1 FROM refs r JOIN wakes w ON w.seq = r.seq WHERE r.ref = s.id AND w.by = ?2 AND {NOT_UNTAKEN_FAILED}))
+                 ORDER BY e.seq"
+            );
+            let mut q = self.conn.prepare_cached(&sql)?;
             let mut rows = q.query(params![key, self.own])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -636,6 +730,23 @@ impl Kernel {
         })
     }
 
+    /// Did `agent_key` write any event between `wake_id` and its first close on this node?
+    pub fn agent_wrote_during(&self, agent_key: &str, wake_id: &str) -> Result<bool> {
+        self.tx(|| {
+            Ok(self
+                .conn
+                .prepare_cached(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM events e
+                         WHERE e.by = ?1
+                           AND e.seq > (SELECT w.seq FROM wakes w WHERE w.id = ?2 AND w.by = ?3)
+                           AND e.seq < (SELECT MIN(c.seq) FROM closes c WHERE c.wake = ?2 AND c.by = ?3)
+                     )",
+                )?
+                .query_row(params![agent_key, wake_id, self.own], |r| r.get(0))?)
+        })
+    }
+
     /// Step 4: who wrote a subscription, if it is one.
     pub fn sub_writer(&self, id: &str) -> Result<Option<String>> {
         Ok(self.conn.prepare_cached("SELECT by FROM subs WHERE id = ?1")?.query_row([id], |r| r.get(0)).optional()?)
@@ -644,23 +755,91 @@ impl Kernel {
     /// Step 4: is a subscription stopped: by an unsubscribe, or, when it does not repeat, by a
     /// wake of this node that spent it?
     pub fn stopped(&self, id: &str) -> Result<bool> {
-        Ok(self.conn.prepare_cached(
+        let sql = format!(
             "SELECT EXISTS(SELECT 1 FROM unsubs WHERE of = ?1)
-                 OR EXISTS(SELECT 1 FROM subs s WHERE s.id = ?1 AND NOT s.repeat AND EXISTS (SELECT 1 FROM refs r JOIN wakes w ON w.seq = r.seq WHERE r.ref = s.id AND w.by = ?2))",
-        )?
-        .query_row(params![id, self.own], |r| r.get(0))?)
+                 OR EXISTS(SELECT 1 FROM subs s WHERE s.id = ?1 AND NOT s.repeat AND EXISTS (SELECT 1 FROM refs r JOIN wakes w ON w.seq = r.seq WHERE r.ref = s.id AND w.by = ?2 AND {NOT_UNTAKEN_FAILED}))"
+        );
+        Ok(self.conn.prepare_cached(&sql)?.query_row(params![id, self.own], |r| r.get(0))?)
     }
 
-    /// Step 4: every subscription no wake spends and nobody stopped, with when its timer next
-    /// runs out by a floor of `floor_ms`. For a view.
+    /// Step 4 / 0.2.1: every repeating subscription held by a live (non-undone) agent or person,
+    /// plus any live agent that stopped its own repeating schedule and now holds no live
+    /// subscriptions (`stopped: true`). Built purely from existing `subs`, `unsubs`, `refs`,
+    /// `wakes`, `closes`, and `agents` records.
     pub fn schedules(&self, floor_ms: u64) -> Result<Vec<Schedule>> {
         self.tx(|| {
+            let live_agents: HashSet<String> = self.agents()?.into_iter().map(|a| a.key).collect();
             let by: Vec<String> = self.conn.prepare_cached("SELECT DISTINCT by FROM subs WHERE repeat ORDER BY by")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut wake_q = self.conn.prepare_cached(
+                "SELECT we.ms, (SELECT c.how FROM closes c WHERE c.wake = w.id AND c.by = w.by ORDER BY c.seq LIMIT 1)
+                 FROM refs r JOIN wakes w ON w.seq = r.seq JOIN events we ON we.seq = w.seq
+                 WHERE r.ref = ?1 AND w.by = ?2
+                 ORDER BY w.seq DESC LIMIT 1",
+            )?;
+            let mut self_stopped_q = self.conn.prepare_cached(
+                "SELECT s.id, s.timer, s.filter, u.by
+                 FROM subs s JOIN unsubs u ON u.of = s.id
+                 WHERE s.by = ?1 AND s.repeat
+                 ORDER BY u.seq DESC LIMIT 1",
+            )?;
             let mut out = Vec::new();
             for key in by {
-                for s in self.live_subs(&key)?.into_iter().filter(|s| s.repeat) {
+                let is_live_agent = live_agents.contains(&key);
+                let is_person = !is_live_agent && self.person_record(&key)?.is_some();
+                // Undone agents are never woken again and must not stay overdue forever.
+                if !is_live_agent && !is_person {
+                    continue;
+                }
+                let label = self.clean_label(&key)?;
+                let subs = self.live_subs(&key)?;
+                let mut had_live_repeat = false;
+                for s in subs.iter().filter(|s| s.repeat) {
+                    had_live_repeat = true;
                     let next = s.timer.map(|t| s.armed().saturating_add(t.max(floor_ms)));
-                    out.push(Schedule { sub: s.id, by: key.clone(), filter: s.filter.map(|f| serde_json::to_string(&f)).transpose()?, every: s.timer, next });
+                    let last_row: Option<(i64, Option<String>)> = wake_q.query_row(params![&s.id, &self.own], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                    let (last_fired, last_how) = match last_row {
+                        Some((ms, Some(how))) => (Some(ms.max(0) as u64), Some(how)),
+                        Some((ms, None)) => (Some(ms.max(0) as u64), Some("open".to_string())),
+                        None => (s.last, None),
+                    };
+                    out.push(Schedule {
+                        sub: s.id.clone(),
+                        by: key.clone(),
+                        label: label.clone(),
+                        filter: s.filter.as_ref().map(serde_json::to_string).transpose()?,
+                        every: s.timer,
+                        next,
+                        last_fired,
+                        last_how,
+                        stopped: false,
+                    });
+                }
+                // Standing agent stopped its own repeating schedule and now holds nothing armed.
+                // Only the most recent stop of any of its repeating schedules counts: if a person
+                // made that stop, the agent stays cleanly retired, even when it once replaced an
+                // older schedule of its own.
+                if is_live_agent && !had_live_repeat && subs.is_empty() {
+                    let row: Option<(String, Option<i64>, Option<String>, String)> =
+                        self_stopped_q.query_row([&key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+                    if let Some((sub_id, timer, filter, _)) = row.filter(|(_, _, _, stopper)| *stopper == key) {
+                        let last_row: Option<(i64, Option<String>)> = wake_q.query_row(params![&sub_id, &self.own], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                        let (last_fired, last_how) = match last_row {
+                            Some((ms, Some(how))) => (Some(ms.max(0) as u64), Some(how)),
+                            Some((ms, None)) => (Some(ms.max(0) as u64), Some("open".to_string())),
+                            None => (None, None),
+                        };
+                        out.push(Schedule {
+                            sub: sub_id,
+                            by: key.clone(),
+                            label,
+                            filter,
+                            every: timer.map(|t| t.max(0) as u64),
+                            next: None,
+                            last_fired,
+                            last_how,
+                            stopped: true,
+                        });
+                    }
                 }
             }
             Ok(out)

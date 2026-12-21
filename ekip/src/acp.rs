@@ -211,6 +211,9 @@ impl Seen {
                             self.last_tool = Some(clean);
                         }
                     }
+                    if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+                        self.between = true;
+                    }
                 }
             }
             "tool_call_update" if matches!(update["status"].as_str(), Some("completed" | "failed")) => self.between = true,
@@ -650,23 +653,61 @@ fn model_of(opened: &Value) -> Option<String> {
     option.and_then(|o| o["currentValue"].as_str()).or(opened["models"]["currentModelId"].as_str()).map(String::from)
 }
 
+fn offers_value(options: &Value, wanted: &str) -> bool {
+    options.as_array().is_some_and(|all| all.iter().any(|o| o["value"] == wanted || o["modelId"] == wanted || offers_value(&o["options"], wanted)))
+}
+
+fn model_option(opened: &Value) -> Option<&Value> {
+    opened["configOptions"].as_array().and_then(|options| options.iter().find(|o| o["category"] == "model" || o["id"] == "model"))
+}
+
+fn effort_option(opened: &Value) -> Option<&Value> {
+    opened["configOptions"].as_array().and_then(|options| {
+        options.iter().find(|o| {
+            matches!(o["category"].as_str(), Some("thought_level"))
+                || matches!(o["id"].as_str(), Some("thought_level" | "reasoning_effort" | "effort"))
+        })
+    })
+}
+
+/// Resolve requested `(model, effort)` against the harness's advertised ACP `configOptions`.
+/// When a CLI-style combined name such as `gemini-4-neon-high` is not directly offered as a
+/// model value, split on the last `-` if the prefix is an offered model and the suffix is an
+/// offered effort/thought_level value.
+fn resolve_model_and_effort(opened: &Value, wanted_model: Option<&str>, wanted_effort: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(wanted) = wanted_model else {
+        return (None, wanted_effort.map(String::from));
+    };
+    let directly_offered = model_option(opened).is_some_and(|o| o["currentValue"] == wanted || offers_value(&o["options"], wanted))
+        || opened["models"]["currentModelId"] == wanted
+        || offers_value(&opened["models"]["availableModels"], wanted);
+    if !directly_offered {
+        if let Some((base, suffix)) = wanted.rsplit_once('-') {
+            let base_ok = model_option(opened).is_some_and(|o| o["currentValue"] == base || offers_value(&o["options"], base))
+                || opened["models"]["currentModelId"] == base
+                || offers_value(&opened["models"]["availableModels"], base);
+            let suffix_ok = effort_option(opened).is_some_and(|o| o["currentValue"] == suffix || offers_value(&o["options"], suffix));
+            if base_ok && suffix_ok {
+                return (Some(base.to_string()), Some(wanted_effort.unwrap_or(suffix).to_string()));
+            }
+        }
+    }
+    (Some(wanted.to_string()), wanted_effort.map(String::from))
+}
+
 /// Choose the session's model, the way the harness offers: a configuration option of the
 /// model category, when the model is among its values, or the older call. Says whether it
 /// asked. A harness that offers neither, or not this model by this name, keeps what it has:
 /// for Claude Code the model was already named at `session/new`.
 fn set_model(shared: &Shared, session: &Value, opened: &Value, model: &str, limit: Duration) -> std::result::Result<bool, Failure> {
-    fn offers(options: &Value, model: &str) -> bool {
-        options.as_array().is_some_and(|all| all.iter().any(|o| o["value"] == model || o["modelId"] == model || offers(&o["options"], model)))
-    }
-    let option = opened["configOptions"].as_array().and_then(|options| options.iter().find(|o| o["category"] == "model" || o["id"] == "model"));
-    if let Some(option) = option {
-        if option["currentValue"] != model && offers(&option["options"], model) {
+    if let Some(option) = model_option(opened) {
+        if option["currentValue"] != model && offers_value(&option["options"], model) {
             shared.request("session/set_config_option", json!({ "sessionId": session, "configId": option["id"], "value": model }), limit)?;
             return Ok(true);
         }
         return Ok(false);
     }
-    if opened["models"]["currentModelId"] != model && offers(&opened["models"]["availableModels"], model) {
+    if opened["models"]["currentModelId"] != model && offers_value(&opened["models"]["availableModels"], model) {
         shared.request("session/set_model", json!({ "sessionId": session, "modelId": model }), limit)?;
         return Ok(true);
     }
@@ -676,17 +717,8 @@ fn set_model(shared: &Shared, session: &Value, opened: &Value, model: &str, limi
 /// Apply a requested reasoning effort via ACP `session/set_config_option` when the harness
 /// advertises a thought-level / effort config option that offers the requested value.
 fn set_effort(shared: &Shared, session: &Value, opened: &Value, effort: &str, limit: Duration) -> std::result::Result<bool, Failure> {
-    fn offers(options: &Value, effort: &str) -> bool {
-        options.as_array().is_some_and(|all| all.iter().any(|o| o["value"] == effort || offers(&o["options"], effort)))
-    }
-    let option = opened["configOptions"].as_array().and_then(|options| {
-        options.iter().find(|o| {
-            matches!(o["category"].as_str(), Some("thought_level"))
-                || matches!(o["id"].as_str(), Some("thought_level" | "reasoning_effort" | "effort"))
-        })
-    });
-    if let Some(option) = option {
-        if option["currentValue"] != effort && offers(&option["options"], effort) {
+    if let Some(option) = effort_option(opened) {
+        if option["currentValue"] != effort && offers_value(&option["options"], effort) {
             shared.request("session/set_config_option", json!({ "sessionId": session, "configId": option["id"], "value": effort }), limit)?;
             return Ok(true);
         }
@@ -744,7 +776,8 @@ fn drive(shared: &Shared, text: String, cwd: String, servers: Servers) -> (bool,
     };
     let session = opened["sessionId"].clone();
     let mut model = model_of(&opened);
-    if let Some(wanted) = &shared.spec.model {
+    let (resolved_model, resolved_effort) = resolve_model_and_effort(&opened, shared.spec.model.as_deref(), shared.spec.effort.as_deref());
+    if let Some(wanted) = &resolved_model {
         match set_model(shared, &session, &opened, wanted, start) {
             Ok(true) => model = Some(wanted.clone()),
             Ok(false) => {}
@@ -758,7 +791,7 @@ fn drive(shared: &Shared, text: String, cwd: String, servers: Servers) -> (bool,
         }
     }
     lock(&shared.seen).model = model;
-    if let Some(effort) = &shared.spec.effort {
+    if let Some(effort) = &resolved_effort {
         let _ = set_effort(shared, &session, &opened, effort, start);
     }
     if shared.time_over.load(Ordering::SeqCst) || shared.stop.load(Ordering::SeqCst) {
@@ -993,7 +1026,8 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
     let session = opened["sessionId"].clone();
     let mut held = true;
     let mut model = model_of(&opened);
-    if let Some(wanted) = &spec.model {
+    let (resolved_model, resolved_effort) = resolve_model_and_effort(&opened, spec.model.as_deref(), spec.effort.as_deref());
+    if let Some(wanted) = &resolved_model {
         match set_model(shared, &session, &opened, wanted, start) {
             Ok(true) => model = Some(wanted.clone()),
             Ok(false) => {}
@@ -1012,6 +1046,13 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
         }
     } else {
         say(format!("a session opens, on {}", model.as_deref().unwrap_or("a model it does not name")));
+    }
+    if let Some(effort) = &resolved_effort {
+        match set_effort(shared, &session, &opened, effort, start) {
+            Ok(true) => say(format!("effort set via configOptions: {effort}")),
+            Ok(false) => {}
+            Err(why) => say(format!("choosing the effort: {why}")),
+        }
     }
     // Step 6b: one short prompt, and the model must answer it: a session that opens on a
     // credential the provider refuses is not a body that works. The tool list, where a harness
@@ -1195,6 +1236,21 @@ mod tests {
         }
     }
 
+    /// Repro (sweep 2): `Seen::update` only notes "a tool's result came back" (`between`) on a
+    /// `tool_call_update` with status completed/failed. A `tool_call` that already arrives
+    /// `completed` (a harness that announces a finished call in one message) leaves `between`
+    /// false, so the model's next message is not counted as a new turn, and `turns` (which the
+    /// body's turn cap and the usage record rely on) is undercounted.
+    #[test]
+    fn a_tool_call_announced_already_completed_still_starts_a_new_turn_after_it() {
+        let say = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } });
+        let mut seen = Seen::default();
+        seen.update(&say("I will look."));
+        seen.update(&json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "run", "status": "completed" }));
+        seen.update(&say("Done."));
+        assert_eq!((seen.turns, seen.tool_calls), (2, 1), "the message after a finished tool call is a second turn");
+    }
+
     #[test]
     fn text_that_comes_in_pieces_is_one_entry_and_usage_is_folded() {
         let mut seen = Seen::default();
@@ -1342,5 +1398,44 @@ mod tests {
             seen.update(&json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "z".repeat(1000) } }));
         }
         assert!(seen.updates.len() == 1 && seen.updates[0]["content"]["text"].as_str().unwrap().len() < TEXT_MAX + 64);
+    }
+
+    #[test]
+    fn resolve_model_splits_combined_cli_model_and_thought_level() {
+        let opened = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-carbon",
+                    "options": [{ "value": "gemini-4-carbon" }, { "value": "gemini-4-neon" }]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "medium",
+                    "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }]
+                }
+            ]
+        });
+        assert_eq!(
+            resolve_model_and_effort(&opened, Some("gemini-4-neon-high"), None),
+            (Some("gemini-4-neon".into()), Some("high".into()))
+        );
+        // Explicit effort overrides the implied suffix.
+        assert_eq!(
+            resolve_model_and_effort(&opened, Some("gemini-4-neon-high"), Some("low")),
+            (Some("gemini-4-neon".into()), Some("low".into()))
+        );
+        // Exact offered model stays intact.
+        assert_eq!(
+            resolve_model_and_effort(&opened, Some("gemini-4-neon"), Some("high")),
+            (Some("gemini-4-neon".into()), Some("high".into()))
+        );
+        // Unknown model is left untouched so drive() fails cleanly.
+        assert_eq!(
+            resolve_model_and_effort(&opened, Some("unknown-model-high"), None),
+            (Some("unknown-model-high".into()), None)
+        );
     }
 }

@@ -161,7 +161,7 @@ pub fn specs() -> Vec<Spec> {
             description: crate::prompt::tool::UNDO,
             schema: json!({
                 "type": "object",
-                "properties": { "agent": { "type": "string", "description": "The id of the agent's record: its journal, as spawn returned it." } },
+                "properties": { "agent": { "type": "string", "description": "The agent's journal/record id or its identity (public key), as spawn returned it." } },
                 "required": ["agent"],
                 "additionalProperties": false
             }),
@@ -533,8 +533,8 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
         }
         "spawn" => {
             let a: Spawn = args(tool, value)?;
-            // the node's own limit, whatever the caller's grant allows
-            if session.k.agents()?.len() >= host.max_agents {
+            // the node's own limit on active (pending, live, or armed) agents, whatever the grant allows
+            if session.k.active_agent_count()? >= host.max_agents {
                 return Err(Refusal::TooManyAgents.into());
             }
             let gives: Vec<Give> = a.grants.into_iter().map(|g| Give { what: g.what, space: g.space, pass: g.pass, bodies: g.bodies, scripts: g.scripts }).collect();
@@ -613,7 +613,17 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
                 agent: String,
             }
             let a: Undo = args(tool, value)?;
-            Ok(json!({ "id": session.undo(&a.agent)?.id }))
+            // Accept either the spawn record/journal id or the agent's identity (public key),
+            // as `spawn` returns both (`{"agent": <key>, "journal": <id>}`). Ownership is still
+            // enforced strictly by `Session::undo`.
+            let target = session
+                .k
+                .agents()?
+                .into_iter()
+                .find(|ag| ag.key == a.agent)
+                .map(|ag| ag.id)
+                .unwrap_or(a.agent);
+            Ok(json!({ "id": session.undo(&target)?.id }))
         }
         "create_space" => {
             #[derive(Deserialize)]

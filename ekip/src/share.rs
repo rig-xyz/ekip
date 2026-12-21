@@ -797,6 +797,9 @@ impl HostBridge {
                 if !is_hash(pk) {
                     return bad("client pubkey must be a 64-hex Ed25519 public key");
                 }
+                if self.state.guests.values().any(|g| g.pubkey == pk) {
+                    return bad("client pubkey is already used by another guest");
+                }
                 (pk.to_string(), None)
             }
             None => {
@@ -1167,7 +1170,11 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                     }
                 },
             };
-            if self.check_and_record_quota(&guest.id, false, text.len()).is_err() {
+            // A guest without a server-held key (`ekip join`) writes its notes into its own log, so
+            // the bridge is the first to see them and counts them here. A guest with a server-held
+            // key can only write through `mcp_post` and `mcp_submit_patch`, which have already
+            // counted the note: counting it again would halve the quota.
+            if guest.server_key_name.is_none() && self.check_and_record_quota(&guest.id, false, text.len()).is_err() {
                 self.state.room_to_host.insert(found.event.id.clone(), "rate-limited".into());
                 report.rate_limited += 1;
                 continue;
@@ -1303,14 +1310,12 @@ fn is_invite_or_guest_id(target: &str) -> bool {
         let sess = room.session_as(key_name)?;
         let ev = sess.emit(&self.state.room_patches_space, diff, &[], &["patch".into()], None, None)?;
         if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
-            let _ = sess.emit(
-                &self.state.room_tasks_space,
-                format!("Submitted patch {}: {}", &ev.id[..8], n.trim()).as_str(),
-                &[],
-                &["note".into()],
-                None,
-                None,
-            );
+            // The note counts as a post, here and only here (the bridge does not count it again).
+            // Over the post quota, the patch still goes in, without its note.
+            let text = format!("Submitted patch {}: {}", &ev.id[..8], n.trim());
+            if self.check_and_record_quota(&guest.id, false, text.len()).is_ok() {
+                let _ = sess.emit(&self.state.room_tasks_space, text.as_str(), &[], &["note".into()], None, None);
+            }
         }
         let report = self.sync_once()?;
         let bridged = self.state.guest_patches.contains_key(&ev.id);
@@ -1351,6 +1356,8 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                 },
                 None => match self.state.room_to_host.get(&f.event.id).map(String::as_str) {
                     Some("rate-limited") => "rate_limited",
+                    // The bridge gave up waiting for the patch's blob (step 3a): it never goes in.
+                    Some("blob-missing") => "blob_missing",
                     _ => "queued",
                 },
             };
@@ -2282,6 +2289,10 @@ pub struct GuestBridge {
     pub replica_state: PathBuf,
     pub join_file: PathBuf,
     pub state: PersistedJoin,
+    /// When this process first found each room `tasks` event whose blob the host does not have
+    /// (room event id -> ms). Such an event holds the pull cursor back for at most
+    /// MISSING_BLOB_MAX_MS, then is skipped. Kept in memory only: a restart waits again.
+    pub missing_blob_since: BTreeMap<String, u64>,
 }
 
 impl GuestBridge {
@@ -2416,6 +2427,7 @@ impl GuestBridge {
             replica_state,
             join_file,
             state,
+            missing_blob_since: BTreeMap::new(),
         };
         bridge.sync_once()?;
         Ok(bridge)
@@ -2506,6 +2518,11 @@ impl GuestBridge {
             .ok()
             .or_else(|| heads.get("room_host_key").and_then(Value::as_str).map(String::from));
 
+        // A blob the host does not have (yet) holds the cursor back, so the event is tried again
+        // next pass, for at most MISSING_BLOB_MAX_MS; then it is skipped. It never fails the pass:
+        // a co-guest's note whose blob never arrives must not stop this guest's own sync.
+        let now = now_ms();
+        let mut missing_task_blob = false;
         for found in room_tasks {
             if found.event.by == self.state.pubkey || self.state.room_to_local.contains(&found.event.id) {
                 continue;
@@ -2514,24 +2531,44 @@ impl GuestBridge {
                 Body::Text(t) => t.clone(),
                 Body::Blob(b) => {
                     let bytes = match replica.store.get(&b.blob)? {
-                        Some(v) => v,
+                        Some(v) => Some(v),
                         None => {
                             let blob_url = format!("{}/v1/sync/blobs/{}", self.state.base_url, b.blob);
-                            let v = ureq::get(&blob_url)
-                                .header("Authorization", &auth)
-                                .call()
-                                .map_err(|e| Error::Bad(format!("pull blob {}: {e}", b.blob)))?
-                                .body_mut()
-                                .read_to_vec()
-                                .map_err(|e| Error::Bad(format!("read blob {}: {e}", b.blob)))?;
-                            if blob_id(&v) != b.blob {
-                                return bad("remote blob hash mismatch");
+                            match ureq::get(&blob_url).header("Authorization", &auth).call() {
+                                Ok(mut resp) => {
+                                    let v = resp
+                                        .body_mut()
+                                        .read_to_vec()
+                                        .map_err(|e| Error::Bad(format!("read blob {}: {e}", b.blob)))?;
+                                    if blob_id(&v) != b.blob {
+                                        return bad("remote blob hash mismatch");
+                                    }
+                                    let _ = replica.store.put(&v)?;
+                                    Some(v)
+                                }
+                                Err(ureq::Error::StatusCode(404)) => None,
+                                Err(e) => return bad(format!("pull blob {}: {e}", b.blob)),
                             }
-                            let _ = replica.store.put(&v)?;
-                            v
                         }
                     };
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    match bytes {
+                        Some(v) => {
+                            self.missing_blob_since.remove(&found.event.id);
+                            String::from_utf8_lossy(&v).into_owned()
+                        }
+                        None => {
+                            let first_seen = *self.missing_blob_since.entry(found.event.id.clone()).or_insert(now);
+                            if now.saturating_sub(first_seen) >= MISSING_BLOB_MAX_MS {
+                                // Given up: marked as handled so a cursor held back by a later
+                                // event does not start this one's wait again.
+                                self.missing_blob_since.remove(&found.event.id);
+                                self.state.room_to_local.insert(found.event.id.clone());
+                            } else {
+                                missing_task_blob = true;
+                            }
+                            continue;
+                        }
+                    }
                 }
             };
             let kind_tag = if room_host_key.as_deref() == Some(found.event.by.as_str()) {
@@ -2544,7 +2581,9 @@ impl GuestBridge {
             self.state.room_to_local.insert(found.event.id);
             report.host_to_room += 1;
         }
-        self.state.room_tasks_cursor = next_room_tasks_cursor;
+        if !missing_task_blob {
+            self.state.room_tasks_cursor = next_room_tasks_cursor;
+        }
 
         // 3. Mirror new guest-authored local `#patches` into room `patches`, save replica progress,
         // and push any unpushed blobs + signed log whenever the host's head is behind (F2/N1/G1).

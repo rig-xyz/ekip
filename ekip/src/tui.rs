@@ -410,6 +410,9 @@ struct Snapshot {
     pulse_sessions: Vec<pulse::model::SessionMark>,
     /// Pulse: context used and window at each agent's last close that reported both.
     last_ctx: HashMap<String, (u64, u64)>,
+    /// 0.2.1: repeating subscriptions ("what each standing agent owes"), sampled at `schedules_at_ms`.
+    schedules: Vec<kernel::agent::Schedule>,
+    schedules_at_ms: u64,
 }
 
 impl Snapshot {
@@ -429,6 +432,8 @@ impl Snapshot {
             tokens_budget: None,
             pulse_sessions: Vec::new(),
             last_ctx: HashMap::new(),
+            schedules: Vec::new(),
+            schedules_at_ms: 0,
         }
     }
 }
@@ -1492,6 +1497,15 @@ fn handle_key(k: &Kernel, reader: &kernel::Session, person: Option<&str>, me_key
                 app.flash(if app.show_done { "Showing unarmed agents" } else { "Collapsed unarmed agents" });
                 return Ok(false);
             }
+            if line == "/owed" || line == "/schedules" {
+                if app.panel.as_ref().is_some_and(|panel| panel.view == details::View::Owed) {
+                    app.panel = None;
+                    app.clear_unread_if_viewing_main();
+                } else {
+                    app.panel = Some(details::Panel::new(details::View::Owed));
+                }
+                return Ok(false);
+            }
             if line == "/notify" || line.starts_with("/notify ") {
                 let arg = line.strip_prefix("/notify").unwrap_or("").trim().to_ascii_lowercase();
                 match arg.as_str() {
@@ -2344,6 +2358,7 @@ fn build_snapshot(k: &Kernel, reader: &kernel::Session, folder_name: &str, who: 
         .collect();
     let tokens_used = usage.charged(k.budget_basis);
     let tokens_budget = k.budget().unwrap_or(None);
+    let schedules = k.schedules(kernel::wake::Config::default().timer_floor_ms).unwrap_or_default();
 
     let live_names = live.iter().map(|l| who.name(&l.key)).collect();
     Ok(Snapshot {
@@ -2360,6 +2375,8 @@ fn build_snapshot(k: &Kernel, reader: &kernel::Session, folder_name: &str, who: 
         tokens_budget,
         pulse_sessions,
         last_ctx,
+        schedules,
+        schedules_at_ms: now,
     })
 }
 
@@ -2419,12 +2436,14 @@ fn header_lines(app: &App, width: u16, wide: bool, medium: bool) -> Vec<Line<'st
     let armed = app.snap.threads.iter().filter(|t| t.state == AgentState::Armed).count();
     let failed = app.snap.threads.iter().filter(|t| t.state == AgentState::Unarmed && t.last_failed.is_some()).count();
     let unarmed = app.snap.threads.iter().filter(|t| t.collapsed()).count();
+    let owed_alerts = app.snap.schedules.iter().filter(|s| s.attention(app.snap.schedules_at_ms).is_some()).count();
+    let owed_severe = app.snap.schedules.iter().any(|s| matches!(s.attention(app.snap.schedules_at_ms), Some("failed" | "lost" | "stopped")));
 
     let dot_style = if active > 0 {
         Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
-    } else if failed > 0 {
+    } else if failed > 0 || owed_severe {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-    } else if !app.snap.holds.is_empty() {
+    } else if !app.snap.holds.is_empty() || owed_alerts > 0 {
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::Gray)
@@ -2459,6 +2478,12 @@ fn header_lines(app: &App, width: u16, wide: bool, medium: bool) -> Vec<Line<'st
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ));
     }
+    if owed_alerts > 0 {
+        spans.push(Span::styled(
+            format!("  │  ▲ {owed_alerts} owed"),
+            Style::default().fg(if owed_severe { Color::Red } else { Color::Yellow }).add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.unread_main > 0 {
         spans.push(Span::styled(
             format!("  │  ● {} new in #{}", app.unread_main, prompt::FIRST_SPACE),
@@ -2487,6 +2512,9 @@ fn header_lines(app: &App, width: u16, wide: bool, medium: bool) -> Vec<Line<'st
     keys.extend([("Ctrl-B", "Brief"), ("Ctrl-W", "Worktrees")]);
     if app.panel.is_none() {
         keys.push(("Ctrl-O", "Tools"));
+        if !app.snap.schedules.is_empty() {
+            keys.push(("/owed", ""));
+        }
         keys.extend([("/budget", ""), ("/config", "")]);
         if medium { keys.push(("Tab", "Nav")); }
         // the least needed last, so a narrow row drops them before the others
@@ -4400,7 +4428,7 @@ mod tests {
             spaces: Vec::new(),
             bodies: Vec::new(),
             budget_basis: Default::default(), tokens_used: 0,
-            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
+            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), schedules: Vec::new(), schedules_at_ms: 0,
         };
         let mut app = App {
             active_space: prompt::FIRST_SPACE.to_string(),
@@ -4450,7 +4478,7 @@ mod tests {
             focused: true,
             notify_mode: NotifyMode::Unfocused,
             unread_main: 0,
-            snap: Snapshot { trees: HashMap::new(), holds: vec![h.clone()], live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), folder_name: String::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), },
+            snap: Snapshot { trees: HashMap::new(), holds: vec![h.clone()], live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), folder_name: String::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), schedules: Vec::new(), schedules_at_ms: 0, },
             ..app
         };
         terminal.draw(|f| draw(f, &mut skipped)).unwrap();
@@ -4607,7 +4635,7 @@ mod tests {
             ],
             bodies: vec!["claude (opus-4-6·high)".into()],
             budget_basis: Default::default(), tokens_used: 3_900_000,
-            tokens_budget: Some(50_000_000), pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
+            tokens_budget: Some(50_000_000), pulse_sessions: Vec::new(), last_ctx: HashMap::new(), schedules: Vec::new(), schedules_at_ms: 0,
         };
         let mut app = App {
             active_space: "main".into(),
@@ -4819,7 +4847,7 @@ mod tests {
             spaces: Vec::new(),
             bodies: Vec::new(),
             budget_basis: Default::default(), tokens_used: 0,
-            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
+            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), schedules: Vec::new(), schedules_at_ms: 0,
         };
         let mut app = App {
             active_space: prompt::FIRST_SPACE.to_string(),
@@ -4941,7 +4969,7 @@ mod tests {
             spaces: Vec::new(),
             bodies: Vec::new(),
             budget_basis: Default::default(), tokens_used: 0,
-            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(),
+            tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), schedules: Vec::new(), schedules_at_ms: 0,
         };
         let mut app = App {
             active_space: "main".into(),
@@ -5456,7 +5484,7 @@ mod tests {
             tick: 0,
             status_flash: None,
             pending_settings: HashMap::new(),
-            snap: Snapshot { trees: HashMap::new(), folder_name: "swarm".into(), live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), holds: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), },
+            snap: Snapshot { trees: HashMap::new(), folder_name: "swarm".into(), live: Vec::new(), live_names: Vec::new(), threads: Vec::new(), holds: Vec::new(), spaces: Vec::new(), bodies: Vec::new(), budget_basis: Default::default(), tokens_used: 0, tokens_budget: None, pulse_sessions: Vec::new(), last_ctx: HashMap::new(), schedules: Vec::new(), schedules_at_ms: 0, },
             hits: HitTargets::default(),
             pane: None,
             read: HashSet::new(),
@@ -6240,6 +6268,81 @@ mod tests {
         assert!(screen.contains("│ → codex-peer 70a799f0: wake no (unarmed)"), "card missing mention line:\n{screen}");
         assert!(screen.contains("    → codex-peer 70a799f0: wake no (unarmed)"), "milestone missing blocked mention line:\n{screen}");
         assert!(!screen.contains("neon-peer a2f5cd5f: wake yes"), "milestone should stay quiet for waking mentions:\n{screen}");
+    }
+
+    #[test]
+    fn owed_panel_and_header_badge_highlight_overdue_and_failed_schedules() {
+        let now = 1_700_000_600_000u64;
+        let mut app = bare_app("");
+        app.snap.schedules_at_ms = now;
+        app.snap.schedules = vec![
+            kernel::agent::Schedule {
+                sub: "s1".into(),
+                by: "1111aaaa".repeat(8),
+                label: Some("healthy-bot".into()),
+                filter: None,
+                every: Some(3_600_000),
+                next: Some(now + 600_000),
+                last_fired: Some(now - 3_000_000),
+                last_how: Some("ended".into()),
+                stopped: false,
+            },
+            kernel::agent::Schedule {
+                sub: "s2".into(),
+                by: "2222bbbb".repeat(8),
+                label: Some("late-sweeper".into()),
+                filter: Some("{}".into()),
+                every: Some(600_000),
+                next: Some(now - 120_000),
+                last_fired: Some(now - 720_000),
+                last_how: Some("ended".into()),
+                stopped: false,
+            },
+            kernel::agent::Schedule {
+                sub: "s3".into(),
+                by: "3333cccc".repeat(8),
+                label: Some("broken-audit".into()),
+                filter: None,
+                every: Some(1_800_000),
+                next: Some(now + 1_200_000),
+                last_fired: Some(now - 600_000),
+                last_how: Some("failed".into()),
+                stopped: false,
+            },
+        ];
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(130, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = |t: &Terminal<ratatui::backend::TestBackend>| -> String {
+            let b = t.backend().buffer();
+            (0..b.area.height)
+                .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let main_view = screen(&terminal);
+        assert!(main_view.contains("▲ 2 owed"), "expected top-strip owed alert badge:\n{main_view}");
+        assert!(main_view.contains("/owed"), "expected /owed hint when schedules exist:\n{main_view}");
+
+        // Open the Owed panel and verify attention rows sort before healthy rows.
+        app.panel = Some(details::Panel::new(details::View::Owed));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let panel_view = screen(&terminal);
+        assert!(panel_view.contains("OWED  ·  3 repeating  ·  ▲ 2 need attention"), "{panel_view}");
+        assert!(panel_view.contains("broken-audit 3333cccc") && panel_view.contains("! FAILED"), "{panel_view}");
+        assert!(panel_view.contains("late-sweeper 2222bbbb") && panel_view.contains("▲ OVERDUE 2m"), "{panel_view}");
+        assert!(panel_view.contains("healthy-bot 1111aaaa") && panel_view.contains("✓ ok"), "{panel_view}");
+        let pos_failed = panel_view.find("broken-audit").unwrap();
+        let pos_overdue = panel_view.find("late-sweeper").unwrap();
+        let pos_healthy = panel_view.find("healthy-bot").unwrap();
+        assert!(pos_failed < pos_overdue && pos_overdue < pos_healthy, "expected failed -> overdue -> healthy sort order:\n{panel_view}");
+
+        // When only healthy schedules remain, the top-strip owed alert badge disappears.
+        app.panel = None;
+        app.snap.schedules.retain(|s| s.sub == "s1");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let quiet_view = screen(&terminal);
+        assert!(!quiet_view.contains("▲") && quiet_view.contains("/owed"), "healthy schedules should keep /owed hint without an alert badge:\n{quiet_view}");
     }
 
 }
