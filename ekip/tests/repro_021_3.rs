@@ -30,14 +30,21 @@ impl Bench {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir_all(&tools).unwrap();
+        // Claude Code's adapter as a file where `up` looks for it: enough for a harness to be ready on a
+        // machine that has none installed. Nothing here is ever run.
+        let adapter = tools.join("node_modules").join("@agentclientprotocol").join("claude-agent-acp").join("dist");
+        std::fs::create_dir_all(&adapter).unwrap();
+        std::fs::write(adapter.join("index.js"), "").unwrap();
         std::fs::create_dir_all(&bin).unwrap();
 
-        let claude = bin.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for h in ["claude", "codex", "node"] {
+            let p = bin.join(h);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
         let path_env = format!("{}:{sys_path}", bin.display());
