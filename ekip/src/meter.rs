@@ -130,10 +130,12 @@ impl Prices {
     pub fn most(&self) -> Price {
         let mut most = Price { input: 0, output: 0, cache_read: 0, cache_write: 0, long_above: None, long_times: 1 };
         for (_, p) in &self.0 {
-            most.input = most.input.max(p.input * p.long_times);
-            most.output = most.output.max(p.output * p.long_times);
-            most.cache_read = most.cache_read.max(p.cache_read * p.long_times);
-            most.cache_write = most.cache_write.max(p.cache_write * p.long_times);
+            // dearer of the plain and the long-tier rate; a long tier of 0 is no cheaper than none
+            let dear = |rate: u64| rate.max(rate.saturating_mul(p.long_times));
+            most.input = most.input.max(dear(p.input));
+            most.output = most.output.max(dear(p.output));
+            most.cache_read = most.cache_read.max(dear(p.cache_read));
+            most.cache_write = most.cache_write.max(dear(p.cache_write));
         }
         most
     }
@@ -154,7 +156,8 @@ impl Usage {
         let all_input = self.input.saturating_add(self.cache_read).saturating_add(self.cache_write);
         let times = if p.long_above.is_some_and(|above| all_input > above) { p.long_times } else { 1 };
         let parts = [(self.input, p.input), (self.output, p.output), (self.cache_read, p.cache_read), (self.cache_write, p.cache_write)];
-        let sum: u128 = parts.iter().map(|(n, per)| *n as u128 * *per as u128 * times as u128).sum();
+        // saturating: a count and a rate that overflow are charged the most, never wrapped
+        let sum: u128 = parts.iter().fold(0u128, |sum, (n, per)| sum.saturating_add((*n as u128 * *per as u128).saturating_mul(times as u128)));
         // whole millionths, rounded up: never cheaper than it was
         sum.div_ceil(1_000_000).min(MAX as u128) as u64
     }

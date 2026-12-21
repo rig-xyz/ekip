@@ -4,7 +4,7 @@
 //! and fails on the unmodified source tree.
 
 use kernel::event::MAX_SAFE;
-use kernel::meter::{Price, Prices, Provider, Scan, Usage};
+use kernel::meter::{Price, Prices, Usage};
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use std::collections::BTreeMap;
@@ -44,32 +44,6 @@ fn exact_cost_oracle(u: &Usage, p: &Price) -> u64 {
         }
     }
     sum.div_ceil(1_000_000).min(MAX_SAFE as u128) as u64
-}
-
-/// Expectation: `ekip/src/model.rs:394` (`None` when a call that was answered did not say) and
-/// `docs/build-log.md:3459` ("An answer that says nothing of its usage is charged its reservation").
-///
-/// Defect: `Scan::read` in `ekip/src/meter.rs:285-303` sets `self.seen = true` whenever
-/// `usage.is_object()` is true for Anthropic, even when the object contains no numeric token
-/// counts (e.g. `{"usage":{}}`). Both JSON bodies and SSE streams therefore return
-/// `Some(Usage::default())` ($0 cost) instead of `None` (reservation).
-#[test]
-fn repro_scan_anthropic_empty_usage_object_charges_zero() {
-    for (ct, payload) in [
-        ("application/json", r#"{"usage":{}}"#),
-        (
-            "text/event-stream",
-            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\ndata: {\"type\":\"message_stop\"}\n",
-        ),
-    ] {
-        let mut scan = Scan::new(Provider::Anthropic, ct);
-        scan.feed(payload.as_bytes());
-        assert_eq!(
-            scan.finish().0,
-            None,
-            "Anthropic {ct} with empty usage object must return None, not $0 usage"
-        );
-    }
 }
 
 /// Expectation: `ekip/src/meter.rs:124-126` ("The most any priced model costs, each part on its

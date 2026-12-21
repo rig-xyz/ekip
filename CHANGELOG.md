@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Fixed
+
+- The meter no longer overflows on extreme token counts or prices, and the price charged for an unpriced model is never below a priced one's, even when a `prices.json` entry sets a long-tier multiplier of 0.
+
 ## [0.2.1] - 2026-12-21
 
 **A changed limit.** `--max-agents` now counts only agents that can still wake (waiting, running or armed). A swarm may therefore create more agents over time than the number you gave; `--max-sessions` and the daily budget still bound what runs and what is spent. Nothing else needs a change on your side. The node writes format 3 and reads formats 2 and 3.
