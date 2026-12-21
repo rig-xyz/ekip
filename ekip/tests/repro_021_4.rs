@@ -29,9 +29,14 @@ impl Bench {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir_all(&tools).unwrap();
+        // Claude Code's adapter as a file where `up` looks for it: enough for a harness to be ready on a
+        // machine that has none installed. Nothing here is ever run.
+        let adapter = tools.join("node_modules").join("@agentclientprotocol").join("claude-agent-acp").join("dist");
+        std::fs::create_dir_all(&adapter).unwrap();
+        std::fs::write(adapter.join("index.js"), "").unwrap();
         std::fs::create_dir_all(&bin).unwrap();
 
-        for h in ["claude", "codex"] {
+        for h in ["claude", "codex", "node"] {
             let p = bin.join(h);
             std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
             #[cfg(unix)]
