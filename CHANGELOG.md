@@ -59,6 +59,11 @@ A pull request that changes what a person or an agent sees adds one line under "
 - A guest's `room_status` now reports `blob_missing` for a patch the host gave up on because its blob never arrived. It used to report `queued` for it forever.
 - A guest running `ekip join` keeps syncing when a co-guest's note in the room names a blob the host does not have. Every sync used to fail on it, so the guest's own patches stopped reaching the host. The note is now waited for up to a minute, like on the host side, then skipped.
 
+### Known issues
+
+- A model wake that fails before it does anything is retried with no upper bound. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip schedules`).
+- A starter folder that watches a folder of more than 10,000 files stops partway through `ekip up --starter <dir>`, after its spaces, items and budget are written, and stops the same way when run again. Point the watch at a smaller folder.
+
 ## [0.2.0] - 2026-12-17
 
 **Migration for health checks.** In the harnesses response from `inspect`, `logged_in` now accepts `null` for unknown status. In Python, test `h.get("logged_in") is False` before warning and show `login` and `fix` for context. A saved credential alone does not prove it still works. The node writes format 3 and reads formats 2 and 3.
