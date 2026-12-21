@@ -1,0 +1,50 @@
+{
+  "name": "quality-factory",
+  "description": "Always-on verification and quality routines with a zero-token script steward",
+  "budget": "40M/day",
+  "limits": {
+    "max_agents": 32,
+    "max_running": 6
+  },
+  "tidy": true,
+  "orchestrator": {
+    "seed": "starter.md",
+    "spaces": ["quality", "claims", "artifacts", "map"],
+    "create_spaces": 16
+  },
+  "spaces": [
+    { "name": "quality", "rule": "open" },
+    { "name": "claims", "rule": "gated", "check": "verify-claim" },
+    { "name": "artifacts", "rule": "open" },
+    { "name": "map", "rule": "open" }
+  ],
+  "items": [
+    { "space": "work", "file": "steward.py", "tags": ["script", "steward"] },
+    { "space": "work", "file": "motifs/solo-plus-validator.md", "tags": ["reference", "motif"] },
+    { "space": "work", "file": "motifs/save-state-fan-out.md", "tags": ["reference", "motif"] },
+    { "space": "work", "file": "motifs/coarse-sweep-chaining.md", "tags": ["reference", "motif"] },
+    { "space": "work", "file": "motifs/step-back-debate.md", "tags": ["reference", "motif"] },
+    { "space": "work", "file": "motifs/cross-team-room.md", "tags": ["reference", "motif"] }
+  ],
+  "agents": [
+    {
+      "name": "steward",
+      "label": "steward",
+      "script": {
+        "item_file": "steward.py",
+        "interpreter": "python"
+      },
+      "seed_json": {
+        "quality": "{space_id:quality}",
+        "claims": "{space_id:claims}",
+        "deadline_ms": 60000,
+        "max_attempts": 4,
+        "human_queue_cap": 5,
+        "require_cross_vendor": false,
+        "require_gate_admission": true
+      },
+      "read": ["main", "work", "quality", "claims", "artifacts", "map"],
+      "write": ["quality", "main"]
+    }
+  ]
+}

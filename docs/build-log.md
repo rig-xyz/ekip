@@ -3529,6 +3529,8 @@ A `watched.json` that cannot be read is renamed `watched.json.bad`, each watch w
 `{"gap":"baseline unreadable"}` and looks afresh. Only such a look, and a new watch's first,
 only remember.
 
+Scheduled command watches (`ekip watch --in <space> [--every <ms>] [--cwd <dir>] [--timeout <ms>] -- <program> [args...]`) keep their definitions in `cmd_watches.json` and their last `(exit_code, blake3, last_run_ms)` baselines in `cmd_watched.json` in the node's state folder, leaving `watches.json` and `watched.json` untouched. Only a person with root adds or stops a watch (`ekip watch --stop <id-or-folder>`). Programs must be named by full path and run unsealed with this node's environment inside a detached session and process group (`body::detached`), polled non-blockingly on node ticks so neither agent tool calls nor ticks wait on slow commands. A timeout sends `SIGKILL` to the whole process group and emits one `cmd`, `gap` event; an event write failure backs off for `every_ms` without discarding the pending diff. The first successful run writes one `outside` event tagged `cmd`, `initial` so an already-failing check surfaces immediately; thereafter only a change in `(exit_code, blake3)` emits an `outside` event tagged `cmd` (and `offline` on the first look after restart).
+
 ### For the owner
 
 1. **The subscription token through the proxy** is still yours to decide. Built and tested with
@@ -4670,3 +4672,28 @@ later, stopped.
   for opening new ones).
 - **Turns and tokens** of a body's own caps are unchanged: the session is warned on a tool
   result at nine tenths and the body ends it at the cap.
+
+### Declarative starter folders (`starter.rs`)
+
+`ekip up --starter <dir>` reads `<dir>/starter.json` (with `deny_unknown_fields`) alongside local
+markdown seeds and script files strictly inside `<dir>` (canonicalized containment check; symlinks
+or `..` escaping `<dir>` are refused before any swarm state is created). It declares extra spaces
+(open, private, or gated by a check the person registers via `ekip check`), reference/script items
+(deduplicated by `starter-item:` and `starter-hash:` tags), project-relative folder watches, daily
+budget, `<state>/limits.json` scale caps, and standing model or sealed script agents with
+`{space_id:<name>}` and `{item_id:<file>}` expansion. It cannot override habitats, declare
+credentials, register host binaries, set zero budget/limits, or raise budget/limits above the node's
+defaults or the person's own CLI flags; applied budget and limit values are always printed with exact
+numbers. Re-running `ekip up --starter <dir>` on an existing swarm reconciles additively without
+overwriting the person's budget or limits, matches standing agents strictly by local key name (never
+by label), distinguishes person-removed agents from kept ones, and warns when an existing agent's
+script or seed changed in the folder. Single-file `--starter <file.md>` keeps its Step 6b behaviour
+unchanged.
+
+The fresh start keeps the values it filled seed placeholders with (`{bodies}`, `{scoreboard}`,
+`{hillclimb}`, `{access}`, `{scripts}` and the rest, in the order they are replaced) in
+`<state>/<root id>/starter-fill.json`, a JSON list of `[placeholder, value]` pairs. A resume fills
+seeds with those same values, so an unchanged folder raises no seed warning and an agent added on
+resume gets every documented placeholder. Nothing in the log changes, and no older build reads the
+file. A swarm started before the file was kept falls back to the placeholders a resume can find
+again: `{project}`, the three spaces and their ids.

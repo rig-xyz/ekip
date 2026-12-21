@@ -151,7 +151,7 @@ pub struct Usage {
 
 impl Usage {
     pub fn cost(&self, p: &Price) -> u64 {
-        let all_input = self.input + self.cache_read + self.cache_write;
+        let all_input = self.input.saturating_add(self.cache_read).saturating_add(self.cache_write);
         let times = if p.long_above.is_some_and(|above| all_input > above) { p.long_times } else { 1 };
         let parts = [(self.input, p.input), (self.output, p.output), (self.cache_read, p.cache_read), (self.cache_write, p.cache_write)];
         let sum: u128 = parts.iter().map(|(n, per)| *n as u128 * *per as u128 * times as u128).sum();
@@ -327,7 +327,7 @@ impl Scan {
                 let usage = &v["usageMetadata"];
                 if let Some(prompt) = n(&usage["promptTokenCount"]) {
                     let cached = n(&usage["cachedContentTokenCount"]).unwrap_or(0).min(prompt);
-                    let output = n(&usage["candidatesTokenCount"]).unwrap_or(0) + n(&usage["thoughtsTokenCount"]).unwrap_or(0);
+                    let output = n(&usage["candidatesTokenCount"]).unwrap_or(0).saturating_add(n(&usage["thoughtsTokenCount"]).unwrap_or(0));
                     self.usage = Usage { input: prompt - cached, output, cache_read: cached, cache_write: 0 };
                     self.seen = true;
                 }
@@ -533,6 +533,17 @@ mod tests {
         let mut s = Scan::new(Provider::Anthropic, "application/json");
         s.feed(b"not json");
         assert_eq!(s.finish().0, None);
+    }
+
+    #[test]
+    fn gemini_output_usage_saturates_when_candidates_and_thoughts_overflow() {
+        let mut s = Scan::new(Provider::Gemini, "application/json");
+        let body = format!(
+            r#"{{"usageMetadata":{{"promptTokenCount":1,"candidatesTokenCount":{},"thoughtsTokenCount":1}}}}"#,
+            u64::MAX
+        );
+        s.feed(body.as_bytes());
+        assert_eq!(s.finish().0.unwrap().output, u64::MAX);
     }
 
     #[test]

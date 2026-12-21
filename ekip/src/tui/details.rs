@@ -1,4 +1,4 @@
-//! Direct, read-only views of the operator's brief and the agents' worktrees.
+//! Direct, read-only views of the operator's brief, agents' worktrees, and standing owed schedules.
 use super::*;
 use std::collections::VecDeque;
 
@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 pub(super) enum View {
     Brief,
     Worktrees,
+    Owed,
 }
 
 pub(super) struct Panel {
@@ -165,6 +166,88 @@ impl Panel {
                     }
                     for kept in &record.kept {
                         text_rows(&mut rows, &format!("kept  {}", prompt::for_terminal(kept)), width);
+                    }
+                }
+            }
+            View::Owed => {
+                let now = snap.schedules_at_ms;
+                let offset = local_offset_s(now);
+                let alerts = snap.schedules.iter().filter(|s| s.attention(now).is_some()).count();
+                let severe = snap.schedules.iter().any(|s| matches!(s.attention(now), Some("failed" | "lost" | "stopped")));
+                let mut header = vec![Span::styled(
+                    format!("OWED  ·  {} repeating", snap.schedules.len()),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )];
+                if alerts > 0 {
+                    header.push(Span::styled(
+                        format!("  ·  ▲ {alerts} need attention"),
+                        Style::default().fg(if severe { Color::Red } else { Color::Yellow }).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                rows.push(Line::from(header));
+                if snap.schedules.is_empty() {
+                    rows.push(Line::default());
+                    rows.push(line("No standing repeating schedules.", Color::Gray));
+                    rows.push(line("Standing agents arm routines with subscribe(..., repeat: true).", Color::DarkGray));
+                } else {
+                    let mut ordered: Vec<&kernel::agent::Schedule> = snap.schedules.iter().collect();
+                    ordered.sort_by_key(|s| {
+                        let prio = match s.attention(now) {
+                            Some("failed" | "lost" | "stopped") => 0u8,
+                            Some("capped" | "overdue") => 1u8,
+                            _ => 2u8,
+                        };
+                        (prio, s.next.unwrap_or(u64::MAX))
+                    });
+                    for s in ordered {
+                        rows.push(Line::default());
+                        let short = &s.by[..s.by.len().min(8)];
+                        let name = match &s.label {
+                            Some(l) if !l.is_empty() => format!("{} {short}", prompt::for_terminal(l)),
+                            _ => short.to_string(),
+                        };
+                        let (badge, badge_color) = match s.attention(now) {
+                            Some("stopped") => ("! STOPPED (unarmed)".to_string(), Color::Red),
+                            Some("failed") => ("! FAILED".to_string(), Color::Red),
+                            Some("lost") => ("! LOST".to_string(), Color::Red),
+                            Some("capped") => ("! CAPPED".to_string(), Color::Yellow),
+                            Some("overdue") => {
+                                let over = s.overdue_ms(now).map(fmt_dur_ms).unwrap_or_else(|| "0s".into());
+                                (format!("▲ OVERDUE {over}"), Color::Yellow)
+                            }
+                            _ if s.last_how.as_deref() == Some("open") => ("● running".to_string(), Color::Green),
+                            _ => ("✓ ok".to_string(), Color::Green),
+                        };
+                        let title = Line::from(vec![
+                            Span::styled(name, Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+                            Span::raw("  "),
+                            Span::styled(badge, Style::default().fg(badge_color).add_modifier(Modifier::BOLD)),
+                        ]);
+                        rows.extend(wrap_styled_line(title, width));
+
+                        let trigger = match (s.every, s.filter.is_some()) {
+                            (Some(ms), true) => format!("every {} + filter", fmt_dur_ms(ms)),
+                            (Some(ms), false) => format!("every {}", fmt_dur_ms(ms)),
+                            (None, true) => "on filter".into(),
+                            (None, false) => "—".into(),
+                        };
+                        let last = match (s.last_fired, s.last_how.as_deref()) {
+                            (Some(ms), Some(how)) => format!("{} ({how})", feed_stamp(Some(ms), now, offset)),
+                            (Some(ms), None) => feed_stamp(Some(ms), now, offset),
+                            (None, _) => "never".into(),
+                        };
+                        let next = if s.stopped {
+                            "stopped by agent".into()
+                        } else if s.last_how.as_deref() == Some("open") {
+                            "running now".into()
+                        } else if let Some(over) = s.overdue_ms(now) {
+                            format!("overdue by {}", fmt_dur_ms(over))
+                        } else if let Some(n) = s.next {
+                            format!("in {}", fmt_dur_ms(n.saturating_sub(now)))
+                        } else {
+                            "—".into()
+                        };
+                        text_rows(&mut rows, &format!("{trigger}  ·  last {last}  ·  next {next}"), width);
                     }
                 }
             }

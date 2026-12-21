@@ -315,6 +315,9 @@ pub struct Node {
     /// Agents whose body failed to open: how many times in a row, and when to try again.
     /// An agent the node could not open: how many tries in a row, when it tries again, and why.
     held: HashMap<String, (u32, u64, String)>,
+    /// Consecutive untaken `Failed` closes (0 turns, 0 tool calls, 0 writes) per agent, kept
+    /// across retries so exponential backoff grows until a session actually runs.
+    untaken_failures: HashMap<String, u32>,
     /// Harnesses whose last session here, open or sealed, failed because the harness was
     /// not signed in: by harness and whether the session ran open. A later
     /// session of the same kind that gets through takes it away. Kept for `inspect`, not in
@@ -352,6 +355,21 @@ pub struct Node {
     baselines_lost: bool,
     // Retry a failed save without replaying changes that were already emitted.
     baseline_dirty: bool,
+    /// Watched commands: last observed `(exit_code, blake3, last_run_ms)` per `(id, space)`.
+    cmd_watched: HashMap<(String, String), crate::watch::CmdBaseline>,
+    /// Command watches whose baseline came from an earlier node and has not been re-checked yet.
+    cmd_offline: HashSet<(String, String)>,
+    /// Command watches that failed/timed out at their last run, once a gap was emitted.
+    cmd_gapped: HashSet<(String, String)>,
+    /// Next allowed run timestamp after a spawn/run failure or emit write failure (prevents tick spin).
+    cmd_retry_at: HashMap<(String, String), u64>,
+    /// Watched commands currently executing asynchronously in their own process groups.
+    cmd_running: HashMap<(String, String), crate::watch::RunningCmd>,
+    /// Cached `cmd_watches.json` entries and the file identity `(ino, len, mtime)` last parsed.
+    cmd_watches_sig: Option<(u64, u64, u128)>,
+    cmd_watches_cache: Vec<crate::watch::CmdWatch>,
+    cmd_baselines_lost: bool,
+    cmd_baseline_dirty: bool,
     next_look: u64,
     /// A clock that stops while the machine sleeps, when the node was given one.
     awake: Option<Clock>,
@@ -533,6 +551,7 @@ impl Node {
             live: Vec::new(),
             due: HashMap::new(),
             held: HashMap::new(),
+            untaken_failures: HashMap::new(),
             signed_out: BTreeSet::new(),
             keys: HashMap::new(),
             looked: None,
@@ -548,6 +567,15 @@ impl Node {
             gapped: HashSet::new(),
             baselines_lost: false,
             baseline_dirty: false,
+            cmd_watched: HashMap::new(),
+            cmd_offline: HashSet::new(),
+            cmd_gapped: HashSet::new(),
+            cmd_retry_at: HashMap::new(),
+            cmd_running: HashMap::new(),
+            cmd_watches_sig: None,
+            cmd_watches_cache: Vec::new(),
+            cmd_baselines_lost: false,
+            cmd_baseline_dirty: false,
             next_look: 0,
             awake: None,
             _only: only,
@@ -1000,6 +1028,7 @@ impl Node {
             self.next_look = now.saturating_add(crate::watch::EVERY_MS);
             self.look_at_watched();
         }
+        self.look_at_cmd_watched(now);
         self.reload_bodies()?;
         self.reload_limits()?;
         // Step 5: holds, before anything wakes: what is held, released or taken back
@@ -1045,12 +1074,17 @@ impl Node {
                 self.notes.push(Note::Scripts { opened: scripts, per_day: crate::agent::SCRIPT_SESSIONS_MAX });
             }
         }
-        // Step 6c: past the day's budget in tokens, only a wake a person caused opens: a
-        // person's own line, or `wake`
+        // Step 6c: past the day's budget in tokens (counting both closed and running sessions),
+        // only a wake a person caused or a 0-token script body opens (scripts are bounded by
+        // `scripts/day`, not token budgets).
         if let Some(per_day) = self.k.budget()? {
-            let used = self.k.tokens_today(now)?;
+            let used = self.k.tokens_today(now)?.saturating_add(self.open_budget_tokens());
             if used >= per_day {
-                plan.start.retain(|a| waiting.iter().find(|w| w.agent == *a).is_some_and(|w| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. }))));
+                let script_agents: std::collections::HashSet<String> = self.k.agents()?.into_iter().filter(|a| a.script.is_some()).map(|a| a.id).collect();
+                plan.start.retain(|a| {
+                    script_agents.contains(a)
+                        || waiting.iter().find(|w| w.agent == *a).is_some_and(|w| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. })))
+                });
                 if self.told_budget != Some(day.start) {
                     self.told_budget = Some(day.start);
                     self.notes.push(Note::Budget { used, per_day });
@@ -1070,7 +1104,13 @@ impl Node {
             self.open(agent, &triggers, now)?;
         }
         self.sync_live();
-        Ok(plan.next)
+        let next = if !self.cmd_running.is_empty() {
+            let poll_at = now.saturating_add(50);
+            Some(plan.next.map_or(poll_at, |t| t.min(poll_at)))
+        } else {
+            plan.next
+        };
+        Ok(next)
     }
 
     /// Write current open-session activity to `<state>/live.json` when changed.
@@ -1126,6 +1166,23 @@ impl Node {
                     Err(moved) => format!("{e}: it could not be put aside ({moved}), and each folder is looked at afresh"),
                 };
                 self.notes.push(Note::Unwatched { folder: "watched.json".into(), why });
+            }
+        }
+        match crate::watch::cmd_baselines(&state) {
+            Ok(all) => {
+                for b in all {
+                    let place = (b.id.clone(), b.space.clone());
+                    self.cmd_offline.insert(place.clone());
+                    self.cmd_watched.insert(place, b);
+                }
+            }
+            Err(e) => {
+                self.cmd_baselines_lost = true;
+                let why = match std::fs::rename(state.join("cmd_watched.json"), state.join("cmd_watched.json.bad")) {
+                    Ok(()) => format!("{e}: it is put aside as cmd_watched.json.bad, and each watched command is run afresh"),
+                    Err(moved) => format!("{e}: it could not be put aside ({moved}), and each watched command is run afresh"),
+                };
+                self.notes.push(Note::Unwatched { folder: "cmd_watched.json".into(), why });
             }
         }
     }
@@ -1235,6 +1292,200 @@ impl Node {
         self.watched = seen_now;
     }
 
+    /// Poll running watched commands without blocking the tick, start any due command watch in
+    /// its own detached process group, emit one `outside` event tagged `["cmd"]` (and `"offline"`
+    /// across restarts) only when its exit code or output hash changed, and persist baselines in
+    /// `cmd_watched.json`.
+    fn look_at_cmd_watched(&mut self, now: u64) {
+        let sig = crate::watch::cmd_watches_sig(&self.k.store.state);
+        if sig != self.cmd_watches_sig {
+            match sig {
+                None => {
+                    self.cmd_watches_cache.clear();
+                    self.cmd_watches_sig = None;
+                }
+                Some(_) => match crate::watch::cmd_watches(&self.k.store.state) {
+                    Ok(watches) => {
+                        self.cmd_watches_cache = watches;
+                        self.cmd_watches_sig = sig;
+                    }
+                    Err(e) => {
+                        if self.reported.insert(format!("cmd_watches.json|{e}")) {
+                            self.notes.push(Note::Unwatched { folder: "cmd_watches.json".into(), why: e.to_string() });
+                        }
+                        return;
+                    }
+                },
+            }
+        }
+        if self.cmd_watches_cache.is_empty() && self.cmd_running.is_empty() && self.cmd_watched.is_empty() {
+            return;
+        }
+        let watches = self.cmd_watches_cache.clone();
+        let active: HashSet<(String, String)> = watches.iter().map(|w| (w.id.clone(), w.space.clone())).collect();
+        let lost = std::mem::take(&mut self.cmd_baselines_lost);
+        let mut changed_baselines = false;
+
+        // Drop (and kill the process group of) any running watch that was removed.
+        self.cmd_running.retain(|p, _| active.contains(p));
+
+        // 1. Poll already-running commands non-blockingly and harvest any that finished or timed out.
+        let mut finished = Vec::new();
+        let running_places: Vec<(String, String)> = self.cmd_running.keys().cloned().collect();
+        for place in running_places {
+            let outcome = self.cmd_running.get_mut(&place).and_then(crate::watch::RunningCmd::poll);
+            if let Some(res) = outcome {
+                if let Some(run) = self.cmd_running.remove(&place) {
+                    finished.push((place, run.watch.clone(), run.was_offline, res));
+                }
+            }
+        }
+        for (place, w, was_offline, res) in finished {
+            if self.finish_cmd_watch(&place, &w, was_offline, res, now) {
+                changed_baselines = true;
+            }
+        }
+
+        // 2. Start any watch that is due and not currently running (non-blocking spawn).
+        for w in watches {
+            let place = (w.id.clone(), w.space.clone());
+            if lost {
+                self.say_cmd_gap(&w, "baseline unreadable");
+            }
+            if self.cmd_running.contains_key(&place) {
+                continue;
+            }
+            if self.cmd_retry_at.get(&place).is_some_and(|&at| now < at) {
+                continue;
+            }
+            let was_offline = self.cmd_offline.contains(&place);
+            let previous = self.cmd_watched.get(&place);
+            let due = match previous {
+                None => true,
+                Some(prev) => was_offline || now >= prev.last_run_ms.saturating_add(w.every_ms),
+            };
+            if !due {
+                continue;
+            }
+            match crate::watch::start_cmd(w.clone(), now, was_offline) {
+                Ok(running) => {
+                    self.cmd_running.insert(place, running);
+                }
+                Err(why) => {
+                    if self.finish_cmd_watch(&place, &w, was_offline, Err(why), now) {
+                        changed_baselines = true;
+                    }
+                }
+            }
+        }
+
+        let before_len = self.cmd_watched.len();
+        self.cmd_watched.retain(|p, _| active.contains(p));
+        self.cmd_offline.retain(|p| active.contains(p));
+        self.cmd_gapped.retain(|p| active.contains(p));
+        self.cmd_retry_at.retain(|p, _| active.contains(p));
+        if self.cmd_watched.len() != before_len {
+            changed_baselines = true;
+        }
+
+        if self.cmd_baseline_dirty || changed_baselines {
+            let all: Vec<_> = self.cmd_watched.values().cloned().collect();
+            let saved = crate::watch::set_cmd_baselines(&self.k.store.state, &all);
+            self.cmd_baseline_dirty = saved.is_err();
+            if let Err(e) = saved {
+                if self.reported.insert(format!("cmd_watched.json|{e}")) {
+                    self.notes.push(Note::Unwatched { folder: "cmd_watched.json".into(), why: format!("the last look cannot be kept: {e}") });
+                }
+            }
+        }
+    }
+
+    fn finish_cmd_watch(
+        &mut self,
+        place: &(String, String),
+        w: &crate::watch::CmdWatch,
+        was_offline: bool,
+        outcome: std::result::Result<crate::watch::CmdResult, String>,
+        now: u64,
+    ) -> bool {
+        let previous = self.cmd_watched.get(place).cloned();
+        match outcome {
+            Err(why) => {
+                if self.reported.insert(format!("{}|{why}", w.id)) {
+                    self.notes.push(Note::Unwatched { folder: w.id.clone(), why: why.clone() });
+                }
+                if !self.cmd_gapped.contains(place) && self.say_cmd_gap(w, &why) {
+                    self.cmd_gapped.insert(place.clone());
+                }
+                self.cmd_retry_at.insert(place.clone(), now.saturating_add(w.every_ms));
+                if let Some(mut prev) = previous {
+                    prev.last_run_ms = now;
+                    self.cmd_watched.insert(place.clone(), prev);
+                    true
+                } else {
+                    false
+                }
+            }
+            Ok(res) => {
+                let is_initial = previous.is_none();
+                let diff = previous.as_ref().is_some_and(|p| p.exit_code != res.exit_code || p.blake3 != res.blake3);
+                if is_initial || diff {
+                    let mut tags = vec!["cmd".to_string()];
+                    if is_initial {
+                        tags.push("initial".to_string());
+                    } else if was_offline {
+                        tags.push("offline".to_string());
+                    }
+                    let emit_res = self.k.store.load_agent_key(&w.key).and_then(|key| {
+                        let body = crate::watch::cmd_body(w, &res);
+                        self.k.session(key).emit(&w.space, crate::Content::Text(body), &[], &tags, None, None).map(|_| ())
+                    });
+                    if let Err(e) = emit_res {
+                        if self.reported.insert(format!("{}|{e}", w.id)) {
+                            self.notes.push(Note::Unwatched { folder: w.id.clone(), why: e.to_string() });
+                        }
+                        // Back off for a full interval so a write error never spins on every tick,
+                        // while keeping the old baseline so the un-emitted diff is retried later.
+                        self.cmd_retry_at.insert(place.clone(), now.saturating_add(w.every_ms));
+                        return false;
+                    }
+                }
+                self.cmd_gapped.remove(place);
+                self.cmd_retry_at.remove(place);
+                self.cmd_offline.remove(place);
+                let next = crate::watch::CmdBaseline {
+                    id: w.id.clone(),
+                    space: w.space.clone(),
+                    exit_code: res.exit_code,
+                    blake3: res.blake3,
+                    last_run_ms: now,
+                };
+                if self.cmd_watched.get(place) != Some(&next) {
+                    self.cmd_watched.insert(place.clone(), next);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn say_cmd_gap(&mut self, w: &crate::watch::CmdWatch, why: &str) -> bool {
+        let written = self.k.store.load_agent_key(&w.key).and_then(|key| {
+            let body = json!({ "watch": w.id, "gap": why }).to_string();
+            self.k.session(key).emit(&w.space, crate::Content::Text(body), &[], &["cmd".to_string(), "gap".to_string()], None, None).map(|_| ())
+        });
+        match written {
+            Ok(()) => true,
+            Err(e) => {
+                if self.reported.insert(format!("{}|{e}", w.id)) {
+                    self.notes.push(Note::Unwatched { folder: w.id.clone(), why: e.to_string() });
+                }
+                false
+            }
+        }
+    }
+
     /// One event in the watch's space that says its changes are not all known. False when it
     /// could not be written.
     fn say_gap(&mut self, w: &crate::watch::Watch, why: &str) -> bool {
@@ -1342,7 +1593,7 @@ impl Node {
         let idle = awake.saturating_sub(live.last_call.max(live.awake_at));
         let idle = live.running.idle_ms().map_or(idle, |body| body.min(idle));
         let stalled = idle > live.cap_ms;
-        let reason = if budget_spent && !live.by_person {
+        let reason = if budget_spent && !live.by_person && live.agent.script.is_none() {
             Some(Ending::Budget)
         } else if stalled {
             Some(Ending::Stall)
@@ -1439,8 +1690,23 @@ impl Node {
                 self.signed_out.remove(&kind);
             }
         }
-        self.notes.push(Note::Closed { agent: live.agent.key.clone(), wake: live.wake.clone(), how, detail });
+        self.notes.push(Note::Closed { agent: live.agent.key.clone(), wake: live.wake.clone(), how, detail: detail.clone() });
         let unarmed = self.k.live_subs(&live.agent.key)?.is_empty();
+        // A model session that failed before doing anything (0 turns, 0 tool calls, 0 writes)
+        // does not spend a one-shot subscription. If the agent still has live subscriptions that
+        // can auto-re-fire, hold it back with exponential backoff so a persistent transport/API
+        // outage cannot tight-loop; if it is unarmed, don't block an explicit person retry.
+        let untaken_fail = how == How::Failed
+            && crate::agent::did_nothing(&usage)
+            && !self.k.agent_wrote_during(&live.agent.key, &live.wake)?;
+        if untaken_fail && !unarmed {
+            let failures = self.untaken_failures.get(&live.agent.id).copied().unwrap_or(0) + 1;
+            self.untaken_failures.insert(live.agent.id.clone(), failures);
+            let wait = BACKOFF_FIRST_MS.saturating_mul(1u64 << (failures - 1).min(20)).min(BACKOFF_MAX_MS);
+            self.held.insert(live.agent.id.clone(), (failures, self.now().saturating_add(wait), detail));
+        } else {
+            self.untaken_failures.remove(&live.agent.id);
+        }
         if unarmed {
             self.notes.push(Note::Unarmed { agent: live.agent.key.clone(), wake: live.wake.clone() });
         }
@@ -1996,20 +2262,31 @@ impl Node {
             let sessions = self.k.sessions().unwrap_or_default();
             let mut agent_rows = Vec::new();
             let mut schedules = Vec::new();
+            if want("schedules") {
+                let by_key: HashMap<&str, &str> = agents.iter().map(|a| (a.key.as_str(), a.id.as_str())).collect();
+                let now = (self.clock)();
+                for s in self.k.schedules(self.options.wake.timer_floor_ms).unwrap_or_default() {
+                    let overdue_ms = s.overdue_ms(now);
+                    let attention = s.attention(now);
+                    schedules.push(json!({
+                        "agent": by_key.get(s.by.as_str()).copied(),
+                        "key": s.by,
+                        "label": s.label,
+                        "sub": s.sub,
+                        "timer_ms": s.every,
+                        "has_filter": s.filter.is_some(),
+                        "next": s.next,
+                        "last_fired": s.last_fired,
+                        "last_how": s.last_how,
+                        "stopped": s.stopped,
+                        "overdue_ms": overdue_ms,
+                        "attention": attention,
+                    }));
+                }
+            }
             for a in &agents {
                 let label = self.k.clean_label(&a.key).ok().flatten();
                 let subs = self.k.live_subs(&a.key).unwrap_or_default();
-                if want("schedules") {
-                    for s in subs.iter().filter(|s| s.repeat) {
-                        schedules.push(json!({
-                            "agent": a.id,
-                            "key": a.key,
-                            "label": label,
-                            "sub": s.id,
-                            "timer_ms": s.timer,
-                        }));
-                    }
-                }
                 if want("agents") {
                     let clean_spawn = self.k.spawn_is_clean(&a.key).unwrap_or(false);
                     let mine: Vec<_> = sessions.iter().filter(|s| s.agent == a.id).collect();

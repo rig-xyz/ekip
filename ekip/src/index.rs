@@ -515,6 +515,11 @@ impl Kernel {
         Ok(self.conn.prepare_cached("SELECT id FROM persons WHERE key = ?1 ORDER BY seq LIMIT 1")?.query_row([who], |r| r.get(0)).optional()?)
     }
 
+    /// True when `who` is recorded as a person and currently holds a root grant.
+    pub fn is_root_person(&self, who: &str) -> Result<bool> {
+        self.tx(|| Ok(self.person_record(who)?.is_some() && self.grant_for(who, What::Root, None, false)?.is_some()))
+    }
+
     /// Who undid this, if a person did: the writer of the first undo that names it, and that record.
     pub(crate) fn undone_of(&self, id: &str) -> Result<Option<crate::kernel::Undone>> {
         Ok(self.conn.prepare_cached("SELECT by, id FROM undone WHERE undid = ?1")?.query_row([id], |r| Ok(crate::kernel::Undone { by: r.get(0)?, id: r.get(1)? })).optional()?)
@@ -585,6 +590,8 @@ impl Kernel {
             || matches!(op, Op::Agent { label: Some(_), .. } | Op::Subscribe { count: Some(_), .. })
             // step 6d + 6h
             || matches!(op, Op::Agent { script: Some(_), .. } | Op::Agent { model: Some(_), .. } | Op::Agent { effort: Some(_), .. } | Op::Grant { scripts: Some(_), .. } | Op::Grant { what: What::Space, .. } | Op::Grant { spaces: Some(_), .. })
+            || matches!(&op, Op::Grant { space: Some(space), .. } if e.via.as_deref() == Some(space.as_str()))
+            || (matches!(op, Op::Undo { .. }) && e.via.is_none())
             // open by default, slice 3
             || matches!(op, Op::Agent { sealed: Some(_), .. } | Op::Agent { writes: Some(_), .. });
         if step5 && self.root_format()? < 3 {

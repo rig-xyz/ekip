@@ -1465,6 +1465,9 @@ impl Session<'_> {
         k.tx(|| {
             // Step 6d: an agent undoes the spawn of an agent it spawned itself, and nothing else
             if k.person_record(&me)?.is_none() {
+                if k.format()? < 3 {
+                    return bad("an agent undoing a spawn is of format 3, and this swarm is of format 2");
+                }
                 if !k.agent(id)?.is_some_and(|(by, _)| by == me) {
                     return bad("an agent undoes only the spawn of an agent it spawned itself: anything else only a person takes back");
                 }

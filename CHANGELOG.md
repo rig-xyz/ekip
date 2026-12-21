@@ -13,6 +13,57 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
+**A changed limit.** `--max-agents` now counts only agents that can still wake (waiting, running or armed). A swarm may therefore create more agents over time than the number you gave; `--max-sessions` and the daily budget still bound what runs and what is spent. Nothing else needs a change on your side. The node writes format 3 and reads formats 2 and 3.
+
+### Added
+
+- The [quality factory example](examples/quality/README.md) provides a zero-token script steward with revision-pinned obligations, kernel-signed validation & gated repro-hash checks, a pull-on-demand persona prompt library, living saved states, and a local disposable-node trial (`examples/quality/trial.py`).
+- `ekip watch --in <space> [--every <ms>] [--cwd <dir>] [--timeout <ms>] -- <program> [args...]` watches a command (named by full path, run unsealed asynchronously in its own process group) on a schedule, keeping baselines in `cmd_watched.json` across restarts. The first successful run emits one `outside` event tagged `cmd`, `initial` (so an already-failing check is never silently swallowed); thereafter it emits one `outside` event tagged `cmd` (and `offline` across restarts, or `cmd`/`gap` on error/timeout) only when the command's exit code or output changes—costing zero tokens and zero sessions while unchanged. Remove any folder or command watch with `ekip watch --stop <id-or-folder>`.
+- `ekip schedules` now reports each live repeating subscription's agent label, last fire time, last close outcome (`ended`, `failed`, `capped`, `lost`, or `open`), overdue duration (with a 5 s grace margin), and attention status—and flags any standing agent that stopped its own repeating schedule and ended unarmed (`stopped: true`), while excluding undone agents. Supports `--table` for a human-readable summary, and surfaces the same fields in Pulse JSON, `inspect` (`scope: "schedules"`), and the `ekip up` TUI via `/owed` (or `/schedules`) plus a top-strip `▲ N owed` alert badge.
+- `ekip up --starter <dir>` now accepts a declarative starter folder containing `starter.json` (spaces including gated spaces, items, project-relative folder watches, lower-only budget and node limits printed explicitly, and standing model or sealed script agents with `{space_id:<name>}` and `{item_id:<file>}` template expansion), applied additively on resume without overwriting user edits while preserving single-file `--starter <file.md>` support. An item may not carry an action tag (`do:<kind>`): a starter folder cannot ask the node to act.
+
+### Changed
+
+- `--max-agents` now counts agents that can wake on their own (pending, live, or armed) in a single SQL query rather than finished unarmed agents, so ephemeral pods recycle slots while `max_running` and the token budget continue to bound concurrency and spend.
+- The default Antigravity body now runs `gemini-4-neon` at effort high. It ran `gemini-3.6-flash` before, so a session on it costs more.
+- In `inspect`, a row of `schedules` can now have `"agent": null` (a schedule held by a person) and can be marked `stopped`.
+
+### Fixed
+
+- `tidy-watch` now deduplicates alerts by stable problem keys instead of display text (so incrementing `recent_failures` counts no longer spam `#main` on every retry) and ignores stale stuck-gate or failure flags on finished unarmed agents.
+- A model wake that fails before starting a turn, calling a tool, or writing any event (e.g. a transient TLS or API transport error) no longer spends a one-shot subscription or leaves the agent unarmed; the node holds it back with exponential backoff and retries.
+- Zero-token script bodies are no longer blocked or ended by the daily token budget (they remain bounded by `scripts/day` and `SCRIPT_MS`), while new model sessions now count tokens already spent by running sessions against the daily budget.
+- ACP turn counting now starts a new turn after a `tool_call` announced already `completed` or `failed` in a single message.
+- An external connector that prints several lines, or more than 256 bytes, on success no longer leaves its action Going and carried out again: the first line (up to 256 bytes) is kept as what the outside called it.
+- An adapter now carries out released actions in the order of their go records in the log, not in hash order, so two `configure` actions on one setting end with the later value.
+- A `configure` batch refused at a later step no longer leaves an earlier budget or ceiling change applied: every step is checked before any is written.
+- The MCP `undo` tool now accepts either an agent's spawn record (`journal`) id or its public key (`agent`, as returned by `spawn`), while preserving the rule that an agent may undo only spawns it created itself.
+- A standing agent that once replaced its own repeating schedule is no longer flagged `stopped` in `ekip schedules` (and Pulse, `inspect`, `/owed`) after a person stops its newer schedule: only the most recent stop decides.
+- A watched command that writes more than 4 MiB of output is no longer killed by `SIGPIPE`: the extra output is discarded, the event is marked `truncated`, and the command's real exit code is recorded.
+- Re-running `ekip up --starter <dir>` on an unchanged swarm no longer warns that the orchestrator's or a standing agent's seed changed when the seeds use `{bodies}`, `{scoreboard}`, `{hillclimb}` or another documented placeholder, and an agent added on resume gets those placeholders filled instead of left as written: the start now keeps the values it used in `<state>/starter-fill.json`.
+- A starter agent's `seed_json` stays valid JSON when a placeholder expands to text with quotes, backslashes or newlines (such as a project path with a `"` or a `{bodies}` list of two or more harnesses): placeholders are now expanded inside each string value before the seed is serialized.
+- `ekip up --starter <dir>` on an existing swarm that lacks a built-in space the starter folder uses (`main`, `work` or `config`, e.g. one made with `ekip init`) now stops with a plain error before changing anything, instead of crashing partway through.
+- Re-running `ekip up --starter <dir>` with an unchanged item file no longer emits a duplicate of it once that item has 50 or more earlier versions in the log.
+- `ekip up --starter <dir>` now refuses a starter whose orchestrator seed grows past 4096 bytes through `{space_id:main}`, `{space_id:work}` or `{space_id:config}` before it writes anything, instead of failing halfway and leaving a half-made `.ekip` folder behind.
+- An adapter's failed action whose error is long and not plain ASCII is now recorded Failed and not run again: the error is cut to 1024 bytes on a character boundary, not to 1024 characters, which the log refused.
+- `ekip body <name> --check` now respects the body's resolved habitat via `assumed_habitat` (checking open bodies open instead of forcing `--sealed`).
+- ACP model selection now splits CLI-style combined `<model>-<effort>` names (such as `gemini-4-neon-high`) when the harness offers the base model and effort separately via `configOptions`.
+- A guest can no longer claim an invite with a public key another guest already holds, which let them take over that guest's name on bridged patches.
+- Usage metering saturates token totals instead of overflowing when provider counts exceed `u64`.
+- On macOS a sealed habitat now holds the swarm's and the node's folders by the name the sandbox matches, even when they were given under `/System/Volumes/Data`. A readable root that holds one of them is refused, and the deny rule works. `ekip seal` also shows the profile a session would get before the habitats folder exists under a linked path such as `/tmp`.
+- When a file in a habitat cannot be removed, for example because a body locked its folder, the node now reports an error. It used to report that nothing was there, so a reverted write looked done while the file stayed.
+- Format 2 swarms now refuse format-3 Step 6d agent self-child undo and space-maker `via` space grants on both write and replay.
+- A teammate guest posting through the room's MCP or REST endpoint now gets the full `max_posts_per_hour`; each post used to be counted twice, once when written and again when bridged into the host, so the guest got half. The note sent with a patch now counts once, when it is written.
+- A guest's `room_status` now reports `blob_missing` for a patch the host gave up on because its blob never arrived. It used to report `queued` for it forever.
+- A guest running `ekip join` keeps syncing when a co-guest's note in the room names a blob the host does not have. Every sync used to fail on it, so the guest's own patches stopped reaching the host. The note is now waited for up to a minute, like on the host side, then skipped.
+
+### Known issues
+
+- A model wake that fails before it does anything is retried with no upper bound. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip schedules`).
+- A starter folder that watches a folder of more than 10,000 files stops partway through `ekip up --starter <dir>`, after its spaces, items and budget are written, and stops the same way when run again. Point the watch at a smaller folder.
+
 ## [0.2.0] - 2026-12-17
 
 **Migration for health checks.** In the harnesses response from `inspect`, `logged_in` now accepts `null` for unknown status. In Python, test `h.get("logged_in") is False` before warning and show `login` and `fix` for context. A saved credential alone does not prove it still works. The node writes format 3 and reads formats 2 and 3.

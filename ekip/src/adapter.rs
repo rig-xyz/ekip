@@ -89,6 +89,8 @@ struct Pending {
     act: String,
     kind: String,
     inverse: bool,
+    /// Where its go record came in the reading of the log: work is done in this order.
+    seq: u64,
 }
 
 /// An adapter's place in the log: where its reading got to, and what it was released and has
@@ -100,6 +102,8 @@ pub struct Follower {
     pub node: String,
     cursor: Cursor,
     pending: BTreeMap<String, Pending>,
+    /// How many go records were read: the next one's place in the order.
+    seen: u64,
     /// Every go of this node seen, by id: its action.
     gos: BTreeMap<String, String>,
     /// What the outside called each action when it was done, by action: from `done`.
@@ -108,7 +112,7 @@ pub struct Follower {
 
 impl Follower {
     pub fn new(outbox: &str, node: &str) -> Follower {
-        Follower { outbox: outbox.to_string(), node: node.to_string(), cursor: Cursor::default(), pending: BTreeMap::new(), gos: BTreeMap::new(), outside: BTreeMap::new() }
+        Follower { outbox: outbox.to_string(), node: node.to_string(), cursor: Cursor::default(), pending: BTreeMap::new(), seen: 0, gos: BTreeMap::new(), outside: BTreeMap::new() }
     }
 
     /// One look: read what is new, do what was released, say so. Returns how many actions it
@@ -127,7 +131,8 @@ impl Follower {
                 match serde_json::from_str::<Op>(text) {
                     Ok(Op::Go { act, kind, inverse, .. }) if f.event.by == self.node => {
                         self.gos.insert(f.event.id.clone(), act.clone());
-                        self.pending.insert(f.event.id.clone(), Pending { act, kind, inverse });
+                        self.seen += 1;
+                        self.pending.insert(f.event.id.clone(), Pending { act, kind, inverse, seq: self.seen });
                     }
                     Ok(Op::Done { go, ok, outside, .. }) if f.event.by == me => {
                         if let (true, Some(outside), Some(act)) = (ok, outside, self.gos.get(&go)) {
@@ -139,7 +144,8 @@ impl Follower {
                 }
             }
         }
-        let work: Vec<(String, Pending)> = self.pending.iter().map(|(g, p)| (g.clone(), p.clone())).collect();
+        let mut work: Vec<(String, Pending)> = self.pending.iter().map(|(g, p)| (g.clone(), p.clone())).collect();
+        work.sort_by_key(|(_, p)| p.seq);
         let mut handled = 0;
         for (go, p) in work {
             let outcome = if p.inverse {
@@ -476,9 +482,8 @@ impl Outside for External {
         let outside = resp
             .get("outside")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(outside_label)
             .filter(|s| !s.is_empty())
-            .map(String::from)
             .unwrap_or_else(|| act.to_string());
         Ok(outside)
     }
@@ -499,6 +504,21 @@ impl Outside for External {
         self.call(&req)?;
         Ok(())
     }
+}
+
+/// What the outside called an action, made fit for a `done` record: the first line of what the
+/// connector printed, without control characters, at most 256 bytes. A connector that prints
+/// more must not leave a done refused and its action Going, to be carried out again.
+fn outside_label(s: &str) -> String {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut out = String::new();
+    for c in line.chars().filter(|c| !c.is_control() && *c != '\u{2028}' && *c != '\u{2029}') {
+        if out.len() + c.len_utf8() > 256 {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
 }
 
 #[cfg(test)]

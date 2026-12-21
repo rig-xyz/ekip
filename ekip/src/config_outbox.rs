@@ -274,6 +274,7 @@ impl ConfigApplier {
         bodies: &mut BTreeMap<String, Spec>,
         limits: &mut kernel::node::NodeLimits,
         added_bodies: &mut Vec<String>,
+        live: bool,
         op: &ConfigOp,
     ) -> std::result::Result<(), String> {
         match op {
@@ -374,7 +375,9 @@ impl ConfigApplier {
                 }
                 let who = person.ok_or_else(|| "no person key on this node to update budget".to_string())?;
                 let me = k.session_as(who).map_err(|e| e.to_string())?;
-                me.set_budget(*tokens_per_day).map_err(|e| e.to_string())?;
+                if live {
+                    me.set_budget(*tokens_per_day).map_err(|e| e.to_string())?;
+                }
                 Ok(())
             }
             ConfigOp::SetCeiling { usd_per_day, .. } => {
@@ -385,7 +388,9 @@ impl ConfigApplier {
                 let reserve = (millionths / 10).max(1);
                 let who = person.ok_or_else(|| "no person key on this node to update ceiling".to_string())?;
                 let me = k.session_as(who).map_err(|e| e.to_string())?;
-                me.set_ceiling(&kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }).map_err(|e| e.to_string())?;
+                if live {
+                    me.set_ceiling(&kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }).map_err(|e| e.to_string())?;
+                }
                 Ok(())
             }
             ConfigOp::SetLimits { max_agents, max_running, max_mentions, .. } => {
@@ -414,7 +419,7 @@ impl ConfigApplier {
                     return Err("batch config has no changes".into());
                 }
                 for c in changes {
-                    Self::apply_one(k, person, bodies, limits, added_bodies, c)?;
+                    Self::apply_one(k, person, bodies, limits, added_bodies, live, c)?;
                 }
                 Ok(())
             }
@@ -444,12 +449,16 @@ impl Outside for ConfigApplier {
         let before_budget = k.budget().map_err(|e| e.to_string())?;
         let before_ceiling = k.ceiling().map_err(|e| e.to_string())?;
 
-        Self::apply_one(&k, self.person.as_deref(), &mut after, &mut after_limits, &mut added_bodies, &op)?;
+        // A batch applies whole or not at all: check every step first, on copies, writing
+        // nothing outside; only a batch that passes every check is applied for real.
+        let mut trial = before.clone();
+        Self::apply_one(&k, self.person.as_deref(), &mut trial, &mut before_limits.clone(), &mut Vec::new(), false, &op)?;
         // nor leave a body running open that did not before, judged as on a node started open:
         // so nothing it writes runs open on a later start of the node with `--open`
-        if let Some(why) = body::opens_a_body(&before, &after, body::Profile::Open) {
+        if let Some(why) = body::opens_a_body(&before, &trial, body::Profile::Open) {
             return Err(why);
         }
+        Self::apply_one(&k, self.person.as_deref(), &mut after, &mut after_limits, &mut added_bodies, true, &op)?;
 
         // Save backups before mutating bodies.json / limits.json so `undo` can revert cleanly.
         let bdir = Self::backup_dir(&k);
@@ -543,6 +552,10 @@ impl Outside for ConfigApplier {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "config_outbox_repro.rs"]
+mod repro;
 
 #[cfg(test)]
 mod tests {

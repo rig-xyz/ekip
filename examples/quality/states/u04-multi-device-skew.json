@@ -1,0 +1,11 @@
+{
+  "id": "u04-multi-device-skew",
+  "label": "Two devices with clock skew",
+  "account": { "age_days": 300, "plan": "team", "role": "editor" },
+  "data": { "items": 220, "other_editors": 2, "open_conflict": true },
+  "device": { "app": "3.2.0", "devices": 2, "clock_skew_s": 95 },
+  "replay_setup": null,
+  "learned": [
+    "Example: verify conflict resolution does not silently drop edits when one device clock leads."
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "u02-upgraded-legacy",
+  "label": "Upgraded from an old version",
+  "account": { "age_days": 610, "created_on": "1.8", "plan": "team" },
+  "data": { "items": 380, "legacy_format": true },
+  "device": { "app": "3.2.0", "upgraded_from": "2.9.4", "network": "wifi" },
+  "replay_setup": null,
+  "learned": [
+    "Example: pending local edit lost across major schema upgrade; attach a replay script path in replay_setup once captured."
+  ]
+}
