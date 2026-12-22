@@ -947,8 +947,27 @@ fn is_invite_or_guest_id(target: &str) -> bool {
         Ok(())
     }
 
+    /// Give back the quota slot `check_and_record_quota` took, when the write it paid for failed.
+    fn refund_quota(&mut self, guest_id: &str, is_patch: bool) {
+        if let Some(guest) = self.state.guests.get_mut(guest_id) {
+            let times = if is_patch { &mut guest.patch_times } else { &mut guest.post_times };
+            times.pop();
+        }
+    }
+
     /// Synchronize once in both directions between the host swarm and the Format-3 shared room.
+    ///
+    /// A pass that fails midway still saves what it delivered (the dedup maps), so a restart does
+    /// not deliver the same event twice.
     pub fn sync_once(&mut self) -> Result<SyncReport> {
+        let result = self.sync_pass();
+        if result.is_err() {
+            let _ = self.save();
+        }
+        result
+    }
+
+    fn sync_pass(&mut self) -> Result<SyncReport> {
         self.reload_revocations()?;
         let host = self.open_host()?;
         let room = self.open_room()?;
@@ -1125,9 +1144,17 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                     format!("room:{}", &found.event.id[..12]),
                 ]
             };
-            let host_ev = match std::str::from_utf8(&bytes) {
-                Ok(text) => bridge_sess.emit(&host_patches_id, text, &[], &tags, None, None)?,
-                Err(_) => bridge_sess.emit(&host_patches_id, bytes, &[], &tags, None, None)?,
+            let emitted = match std::str::from_utf8(&bytes) {
+                Ok(text) => bridge_sess.emit(&host_patches_id, text, &[], &tags, None, None),
+                Err(_) => bridge_sess.emit(&host_patches_id, bytes, &[], &tags, None, None),
+            };
+            let host_ev = match emitted {
+                Ok(ev) => ev,
+                Err(e) => {
+                    // The write failed: the patch was not bridged, so it must not cost a slot.
+                    self.refund_quota(&guest.id, true);
+                    return Err(e);
+                }
             };
             self.state.room_to_host.insert(found.event.id.clone(), host_ev.id.clone());
             self.state.guest_patches.insert(found.event.id.clone(), host_ev.id);
@@ -1193,7 +1220,15 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                 format!("from:{}", safe_guest_name(&guest.name, &reserved_names)),
                 format!("room:{}", &found.event.id[..12]),
             ];
-            let host_ev = bridge_sess.emit(&host_space_id, text.as_str(), &[], &tags, None, None)?;
+            let host_ev = match bridge_sess.emit(&host_space_id, text.as_str(), &[], &tags, None, None) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    if guest.server_key_name.is_none() {
+                        self.refund_quota(&guest.id, false);
+                    }
+                    return Err(e);
+                }
+            };
             self.state.room_to_host.insert(found.event.id, host_ev.id);
             report.room_to_host += 1;
         }
