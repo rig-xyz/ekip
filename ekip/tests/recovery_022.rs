@@ -399,3 +399,22 @@ fn a_person_can_wake_a_parked_coordinator_without_a_polling_loop() {
     w.advance(SETTLE);
     w.last_shot(&agent, 3);
 }
+
+#[test]
+fn a_coordinator_cannot_commit_a_stale_interpretation_of_a_persons_request() {
+    let (mut w, _, _, _, shot, _) = start();
+    let read = json!({"recovery":"board"});
+    let before = w.ok(&shot, "query", read.clone());
+    let mut edit = json!({"space":"board","recovery":{"target_parallelism":2},"recovery_revision":before["revision"]});
+    steer(&w, json!({"target_parallelism":1,"paused":true}));
+    let rejected = w.call(&shot, "emit", edit.clone());
+    assert!(!rejected.ok && rejected.value["error"].as_str().unwrap().contains("strategy changed"));
+    let current = w.ok(&shot, "query", read.clone());
+    assert_eq!(current["swarm"], json!({}));
+    edit["recovery_revision"] = current["revision"].clone();
+    w.ok(&shot, "emit", edit);
+    let view = w.ok(&shot, "query", read);
+    assert_eq!(view["swarm"]["target_parallelism"], 2);
+    assert_eq!(view["effective"], json!({"target_parallelism":1,"paused":true}));
+    assert!(!w.call(&shot, "emit", json!({"space":"board","body":"oops","recovery_revision":"stale"})).ok);
+}

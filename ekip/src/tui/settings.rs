@@ -42,6 +42,7 @@ fn edit(k: &Kernel, person: Option<&str>, app: &mut App, words: &[&str]) -> Resu
     match words {
         ["/recovery"] => {
             notice(app, RECOVERY);
+            notice(app, "In #main try “Pause recovery” or “For recovery in #work, prefer codex over claude and wait 30 seconds between attempts”.");
             return Ok(());
         }
         ["/budget"] => {
@@ -129,6 +130,12 @@ fn edit(k: &Kernel, person: Option<&str>, app: &mut App, words: &[&str]) -> Resu
 
 /// Consume these commands even on error so they never become a chat instruction.
 pub(super) fn handle(k: &Kernel, person: Option<&str>, app: &mut App, line: &str) -> bool {
+    if app.active_space == prompt::FIRST_SPACE && !line.starts_with('/') {
+        if let Some(result) = person.and_then(|who| crate::steering::from_main(k, who, line)) {
+            notice(app, &result.unwrap_or_else(|e| format!("Recovery settings unchanged · {e}")));
+            return true;
+        }
+    }
     let mut parts = line.split_whitespace();
     if !matches!(parts.next(), Some("/config" | "/budget" | "/model" | "/effort" | "/recovery")) {
         return false;

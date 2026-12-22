@@ -149,10 +149,20 @@ impl Session<'_> {
     }
 
     pub fn set_recovery(&self, space: &str, strategy: &Strategy) -> Result<Event> {
+        self.set_recovery_at(space, strategy, None)
+    }
+
+    /// Reject a coordinator's read-modify-write if a new steer intervened.
+    pub(crate) fn set_recovery_at(&self, space: &str, strategy: &Strategy, revision: Option<&str>) -> Result<Event> {
         self.k.tx(|| {
             self.plain_coordination_space(space)?;
             let tags = strategy.tags()?;
             let me = self.id();
+            if let Some(expected) = revision {
+                if self.recovery_strategy(space, &me)?.revision != expected {
+                    return bad("recovery strategy changed; query again");
+                }
+            }
             let layer = (!self.is_person()?).then_some(me.as_str());
             if let Some(head) = self.strategy_head(space, layer)? {
                 if head.tags == tags && self.k.grant_for(&me, crate::What::Write, Some(space), false)?.is_some() {

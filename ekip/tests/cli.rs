@@ -175,15 +175,16 @@ fn recovery_command_can_pause_inspect_and_release_a_space() {
     assert_eq!(read()["human"], serde_json::json!({}));
 }
 
+struct Serving(Child);
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn live_recovery_steering_reaches_a_standalone_coordinator_over_mcp() {
-    struct Serving(Child);
-    impl Drop for Serving {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let b = Bench::new("recovery-live");
     b.ok(&["init", "--as", "ada"]);
     b.ok(&["space", "board", "--as", "ada"]);
@@ -205,4 +206,33 @@ fn live_recovery_steering_reaches_a_standalone_coordinator_over_mcp() {
     until("the coordinator's own choices again", || b.count("saw-defaults") == 2 && b.status("sessions open") == "0");
     assert_eq!(inspect()["effective"], serde_json::json!({"prefer":["local"],"max_attempts":2}));
     assert_eq!(b.status("sessions"), "3");
+}
+
+#[test]
+fn plain_language_steering_edits_one_layer_and_wakes_the_coordinator_once() {
+    let b = Bench::new("recovery-say");
+    b.ok(&["init", "--as", "ada"]);
+    b.ok(&["space", "board", "--as", "ada"]);
+    for name in ["codex", "claude"] {
+        b.ok(&["body", name, scripted(), "recovery-coordinator"]);
+    }
+    let _node = Serving(b.serve());
+    b.ok(&["spawn", "--seed", "plan", "--body", "codex", "--name", "lead", "--grant", "read:board", "--grant", "write:board", "--as", "ada"]);
+    until("bootstrap", || b.count("saw-defaults") == 1 && b.status("sessions open") == "0");
+    let cmd = ["recovery","--as","ada","--in","board"];
+    let read = || serde_json::from_str::<Value>(b.ok(&[&cmd[..], &["--for","lead"]].concat()).trim()).unwrap();
+    let request = [&cmd[..], &["--say","Prefer Claude over Codex and wait two minutes between attempts and use three workers."]].concat();
+    assert!(b.ok(&request).contains("prefer claude then codex"));
+    let after = read();
+    assert_eq!(after["effective"],serde_json::json!({"max_attempts":2,"prefer":["claude","codex"],"cooldown_ms":120000,"target_parallelism":3}));
+    b.ok(&request);
+    for bad in ["prefer claude until Friday", "allow 3 attempts and prefer missing", "use zero workers", "pause recovery in #other"] {
+        assert_ne!(b.run(&[&cmd[..], &["--say",bad]].concat()).0, 0);
+    }
+    assert_eq!(read(), after);
+    // Even a person's identical words as an event are data to the local parser.
+    b.ok(&["emit", "--in", "board", "--as", "ada", "--body", "Pause recovery"]);
+    assert_eq!(read(), after);
+    until("one wake for a multi-field edit", || b.count("saw-defaults") == 2 && b.status("sessions open") == "0");
+    assert_eq!(b.status("sessions"), "2");
 }

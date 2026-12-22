@@ -138,6 +138,8 @@ Model and effort changes use the starter's live configuration adapter. The cockp
 
 Any starter using [worker recovery](docs/recovery.md) can choose its own worker preferences and change them during a run. Use the actual coordination space in place of `work`. Overrides apply to that space's managed assignments. Ordinary spawns, timers and existing sessions continue independently.
 
+Try “For recovery in #work, prefer Codex over Claude and wait 30 seconds between attempts” in `#main`. Ekip recognizes a [small set of instructions](docs/recovery.md#plain-language-instructions) locally, even during a provider outage. “Show recovery settings” lists your overrides in `work`. “Clear recovery overrides” hands control back to the coordinator.
+
 With the built-in starter you can also ask in ordinary language, for example “Set the daily budget to 15M and use high effort for Codex workers.” The agent submits a configuration request. The default open starter applies it directly. A sealed starter asks for approval.
 
 When an action waits for you, the cockpit says so. `/approve <id>` lets it go and `/reject <id>` refuses it. From another terminal:

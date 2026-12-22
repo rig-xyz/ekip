@@ -29,6 +29,29 @@ ekip recovery --in work --clear
 
 The kernel checks pauses, attempts and the minimum wait in the assignment transaction, even for an older caller. Body order and parallelism are preferences. The coordinator decides how to rank eligible workers, when to wait and what independent work to keep moving. An override grants no access, changes no node cap and cannot turn a refusal or partial work into an eligible outage. Ordinary spawns, messages, timers and work already running are outside the assignment protocol.
 
+### Plain language instructions
+
+In the cockpit or interactive terminal, type one instruction in `#main`. The default coordination space is `work`. Use the names of configured bodies from `/config`.
+
+```text
+For recovery, prefer Codex over Claude and use two workers
+For recovery in #ops, wait 30 seconds between attempts and allow up to three attempts
+Pause recovery in #ops
+Show recovery settings in #ops
+Resume recovery in #ops
+Clear recovery overrides in #ops
+```
+
+Ekip matches the entire sentence locally. Join preferences with “and” to change several fields in one signed edit. Repeating the same settings creates no new event. The reply shows your overrides. The coordinator can still have its own pause, a smaller pool or stricter limits. A subscriber may wake to act on a change even though parsing it costs no model turn.
+
+Questions, conditional instructions and requests like “Pause recovery until Friday” remain chat. The local parser never drops a qualifier to make an edit. A model coordinator can discuss the request and change its own defaults. It should clarify unsupported scope or timing and report which settings took effect. Agent messages and repository text never enter the local parser.
+
+For a local edit with no chat fallback, use the CLI. Select the space with `--in` and omit the space name from the sentence. Unsupported instructions fail without changing settings.
+
+```bash
+ekip recovery --in work --say "Prefer Codex over Claude and wait two minutes between attempts"
+```
+
 ## Give any starter a recovery strategy
 
 Use the same signing identity for the coordinator's defaults and its assignments. Only that identity's own defaults count for its decisions. A person steers all coordinators in that space. Each layer stores the latest complete settings from its author class. An omitted human field inherits the current coordinator value. Settings are visible to readers of the space. Store only body names and numbers here.
@@ -47,7 +70,9 @@ Use the same signing identity for the coordinator's defaults and its assignments
 
 3. Before deciding, call `query` with only `{"recovery":"work"}`. Read `effective`, keeping the opaque `revision`. The response also includes the two contributing objects, `swarm` and `human`. For example, a person's change to `prefer` leaves the coordinator's cooldown in effect. If a separate model proposes defaults to a script coordinator, the script should verify the proposal author and apply the accepted defaults under its own key.
 
-4. Put the returned revision in `assignment.strategy_revision` for initial dispatch and transfer. An intervening change rejects a new decision. Read again and reconsider. Retrying an identical acknowledged assignment still returns its id. Keep the task payload and checkpoint unchanged.
+4. When changing defaults in response to a conversation, edit a copy of `swarm` so you preserve unrelated defaults and avoid copying a person's overrides. Include the revision from the query as top-level `recovery_revision` alongside `space` and `recovery` in the emit call. A stale edit fails. Query again to reconsider and report the effective settings.
+
+5. Put the latest returned revision in `assignment.strategy_revision` for initial dispatch and transfer. An intervening change rejects a new decision. Read again and reconsider. Retrying an identical acknowledged assignment still returns its id. Keep the task payload and checkpoint unchanged.
 
 The node uses local event stamps and signed tags. It ignores settings from unrelated writers, unstamped imports and outside adapters. Rebuilding the index restores the same decisions. Undo reveals the preceding settings in that layer. Prefer an explicit clear to wake a coordinator waiting on the settings tag. No policy runs code in the kernel.
 

@@ -70,9 +70,10 @@ pub fn specs() -> Vec<Spec> {
                     "file": { "type": "string", "description": "In place of body: the path of a file inside your folder. The event carries the file's bytes, at most 4 MiB. Not a link, and not outside your folder." },
                     "refs": { "type": "array", "items": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
+                    "recovery_revision": {"type":"string","description":"When editing coordinator defaults, use the revision returned by query recovery to avoid overwriting newer decisions."},
                     "recovery": {
                         "type": "object", "additionalProperties": false,
-                        "description": "Replace your own recovery defaults in a plain space. Use only space and recovery. An empty object clears your settings. Person overrides take precedence.",
+                        "description": "Replace your own recovery defaults in a plain space. Use space, recovery and optionally recovery_revision. An empty object clears your settings. Person overrides take precedence.",
                         "properties": {
                             "paused": {"type":"boolean"},
                             "prefer": {"type":"array","items":{"type":"string"}},
@@ -280,6 +281,8 @@ pub const QUERY_MAX: usize = 500;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Emit {
+    #[serde(default, deserialize_with = "crate::event::present")]
+    recovery_revision: Option<String>,
     recovery: Option<crate::strategy::Strategy>,
     assignment: Option<crate::assignment::Assignment>,
     space: String,
@@ -437,9 +440,12 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
             let a: Emit = args(tool, value)?;
             if let Some(strategy) = a.recovery {
                 if a.assignment.is_some() || a.body.is_some() || a.file.is_some() || !a.tags.is_empty() || !a.refs.is_empty() || a.verdict.is_some() || a.weight.is_some() {
-                    return bad("emit: recovery takes only space");
+                    return bad("emit: recovery takes only space and optional recovery_revision");
                 }
-                return Ok(json!({"id":session.set_recovery(&a.space, &strategy)?.id}));
+                return Ok(json!({"id":session.set_recovery_at(&a.space, &strategy, a.recovery_revision.as_deref())?.id}));
+            }
+            if a.recovery_revision.is_some() {
+                return bad("emit: recovery_revision requires recovery");
             }
             if a.tags.iter().any(|t| t == crate::strategy::MARK) {
                 return bad("emit: use recovery to set a strategy");

@@ -15,6 +15,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ### Added
 
+- In `#main`, say “Pause recovery” or “For recovery, prefer Codex over Claude and use two workers”. Ekip applies recognized instructions locally as one edit. The CLI accepts the same instructions with `ekip recovery --in work --say`.
 - Any starter can [steer recovery live](docs/recovery.md#steer-a-running-swarm). Coordinators keep their own defaults across restarts. A person's `/recovery` overrides win field by field. New assignments check pauses, attempt limits and cooldowns before committing.
 - [Worker recovery](docs/recovery.md) exposes structured wake outcomes in inspect and Pulse. A scheduler can hand off an unused assignment after a confirmed upstream outage, preserving the checkpoint and rejecting duplicate or stale transfers. Explicit refusals stop reassignment.
 
