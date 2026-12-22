@@ -86,7 +86,11 @@ pub fn holds_bytes(bytes: &[u8], values: &[String]) -> bool {
 
 /// A text with every one of the values cut out.
 pub fn cut(text: &str, values: &[String]) -> String {
-    values.iter().fold(text.to_string(), |text, value| text.replace(value.as_str(), CUT))
+    // Replace longer credentials first. Otherwise cutting a short prefix can leave the
+    // suffix of a longer credential in the trace.
+    let mut values: Vec<_> = values.iter().collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.into_iter().fold(text.to_string(), |text, value| text.replace(value.as_str(), CUT))
 }
 
 /// A value with every one of the values cut out of every text in it.
@@ -151,5 +155,14 @@ mod tests {
         // what this does not catch, said plainly: the same value written another way
         assert!(!holds(&json!({ "body": "sk-a-token-of-the-tset" }), &values));
         assert!(!holds(&json!({ "body": "s k - a - t o k e n" }), &values));
+    }
+
+    #[test]
+    fn a_cut_leaves_none_of_the_values_even_when_one_value_holds_another() {
+        let short = "prefix-secret".to_string();
+        let long = "prefix-secret-suffix".to_string();
+        let text = "prefix-secret-suffix";
+        let cut_text = cut(text, &[short, long]);
+        assert_eq!(cut_text, CUT, "the longer credential's suffix must not remain in the trace");
     }
 }
