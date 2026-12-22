@@ -712,9 +712,7 @@ impl HostBridge {
     }
 
     fn host_claim_verdict(&self, host: &Kernel, host_claim_id: &str) -> Result<Option<(bool, Option<String>)>> {
-        if let Some(j) = host.judgement(host_claim_id)? {
-            return Ok(Some(j));
-        }
+        // A person's admit comes after the node's refusal and outranks it.
         // F2: O(1) direct lookup by event ID so person-admit fallback works past 500 claims.
         let reader = host.session_as(&self.person)?;
         if let Ok(crate::Item::Event(found)) = reader.fetch(host_claim_id) {
@@ -722,7 +720,7 @@ impl HostBridge {
                 return Ok(Some((true, None)));
             }
         }
-        Ok(None)
+        host.judgement(host_claim_id)
     }
 
     pub fn create_invite(&mut self, spec: InviteSpec) -> Result<CreatedInvite> {
@@ -1114,11 +1112,19 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                 continue;
             }
             // M2: strip all `@<key>` mention tags; emit through `Op::Adapter` so host stamps `outside + tainted`.
-            let tags = vec![
-                "guest-patch".to_string(),
-                format!("from:{}", safe_guest_name(&guest.name, &reserved_names)),
-                format!("room:{}", &found.event.id[..12]),
-            ];
+            // A mechanical gate on #patches sees the body alone and refuses a claim that carries
+            // tags besides mentions, so on a gated space the provenance tags are left off: the
+            // bridge's own map still ties the host claim to the room patch.
+            let patches_gated = host.gates()?.iter().any(|g| g.space == host_patches_id);
+            let tags = if patches_gated {
+                Vec::new()
+            } else {
+                vec![
+                    "guest-patch".to_string(),
+                    format!("from:{}", safe_guest_name(&guest.name, &reserved_names)),
+                    format!("room:{}", &found.event.id[..12]),
+                ]
+            };
             let host_ev = match std::str::from_utf8(&bytes) {
                 Ok(text) => bridge_sess.emit(&host_patches_id, text, &[], &tags, None, None)?,
                 Err(_) => bridge_sess.emit(&host_patches_id, bytes, &[], &tags, None, None)?,
