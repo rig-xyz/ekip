@@ -8,6 +8,7 @@
 pub mod acp;
 pub mod adapter;
 pub mod agent;
+mod assignment;
 pub mod body;
 pub mod event;
 pub mod gate;
@@ -25,6 +26,7 @@ pub mod node;
 pub mod outbox;
 pub mod prompt;
 pub mod proxy;
+pub mod recovery;
 pub mod registry;
 pub mod seal;
 pub mod serve;

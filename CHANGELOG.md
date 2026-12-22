@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Added
+
+- [Worker recovery](docs/recovery.md) exposes structured wake outcomes in inspect and Pulse. A scheduler can hand off an unused assignment after a confirmed upstream outage, preserving the checkpoint and rejecting duplicate or stale transfers. Explicit refusals stop reassignment.
+
 ### Security
 
 - **The model proxy refuses a call whose body it cannot check** (compressed, not a JSON object, or naming a member twice). It used to pass such a call to the provider with the credential on it, past the checks on uncounted work and with too little held against the day's ceiling.

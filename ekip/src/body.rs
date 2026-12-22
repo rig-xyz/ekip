@@ -66,8 +66,8 @@ pub struct Ended {
     /// The last thing the session said, when its harness reports it. The node sends it to the
     /// agent's spawner when the session wrote nothing the spawner can read.
     pub said: Option<String>,
-    /// The harness said it is not signed in. Kept by the node for `inspect`, and nowhere in
-    /// the log.
+    /// The harness said it is not signed in. Recorded as a boolean in the
+    /// reported trace, with no credential or diagnostic text.
     pub signed_out: bool,
 }
 

@@ -1,0 +1,303 @@
+//! Offline scheduler and wake fences. Stand-in bodies and a real signed log.
+mod common;
+#[path = "common/world.rs"]
+mod world;
+use kernel::agent::{Agent, How};
+use kernel::body::{Body, Ended, Profile};
+use kernel::node::{Node, Options};
+use kernel::wake::{Config, Trigger};
+use kernel::{Filter, Kernel};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{atomic::Ordering, Arc};
+use world::*;
+
+fn signal(w: &World, a: &Agent) -> Value {
+    let v = w.node.inspect(Some("agents"));
+    v["agents"].as_array().unwrap().iter().find(|r| r["key"] == a.key).unwrap()["last_signal"].clone()
+}
+
+#[test]
+fn refusal_is_structured_not_a_word_in_an_answer() {
+    for (stop, reason) in [("refusal", "policy_refusal"), ("end_turn", "ended")] {
+        let mut w = world("022-harness");
+        let a = w.spawn("reader", "");
+        w.advance(SETTLE);
+        let s = w.last(&a);
+        let mut ended = Ended::new(true, "private detail");
+        ended.trace = Some(json!({"stop":stop,"text":"I refuse; private detail"}));
+        ended.said = Some("I refuse".into());
+        *s.over.lock().unwrap() = Some(ended);
+        w.tick();
+        let sig = signal(&w, &a);
+        assert_eq!(sig["reason"], reason);
+        assert_eq!(sig["wake"], s.wake);
+        let pulse = kernel::views::pulse_at(&w.node.k, 10, w.now()).unwrap();
+        assert_eq!(pulse["waits"][0]["last_signal"], sig);
+        assert!(!sig.to_string().contains("private"));
+        w = restart(w);
+        assert_eq!(sig, signal(&w, &a));
+    }
+}
+
+// Use two distinct local bodies under different names. No network or provider setup.
+fn restart(mut w: World) -> World {
+    drop(w.node);
+    let k = Kernel::open_with(&w.dir, setup(&w.time)).unwrap();
+    let bodies: BTreeMap<String, Box<dyn Body>> = ["stand-in", "backup"]
+        .into_iter()
+        .map(|name| (name.to_string(), Box::new(w.stage.clone()) as Box<dyn Body>))
+        .collect();
+    let wake = Config {
+        window_ms: WINDOW,
+        jitter_ms: JITTER,
+        rest_ms: 0,
+        timer_floor_ms: 0,
+        person_slots: 0,
+        ..Config::default()
+    };
+    let opts = Options {
+        wake,
+        habitats: Some(w.dir.join("habitats")),
+        profile: Profile::Plain,
+        ..Options::default()
+    };
+    let time = w.time.clone();
+    w.node = Node::new(
+        k,
+        Arc::new(move || time.load(Ordering::SeqCst)),
+        opts,
+        bodies,
+        "http://127.0.0.1:0/mcp".into(),
+        Default::default(),
+    )
+    .unwrap();
+    w
+}
+
+fn worker(w: &mut World, owner: &Agent, name: &str, body: &str) -> Agent {
+    let worker = w.ada().spawn(Some(name), "", body, &w.on_board(), None).unwrap();
+    w.first_wake(
+        &worker,
+        Some(json!({"repeat":true,"filter":{"in":[w.board],"by":[owner.key],"tags":[format!("worker-{}",worker.key)]}})),
+    );
+    worker
+}
+
+fn start() -> (World, Agent, Agent, Agent, Shot, Value) {
+    let mut w = world("022-pool");
+    w = restart(w);
+    let owner = w.spawn("boss", "");
+    w.advance(SETTLE);
+    let shot = w.last(&owner);
+    let a = worker(&mut w, &owner, "one", "stand-in");
+    let b = worker(&mut w, &owner, "two", "backup");
+    let req = json!({"space":w.board,"body":r#"{"revision":"r1","checkpoint":"state1","budget":17}"#,"assignment":{"task":"job_1","worker":a.key}});
+    (w, owner, a, b, shot, req)
+}
+
+// Exercise the actual kernel wake and close records. Supply a fixture for the
+// bounded proxy observation, tested separately through the HTTP proxy.
+fn fail(w: &World, agent: &Agent, prior: &str, reason: &str, work: bool) -> String {
+    let k = &w.node.k;
+    let key = k.store.load_agent_key("one").unwrap();
+    let triggers = k.triggers(agent, &key).unwrap();
+    assert!(matches!(triggers.as_slice(),[Trigger::Event{id,..}] if id==prior), "{triggers:?}");
+    let opened = k.open_wake(agent, &key, &triggers, false, &Default::default()).unwrap();
+    if work {
+        k.session(key).emit(&w.board, "proposal", &[], &[], None, None).unwrap();
+    }
+    let trace = json!({"observed":{"outcome":{"reason":reason,"source":"provider","retry_at_ms":null}}});
+    k.close_wake_with(
+        &opened.wake,
+        How::Failed,
+        &BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]),
+        Some(&trace),
+    )
+    .unwrap();
+    opened.wake
+}
+
+#[test]
+fn one_handoff_survives_restart_duplicate_ack_and_stale_owner() {
+    let (mut w, owner, a, b, shot, req) = start();
+    let first = w.ok(&shot, "emit", req.clone());
+    assert_eq!(first, w.ok(&shot, "emit", req.clone()));
+    let mut extra = req.clone();
+    extra["assignment"]["task"] = json!("job_2");
+    assert!(!w.call(&shot, "emit", extra).ok, "don't batch two independent tasks into one wake");
+    let mut transfer = req.clone();
+    transfer["assignment"]["worker"] = json!(b.key);
+    transfer["assignment"]["previous"] = first["id"].clone();
+    transfer["assignment"]["failed_wake"] = json!("not-a-wake");
+    assert!(!w.call(&shot, "emit", transfer.clone()).ok);
+    let wake = fail(&w, &a, first["id"].as_str().unwrap(), "provider_unavailable", false);
+    assert_eq!(signal(&w, &a)["no_work"], true);
+    assert!(
+        !w.call(&shot, "emit", transfer.clone()).ok,
+        "a different wake cannot authorize the transfer"
+    );
+    transfer["assignment"]["failed_wake"] = json!(wake);
+    w = restart(w);
+    w.ada().wake(&owner.key, None, None).unwrap();
+    w.advance(SETTLE);
+    let boss = w.last(&owner);
+    assert_ne!(boss.wake, shot.wake);
+    let mut changed = transfer.clone();
+    changed["body"] = json!("different budget");
+    assert!(!w.call(&boss, "emit", changed).ok);
+    let second = w.ok(&boss, "emit", transfer.clone());
+    assert_ne!(first, second);
+    assert_eq!(second, w.ok(&boss, "emit", transfer.clone()));
+    assert!(!w.call(&boss, "emit", req).ok);
+    w = restart(w);
+    w.ada().wake(&owner.key, None, None).unwrap();
+    w.advance(SETTLE);
+    let boss = w.last(&owner);
+    assert_eq!(second, w.ok(&boss, "emit", transfer));
+    let events = common::all(
+        &w.ada(),
+        &Filter {
+            spaces: vec![w.board.clone()],
+            tags: vec!["ekip-assignment-v1".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event.body, events[1].event.body);
+    assert!(events[1].event.tags.contains(&"attempt-2".into()));
+    assert_eq!(w.shots(&a).len(), 1, "primary should have only its bootstrap model session");
+    assert_eq!(w.shots(&b).len(), 2, "one backup wake after bootstrap");
+}
+
+#[test]
+fn withdrawing_a_handoff_does_not_restore_the_former_owner() {
+    let (mut w, owner, a, b, shot, req) = start();
+    let first = w.ok(&shot, "emit", req.clone());
+    let wake = fail(&w, &a, first["id"].as_str().unwrap(), "provider_unavailable", false);
+    let mut transfer = req.clone();
+    transfer["assignment"] = json!({"task":"job_1","worker":b.key,"previous":first["id"],"failed_wake":wake});
+    let second = w.ok(&shot, "emit", transfer.clone());
+    w.ada().undo(second["id"].as_str().unwrap()).unwrap();
+    w = restart(w);
+    w.ada().wake(&owner.key, None, None).unwrap();
+    w.advance(SETTLE);
+    let boss = w.last(&owner);
+    for request in [req, transfer] {
+        let reply = w.call(&boss, "emit", request);
+        assert!(!reply.ok && reply.value["error"].as_str().unwrap().contains("withdrawn"), "{:?}", reply.value);
+    }
+    assert_eq!(w.shots(&b).len(), 1);
+}
+
+#[test]
+fn a_provider_retry_window_survives_restart() {
+    let (mut w, owner, a, b, shot, mut req) = start();
+    let first = w.ok(&shot, "emit", req.clone());
+    let k = &w.node.k;
+    let key = k.store.load_agent_key("one").unwrap();
+    let triggers = k.triggers(&a, &key).unwrap();
+    let opened = k.open_wake(&a, &key, &triggers, false, &Default::default()).unwrap();
+    let retry = w.now() + 120_000;
+    let trace = json!({"observed":{"outcome":{"reason":"provider_unavailable","source":"provider","retry_at_ms":retry}}});
+    let usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
+    k.close_wake_with(&opened.wake, How::Failed, &usage, Some(&trace)).unwrap();
+    req["assignment"] = json!({"task":"job_1","worker":b.key,"previous":first["id"],"failed_wake":opened.wake});
+    w = restart(w);
+    w.ada().wake(&owner.key, None, None).unwrap();
+    w.advance(SETTLE);
+    let boss = w.last(&owner);
+    assert_eq!(signal(&w, &a)["retry_at_ms"], retry);
+    w.advance(retry - w.now() - 1);
+    assert!(!w.call(&boss, "emit", req.clone()).ok);
+    w.advance(1);
+    w.ok(&boss, "emit", req);
+}
+
+#[test]
+fn refusals_ambiguity_and_partial_progress_never_transfer() {
+    for (reason, worked) in [
+        ("policy_refusal", false),
+        ("authentication_required", false),
+        ("unknown", false),
+        ("rate_limited", false),
+        ("provider_unavailable", true),
+    ] {
+        let (mut w, _, a, b, shot, mut req) = start();
+        let first = w.ok(&shot, "emit", req.clone());
+        let wake = fail(&w, &a, first["id"].as_str().unwrap(), reason, worked);
+        req["assignment"] = json!({"task":"job_1","worker":b.key,"previous":first["id"],"failed_wake":wake});
+        assert!(!w.call(&shot, "emit", req).ok);
+    }
+}
+
+#[test]
+fn explicit_stop_does_not_spend_or_replay_an_unused_timer_on_restart() {
+    for auth in [true, false] {
+        let mut w = world("022-stop");
+        let a = w.spawn("worker", "");
+        w.first_wake(&a, Some(json!({"timer":500})));
+        w.advance(700);
+        let s = w.last(&a);
+        let mut ended = Ended::new(false, "not a classification");
+        ended.usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
+        ended.signed_out = auth;
+        if !auth {
+            ended.trace = Some(json!({"stop":"refusal"}));
+        }
+        *s.over.lock().unwrap() = Some(ended);
+        w.tick();
+        let sig = signal(&w, &a);
+        assert_eq!(sig["reason"], if auth { "authentication_required" } else { "policy_refusal" });
+        w.advance(61_000);
+        assert_eq!(w.shots(&a).len(), 2);
+        w = restart(w);
+        w.advance(121_000);
+        assert_eq!(w.shots(&a).len(), 2);
+        assert_eq!(signal(&w, &a), sig);
+        w.ada().wake(&a.key, None, None).unwrap();
+        w.advance(SETTLE);
+        assert_eq!(w.shots(&a).len(), 3);
+    }
+}
+
+#[test]
+fn the_scheduler_cannot_move_a_checkpoint_to_a_worker_with_different_grants() {
+    let (mut w, _, a, b, shot, mut req) = start();
+    let first = w.ok(&shot, "emit", req.clone());
+    let wake = fail(&w, &a, first["id"].as_str().unwrap(), "provider_unavailable", false);
+    let additional = w.ada().create_space("extra", kernel::Rule::Open, None).unwrap();
+    w.ada().grant(&b.key, kernel::What::Read, Some(&additional), false).unwrap();
+    req["assignment"] = json!({"task":"job_1","worker":b.key,"previous":first["id"],"failed_wake":wake});
+    let reply = w.call(&shot, "emit", req);
+    assert!(
+        !reply.ok && reply.value["error"].as_str().unwrap().contains("grants differ"),
+        "{:?}",
+        reply.value
+    );
+}
+
+#[test]
+fn missing_counters_or_an_unrelated_wake_are_not_transfer_evidence() {
+    for unrelated in [false, true] {
+        let (mut w, _, a, b, shot, mut req) = start();
+        let first = w.ok(&shot, "emit", req.clone());
+        let k = &w.node.k;
+        let key = k.store.load_agent_key("one").unwrap();
+        let triggers = if unrelated {
+            vec![Trigger::Spawn]
+        } else {
+            k.triggers(&a, &key).unwrap()
+        };
+        let opened = k.open_wake(&a, &key, &triggers, false, &Default::default()).unwrap();
+        let usage = if unrelated {
+            BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)])
+        } else {
+            BTreeMap::new()
+        };
+        let trace = json!({"observed":{"outcome":{"reason":"provider_unavailable","source":"provider","retry_at_ms":null}}});
+        k.close_wake_with(&opened.wake, How::Failed, &usage, Some(&trace)).unwrap();
+        req["assignment"] = json!({"task":"job_1","worker":b.key,"previous":first["id"],"failed_wake":opened.wake});
+        assert!(!w.call(&shot, "emit", req).ok);
+    }
+}

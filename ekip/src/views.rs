@@ -446,7 +446,12 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
     for agent in &agents {
         let last = sessions.iter().rev().find(|s| s.agent == agent.id);
         let running = last.is_some_and(|s| s.how.is_none());
-        let triggers = k.triggers_of(agent, &agent.key)?;
+        let last_signal = last.and_then(|s| k.session_signal(s, &agent.key).ok());
+        let needs_review = last_signal.as_ref().is_some_and(|s| s.no_work && s.outcome.review());
+        let mut triggers = k.triggers_of(agent, &agent.key)?;
+        if needs_review {
+            triggers.retain(|t| matches!(t, Trigger::Event { person: true, .. }));
+        }
         let due: Vec<&Trigger> = triggers.iter().filter(|t| t.fired(now, &config)).collect();
         let timer = triggers.iter().filter_map(|t| t.at(&config)).filter(|at| *at > now).min();
         let state = if running {
@@ -460,6 +465,7 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
         };
         waits.push(json!({
             "agent": agent.id, "key": agent.key, "name": names.key(&agent.key), "label": agent.label, "body": agent.body,
+            "last_signal": last_signal, "needs_review": needs_review,
             "state": state, "waits": k.waits_for(agent)?, "due": due.len(), "timer_at": timer,
             "sessions": sessions.iter().filter(|s| s.agent == agent.id).count(),
         }));

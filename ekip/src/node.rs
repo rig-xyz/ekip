@@ -318,6 +318,9 @@ pub struct Node {
     /// Consecutive untaken `Failed` closes (0 turns, 0 tool calls, 0 writes) per agent, kept
     /// across retries so exponential backoff grows until a session actually runs.
     untaken_failures: HashMap<String, u32>,
+    // An unused one-shot must not loop on a refusal or a missing sign-in.
+    // Only a new person-triggered wake can resume it.
+    needs_review: HashSet<String>,
     /// Harnesses whose last session here, open or sealed, failed because the harness was
     /// not signed in: by harness and whether the session ran open. A later
     /// session of the same kind that gets through takes it away. Kept for `inspect`, not in
@@ -552,6 +555,7 @@ impl Node {
             due: HashMap::new(),
             held: HashMap::new(),
             untaken_failures: HashMap::new(),
+            needs_review: HashSet::new(),
             signed_out: BTreeSet::new(),
             keys: HashMap::new(),
             looked: None,
@@ -585,12 +589,34 @@ impl Node {
         // no session is open: whatever credential a habitat still holds was left by a node
         // that did not get to remove it
         node.sweep();
+        // Recreate stops and provider retry windows from the latest signed close.
+        let mut seen = HashSet::new();
+        for sat in node.k.sessions()?.into_iter().rev() {
+            if !seen.insert(sat.agent.clone()) || sat.how != Some(How::Failed) || !crate::agent::did_nothing(&sat.usage) {
+                continue;
+            }
+            if let Some((_,key)) = node.k.agent(&sat.agent)? {
+                if let Ok(signal) = node.k.session_signal(&sat, &key) {
+                    if signal.no_work {
+                        node.restore_retry(&sat.agent, signal.outcome);
+                    }
+                }
+            }
+        }
         for (agent, what) in cleaned {
             let agent = node.agent_named(&agent);
             node.notes.push(Note::Worktree { agent, what });
         }
         node.load_baselines();
         Ok(node)
+    }
+
+    fn restore_retry(&mut self, agent: &str, outcome: crate::recovery::Outcome) {
+        if outcome.review() {
+            self.needs_review.insert(agent.to_owned());
+        } else if let Some(at) = outcome.retry_at_ms.filter(|at| *at > self.now()) {
+            self.held.insert(agent.to_owned(), (1, at, "provider retry window".into()));
+        }
     }
 
     pub fn now(&self) -> u64 {
@@ -999,7 +1025,10 @@ impl Node {
             for agent in self.k.agents()? {
                 match self.can_run(&agent) {
                     Ok(key) => {
-                        let triggers = self.k.triggers(&agent, &key)?;
+                        let mut triggers = self.k.triggers(&agent, &key)?;
+                        if self.needs_review.contains(&agent.id) {
+                            triggers.retain(|t| matches!(t, Trigger::Event { person: true, .. }));
+                        }
                         let rested = self.k.last_wake(&agent.id)?.and_then(|wake| wake.closed_at);
                         found.push(Found { agent, triggers, rested });
                     }
@@ -1629,6 +1658,8 @@ impl Node {
         // calls in flight get a moment to settle, and what is held for any that do not is
         // charged: nothing a provider may bill is dropped (S4-F3)
         let metered = live.model.as_ref().map(|m| m.finish(MODEL_GRACE)).unwrap_or_default();
+        let upstream = live.model.as_ref().and_then(|m| m.provider_stop());
+        let outcome = crate::recovery::Outcome::at_close(how, &ended, upstream, self.now());
         drop(live.model);
         self.ledger.close(&live.token);
         // What the session left besides its calls of the kernel, in two parts that are never
@@ -1637,13 +1668,26 @@ impl Node {
         // kernel's client around the body answered. `reported` is the body's own account,
         // which a harness can leave out or make up.
         let trace = match (&ended.trace, &ended.observed, reached.is_empty()) {
-            (None, None, true) => None,
+            (None, None, true) if outcome.source == crate::recovery::Source::Kernel => None,
             _ => {
                 let mut observed = match ended.observed.take() {
                     Some(Value::Object(members)) => members,
                     _ => serde_json::Map::new(),
                 };
                 observed.insert("how".to_string(), json!(how.as_str()));
+                // Ordinary traces keep their original shape. Only the proxy
+                // can supply the upstream observation. The harness's stop code
+                // already lives under reported.stop.
+                observed.remove("outcome");
+                if outcome.source == crate::recovery::Source::Provider {
+                    observed.insert("outcome".to_string(), json!(outcome));
+                }
+                if ended.signed_out {
+                    let report = ended.trace.get_or_insert_with(|| json!({}));
+                    if let Some(fields) = report.as_object_mut() {
+                        fields.insert("signed_out".into(), json!(true));
+                    }
+                }
                 observed.insert("ms".to_string(), json!(self.now().saturating_sub(live.opened_at)));
                 observed.insert("body".to_string(), json!(live.agent.body));
                 observed.insert("egress".to_string(), serde_json::to_value(&reached)?);
@@ -1699,11 +1743,14 @@ impl Node {
         let untaken_fail = how == How::Failed
             && crate::agent::did_nothing(&usage)
             && !self.k.agent_wrote_during(&live.agent.key, &live.wake)?;
-        if untaken_fail && !unarmed {
+        if untaken_fail && outcome.review() {
+            self.restore_retry(&live.agent.id, outcome);
+        } else if untaken_fail && !unarmed {
             let failures = self.untaken_failures.get(&live.agent.id).copied().unwrap_or(0) + 1;
             self.untaken_failures.insert(live.agent.id.clone(), failures);
             let wait = BACKOFF_FIRST_MS.saturating_mul(1u64 << (failures - 1).min(20)).min(BACKOFF_MAX_MS);
-            self.held.insert(live.agent.id.clone(), (failures, self.now().saturating_add(wait), detail));
+            let retry = self.now().saturating_add(wait).max(outcome.retry_at_ms.unwrap_or_default());
+            self.held.insert(live.agent.id.clone(), (failures, retry, detail));
         } else {
             self.untaken_failures.remove(&live.agent.id);
         }
@@ -1920,6 +1967,7 @@ impl Node {
             }
         };
         self.held.remove(&agent.id);
+        self.needs_review.remove(&agent.id);
         self.notes.push(Note::Opened { agent: agent.key.clone(), wake: opened.wake.clone() });
         let awake_at = self.awake_ms();
         self.live.push(Live {
@@ -2336,6 +2384,8 @@ impl Node {
                         "unarmed": last_how.is_some() && subs.is_empty(),
                         "sessions": mine.len(),
                         "last_how": last_how,
+                        "needs_review": self.needs_review.contains(&a.id),
+                        "last_signal": mine.last().and_then(|s| self.k.session_signal(s, &a.key).ok()),
                         "recent_failures": recent_failures,
                         "stuck_gates": stuck,
                         "spaces": spaces,
@@ -2343,7 +2393,7 @@ impl Node {
                     // an agent the node could not open says why, so its spawner need not guess
                     // from a silence. The reason names what the spawner chose (its body), so a
                     // tainted spawn's is left out, as its model is
-                    if let Some((tries, retry_at, why)) = self.held.get(&a.id) {
+                    if let Some((tries, retry_at, why)) = self.held.get(&a.id).filter(|(_, at, _)| *at > now) {
                         row["held"] = json!({ "tries": tries, "retry_at": retry_at, "why": if clean_spawn { Some(why.as_str()) } else { None } });
                     }
                     // run 2: an open agent that writes: its branch, and any the node kept of its work

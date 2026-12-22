@@ -15,6 +15,7 @@
 
 use crate::meter::{self, Ledger, Price, Prices, Provider, Scan};
 use crate::{Error, Result};
+use crate::recovery::{ProviderStop, Reason};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -92,6 +93,8 @@ pub trait Metering: Send {
     /// The session is over: no new call is taken, calls in flight are given up to `grace` to
     /// settle, and what is still held for any that did not is charged. Then what was counted.
     fn finish(&self, grace: Duration) -> BTreeMap<String, u64>;
+    /// Only typed upstream observations. No text or counters supplied by the worker.
+    fn provider_stop(&self) -> Option<ProviderStop> { None }
 }
 
 /// The largest request head read.
@@ -132,6 +135,7 @@ struct Shared {
     agent: ureq::Agent,
     stop: AtomicBool,
     counts: Counts,
+    outcome: Mutex<Option<ProviderStop>>,
     open: Mutex<HashMap<u64, TcpStream>>,
     next: AtomicU64,
     /// No new call is taken: the session is ending (S4-F3).
@@ -161,7 +165,7 @@ impl Models for Forward {
             .timeout_recv_response(Some(Duration::from_secs(600)))
             .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
             .build();
-        let shared = Arc::new(Shared { ask, agent: config.into(), stop: AtomicBool::new(false), counts: Counts::default(), open: Mutex::new(HashMap::new()), next: AtomicU64::new(0), closing: AtomicBool::new(false), inflight: Mutex::new(HashMap::new()) });
+        let shared = Arc::new(Shared { ask, agent: config.into(), stop: AtomicBool::new(false), counts: Counts::default(), outcome: Mutex::default(), open: Mutex::new(HashMap::new()), next: AtomicU64::new(0), closing: AtomicBool::new(false), inflight: Mutex::new(HashMap::new()) });
         let inside = shared.clone();
         std::thread::Builder::new()
             .name("model-proxy".into())
@@ -207,6 +211,18 @@ impl Models for Forward {
 }
 
 impl Metering for Lease {
+    fn provider_stop(&self) -> Option<ProviderStop> {
+        let signal = (*self.shared.outcome.lock().unwrap_or_else(|p| p.into_inner()))?;
+        let counts = self.metered();
+        // Multiple calls, a local denial or an unsettled response cannot prove
+        // a clean upstream outage. A provider refusal is always retained.
+        if signal.reason == Reason::ProviderUnavailable &&
+            (counts.get("calls") != Some(&1) || counts.contains_key("unsettled") || counts.contains_key("refused")) {
+            return None;
+        }
+        Some(signal)
+    }
+
     fn port(&self) -> u16 {
         self.port
     }
@@ -429,6 +445,10 @@ fn forward(shared: &Shared, asked: &Asked, client: &mut TcpStream, price: &Price
     let response = shared.agent.run(request).map_err(|e| format!("the provider could not be reached: {}", crate::guard::cut(&e.to_string(), std::slice::from_ref(&ask.credential))))?;
 
     let status = response.status();
+    // A non-delta Retry-After (including HTTP dates) must not enable an early retry.
+    let retry_after_ms = response.headers().get("retry-after").map(|v| {
+        v.to_str().ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(crate::event::MAX_SAFE, |s| s.saturating_mul(1000))
+    });
     let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
     for (name, value) in response.headers() {
@@ -468,7 +488,21 @@ fn forward(shared: &Shared, asked: &Asked, client: &mut TcpStream, price: &Price
         }
     }
     let _ = client.flush();
-    let (usage, answered) = scan.finish();
+    let (usage, answered, refused) = scan.finish_with_signal();
+    let code = status.as_u16();
+    let reason = match code {
+        _ if refused => Some(Reason::PolicyRefusal),
+        401 => Some(Reason::AuthenticationRequired),
+        429 => Some(Reason::RateLimited),
+        502..=504 if clean => Some(Reason::ProviderUnavailable),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        let mut current = shared.outcome.lock().unwrap_or_else(|p| p.into_inner());
+        if current.is_none_or(|s| s.reason != Reason::PolicyRefusal) {
+            *current = Some(ProviderStop { reason, retry_after_ms });
+        }
+    }
     // charged as the dearer of the model named and the model that says it answered
     let answered = answered.map(|m| ask.prices.of(&m).unwrap_or_else(|| ask.prices.most()));
     let price = answered.map_or(*price, |a| meter::dearer(price, &a));

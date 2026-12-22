@@ -70,6 +70,14 @@ pub fn specs() -> Vec<Spec> {
                     "file": { "type": "string", "description": "In place of body: the path of a file inside your folder. The event carries the file's bytes, at most 4 MiB. Not a link, and not outside your folder." },
                     "refs": { "type": "array", "items": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
+                    "assignment": {
+                        "description": "Optional persistent assignment in a plain space. Use only space and body with this. On handoff supply both the prior assignment id and failed wake.",
+                        "type": "object", "additionalProperties": false, "required": ["task","worker"],
+                        "properties": {
+                            "task": {"type":"string"}, "worker": {"type":"string"},
+                            "previous": {"type":"string"}, "failed_wake": {"type":"string"}
+                        }
+                    },
                     "weight": { "type": "integer" }
                 },
                 "required": ["space"],
@@ -259,6 +267,7 @@ pub const QUERY_MAX: usize = 500;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Emit {
+    assignment: Option<crate::assignment::Assignment>,
     space: String,
     body: Option<String>,
     file: Option<String>,
@@ -412,6 +421,16 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
     match tool {
         "emit" => {
             let a: Emit = args(tool, value)?;
+            if let Some(assignment) = a.assignment {
+                if a.file.is_some() || !a.tags.is_empty() || !a.refs.is_empty() || a.verdict.is_some() || a.weight.is_some() {
+                    return bad("emit: assignment takes only space and body");
+                }
+                let (Some(body),Some(inspect)) = (a.body,host.inspect) else {return bad("emit: assignment needs a body and a live node")};
+                return Ok(json!({"id":session.assign(&a.space,body,assignment,inspect)?.id}));
+            }
+            if a.tags.iter().any(|t| t == crate::assignment::MARK) {
+                return bad("emit: use assignment to create a worker assignment");
+            }
             let (content, from_file) = match (a.body, a.file) {
                 (Some(body), None) => (Content::Text(body), None),
                 (None, Some(path)) => {
