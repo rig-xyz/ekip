@@ -16,15 +16,20 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 CONTRACT_TAG = "ekip-assignment-v1"
+RECOVERY_TAG = "ekip-recovery-v1"
 DECISION_TAG = "ekip-recovery-decision-v1"
 TASK_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+BODY_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_BODY_BYTES = 4096
+MAX_TAG_BYTES = 128
+MAX_SAFE_INT = (1 << 53) - 1
 MIN_TIMER_MS = 1000
 DEFAULT_SEARCH_TIMEOUT_MS = 60_000
 DEFAULT_COOLDOWN_BASE_MS = 300_000
 DEFAULT_COOLDOWN_MAX_MS = 3_600_000
 DEFAULT_QUERY_LIMIT = 500
 DEFAULT_QUERY_PAGES = 200
+STRATEGY_FIELDS = frozenset({"paused", "prefer", "max_attempts", "cooldown_ms", "target_parallelism"})
 
 VALID_REASONS = frozenset(
     {
@@ -150,6 +155,181 @@ def worker_subscription(space: str, scheduler_key: str, worker_key: str) -> dict
     }
 
 
+def coordinator_recovery_subscription(space: str) -> dict[str, Any]:
+    """Kernel 0.2.2 coordinator subscription for human recovery overrides in `space`.
+
+    Wakes the coordinator when a person updates `ekip-recovery-v1` without creating
+    a feedback loop when the coordinator writes its own defaults.
+    """
+    if not _is_nonempty_str(space):
+        raise ValueError("space must be a non-empty string")
+    return {
+        "repeat": True,
+        "filter": {
+            "in": [space],
+            "tags": [RECOVERY_TAG],
+            "origin": "person",
+        },
+    }
+
+
+@dataclass(frozen=True)
+class RecoveryStrategy:
+    """Sparse kernel `ekip-recovery-v1` strategy layer (`swarm`, `human`, or `effective`)."""
+
+    paused: bool | None = None
+    prefer: tuple[str, ...] | None = None
+    max_attempts: int | None = None
+    cooldown_ms: int | None = None
+    target_parallelism: int | None = None
+
+    def to_emit_dict(self) -> dict[str, Any]:
+        """Serialize non-None fields for `emit({'space': ..., 'recovery': ...})`."""
+        out: dict[str, Any] = {}
+        if self.paused is not None:
+            out["paused"] = self.paused
+        if self.prefer is not None:
+            out["prefer"] = list(self.prefer)
+        if self.max_attempts is not None:
+            out["max_attempts"] = self.max_attempts
+        if self.cooldown_ms is not None:
+            out["cooldown_ms"] = self.cooldown_ms
+        if self.target_parallelism is not None:
+            out["target_parallelism"] = self.target_parallelism
+        return out
+
+
+@dataclass(frozen=True)
+class StrategyView:
+    """Result of `query({'recovery': space})` from the Ekip 0.2.2 kernel."""
+
+    revision: str
+    swarm: RecoveryStrategy
+    human: RecoveryStrategy
+    effective: RecoveryStrategy
+
+
+def validate_recovery_strategy(raw: RecoveryStrategy | dict[str, Any]) -> RecoveryStrategy:
+    """Validate a sparse kernel `ekip-recovery-v1` strategy object (matches `strategy.rs`)."""
+    if isinstance(raw, RecoveryStrategy):
+        data = raw.to_emit_dict()
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        raise ValueError("recovery strategy must be a RecoveryStrategy or dict")
+
+    unknown = set(data.keys()) - STRATEGY_FIELDS
+    if unknown:
+        raise ValueError(f"unknown recovery strategy fields: {sorted(unknown)}")
+
+    paused: bool | None = None
+    if "paused" in data and data["paused"] is not None:
+        if not isinstance(data["paused"], bool):
+            raise ValueError("recovery.paused must be a boolean")
+        paused = data["paused"]
+
+    prefer: tuple[str, ...] | None = None
+    if "prefer" in data and data["prefer"] is not None:
+        if not isinstance(data["prefer"], list):
+            raise ValueError("recovery.prefer must be a list of distinct body names")
+        seen_names: set[str] = set()
+        cleaned: list[str] = []
+        for name in data["prefer"]:
+            if not isinstance(name, str) or not BODY_NAME_RE.fullmatch(name) or name in seen_names:
+                raise ValueError(f"recovery.prefer needs distinct ASCII body names; bad entry {name!r}")
+            seen_names.add(name)
+            cleaned.append(name)
+        prefer = tuple(cleaned)
+
+    max_attempts: int | None = None
+    if "max_attempts" in data and data["max_attempts"] is not None:
+        val = data["max_attempts"]
+        if not _is_int_ms(val) or val < 1 or val > 0xFFFFFFFF:
+            raise ValueError("recovery.max_attempts must be a positive integer")
+        max_attempts = val
+
+    cooldown_ms: int | None = None
+    if "cooldown_ms" in data and data["cooldown_ms"] is not None:
+        val = data["cooldown_ms"]
+        if not _is_int_ms(val) or val > MAX_SAFE_INT:
+            raise ValueError("recovery.cooldown_ms must be a non-negative safe integer in ms")
+        cooldown_ms = val
+
+    target_parallelism: int | None = None
+    if "target_parallelism" in data and data["target_parallelism"] is not None:
+        val = data["target_parallelism"]
+        if not _is_int_ms(val) or val < 1 or val > 0xFFFFFFFF:
+            raise ValueError("recovery.target_parallelism must be a positive integer")
+        target_parallelism = val
+
+    strat = RecoveryStrategy(
+        paused=paused,
+        prefer=prefer,
+        max_attempts=max_attempts,
+        cooldown_ms=cooldown_ms,
+        target_parallelism=target_parallelism,
+    )
+    # Enforce kernel tag length bound (`recovery:<field>=<json>` <= 128 bytes).
+    for field_name, field_val in strat.to_emit_dict().items():
+        tag = f"recovery:{field_name}={json.dumps(field_val, separators=(',', ':'))}"
+        if len(tag.encode("utf-8")) > MAX_TAG_BYTES:
+            raise ValueError(f"recovery preference tag exceeds {MAX_TAG_BYTES} bytes: {field_name}")
+    return strat
+
+
+def parse_strategy_view(raw: Any) -> StrategyView | None:
+    """Conservatively parse the kernel response to `query({'recovery': space})`."""
+    if not isinstance(raw, dict):
+        return None
+    rev = raw.get("revision")
+    if not isinstance(rev, str):
+        return None
+    try:
+        swarm = validate_recovery_strategy(raw.get("swarm") if raw.get("swarm") is not None else {})
+        human = validate_recovery_strategy(raw.get("human") if raw.get("human") is not None else {})
+        effective = validate_recovery_strategy(raw.get("effective") if raw.get("effective") is not None else {})
+    except ValueError:
+        return None
+    return StrategyView(revision=rev, swarm=swarm, human=human, effective=effective)
+
+
+def query_recovery_strategy(
+    call: Callable[[str, dict[str, Any]], Any],
+    space: str,
+) -> tuple[StrategyView | None, str | None]:
+    """Query the kernel's space-scoped recovery preferences via `query({'recovery': space})`."""
+    try:
+        raw = call("query", {"recovery": space})
+    except Exception as exc:  # noqa: BLE001 - fail closed on query failure
+        return None, f"recovery_query_error: {exc}"
+    view = parse_strategy_view(raw)
+    if view is None:
+        return None, "malformed_recovery_strategy"
+    return view, None
+
+
+def rank_pool_by_prefer(
+    pool: list[WorkerSpec],
+    prefer: tuple[str, ...] | None,
+) -> list[WorkerSpec]:
+    """Rank approved pool entries using body names in `prefer`.
+
+    Unapproved body names in `prefer` are ignored; pool membership, permissions,
+    and data policies remain non-overridable.
+    """
+    if not prefer:
+        return list(pool)
+    order = {body: idx for idx, body in enumerate(prefer)}
+    fallback = len(order)
+    return [
+        spec
+        for _, spec in sorted(
+            enumerate(pool),
+            key=lambda pair: (order.get(pair[1].body, fallback), pair[0]),
+        )
+    ]
+
+
 @dataclass(frozen=True)
 class WorkerSpec:
     """Approved worker entry in an ordered pool."""
@@ -196,6 +376,7 @@ class AgentSignal:
     source: str | None
     no_work: bool | None
     retry_at_ms: int | None
+    closed_at_ms: int | None = None
     agent_id: str | None = None
     needs_review: bool = False
     pending_wake: bool = False
@@ -379,6 +560,13 @@ def parse_agent_signal(raw: Any) -> AgentSignal | None:
             retry_at_ms = rt_raw
         else:
             malformed = True
+    ca_raw = sig.get("closed_at_ms") if "closed_at_ms" in sig else raw.get("closed_at_ms")
+    closed_at_ms: int | None = None
+    if ca_raw is not None:
+        if _is_int_ms(ca_raw):
+            closed_at_ms = ca_raw
+        else:
+            malformed = True
     return AgentSignal(
         key=key,
         body=body,
@@ -392,6 +580,7 @@ def parse_agent_signal(raw: Any) -> AgentSignal | None:
         source=source,
         no_work=no_work,
         retry_at_ms=retry_at_ms,
+        closed_at_ms=closed_at_ms,
         agent_id=agent_id,
         needs_review=needs_review,
         pending_wake=pending_wake,
@@ -450,6 +639,7 @@ class TaskView:
     ignored_stale: list[str] = field(default_factory=list)
     worker_cooldowns: dict[str, int] = field(default_factory=dict)
     worker_outage_counts: dict[str, int] = field(default_factory=dict)
+    wake_cooldowns: dict[str, int] = field(default_factory=dict)
     last_hq_signature: str | None = None
 
 
@@ -466,6 +656,7 @@ class RecoveryDecision:
     previous_assignment: str | None = None
     failed_wake: str | None = None
     pre_dispatch_wake: str | None = None
+    strategy_revision: str | None = None
     timer_ms: int | None = None
     preserved_verifications: int = 0
     open_partial_claims: int = 0
@@ -491,6 +682,8 @@ class RecoveryDecision:
             out["failed_wake"] = self.failed_wake
         if self.pre_dispatch_wake:
             out["pre_dispatch_wake"] = self.pre_dispatch_wake
+        if self.strategy_revision is not None:
+            out["strategy_revision"] = self.strategy_revision
         if self.timer_ms is not None:
             out["timer_ms"] = self.timer_ms
         return out
@@ -763,6 +956,13 @@ def fold_task(
                         view.worker_cooldowns[wk] = max(
                             view.worker_cooldowns.get(wk, 0), until_ms
                         )
+            wcd_map = data.get("wake_cooldowns")
+            if isinstance(wcd_map, dict):
+                for wake_id, until_ms in wcd_map.items():
+                    if _is_nonempty_str(wake_id) and _is_int_ms(until_ms):
+                        view.wake_cooldowns[wake_id] = max(
+                            view.wake_cooldowns.get(wake_id, 0), until_ms
+                        )
             continue
 
         kind = data.get("kind")
@@ -823,15 +1023,15 @@ def fold_task(
     return view
 
 
-def active_workers_in_space(
+def active_tasks_in_space(
     rows: list[dict[str, Any]],
     *,
     scheduler_key: str,
     exclude_task: str,
     verifier_keys: set[str] | frozenset[str] = frozenset(),
     owner_keys: set[str] | frozenset[str] = frozenset(),
-) -> set[str]:
-    """Return worker keys currently assigned to any other unfinished task in `rows`."""
+) -> tuple[set[str], int]:
+    """Return `(busy_worker_keys, active_task_count)` across all other unfinished tasks in `rows`."""
     tasks: set[str] = set()
     for raw in rows:
         row = _norm_row(raw) if "undone" not in raw else raw
@@ -841,6 +1041,7 @@ def active_workers_in_space(
         if ok_t and tname and tname != exclude_task and TASK_RE.fullmatch(tname):
             tasks.add(tname)
     busy: set[str] = set()
+    active_count = 0
     for tname in tasks:
         tv = fold_task(
             rows,
@@ -854,6 +1055,26 @@ def active_workers_in_space(
         open_claims = [c for c in tv.claims if (tv.current.id, c) not in tv.verifications]
         if tv.completion is None or open_claims:
             busy.add(tv.current.worker)
+            active_count += 1
+    return busy, active_count
+
+
+def active_workers_in_space(
+    rows: list[dict[str, Any]],
+    *,
+    scheduler_key: str,
+    exclude_task: str,
+    verifier_keys: set[str] | frozenset[str] = frozenset(),
+    owner_keys: set[str] | frozenset[str] = frozenset(),
+) -> set[str]:
+    """Return worker keys currently assigned to any other unfinished task in `rows`."""
+    busy, _ = active_tasks_in_space(
+        rows,
+        scheduler_key=scheduler_key,
+        exclude_task=exclude_task,
+        verifier_keys=verifier_keys,
+        owner_keys=owner_keys,
+    )
     return busy
 
 
@@ -906,18 +1127,31 @@ def _classify_emit_error(exc: Exception) -> str:
         return "lost_ack"
     if isinstance(exc, ConflictError):
         return "conflict"
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in ("strategy changed", "query again", "conflict", "stale", "already exists", "already handed off")
+    ):
+        return "conflict"
+    if "cooldown has not elapsed" in msg:
+        return "cooldown_pending"
+    if "assignments paused" in msg:
+        return "paused"
     if isinstance(exc, RejectedError):
         return "rejected"
-    msg = str(exc).lower()
-    if any(tok in msg for tok in ("conflict", "stale", "already exists", "already handed off")):
-        return "conflict"
     if any(tok in msg for tok in ("timeout", "timed out", "connection reset", "broken pipe", "lost ack")):
         return "lost_ack"
     return "rejected"
 
 
 class RecoveryScheduler:
-    """Contract v1 callable recovery scheduler with injected MCP caller, clock, budget, and pool."""
+    """Contract v1 callable recovery scheduler and deterministic executor.
+
+    Reads live space-scoped recovery preferences directly from the Ekip 0.2.2
+    kernel via `query({'recovery': space})` (no second policy store) and enforces
+    playbook-specific narrowing limits plus non-overridable kernel ownership,
+    permissions, budgets, verification requirements, and explicit review stops.
+    """
 
     def __init__(
         self,
@@ -934,7 +1168,11 @@ class RecoveryScheduler:
         search_timeout_ms: int = DEFAULT_SEARCH_TIMEOUT_MS,
         cooldown_base_ms: int = DEFAULT_COOLDOWN_BASE_MS,
         cooldown_max_ms: int = DEFAULT_COOLDOWN_MAX_MS,
+        min_cooldown_ms: int = 0,
         max_attempts: int | None = None,
+        max_attempts_ceiling: int | None = None,
+        max_parallelism: int | None = None,
+        task_limits: dict[str, dict[str, Any]] | None = None,
         emit_hq_decisions: bool = True,
         query_limit: int = DEFAULT_QUERY_LIMIT,
         query_max_pages: int = DEFAULT_QUERY_PAGES,
@@ -960,10 +1198,59 @@ class RecoveryScheduler:
         self.search_timeout_ms = int(search_timeout_ms)
         self.cooldown_base_ms = int(cooldown_base_ms)
         self.cooldown_max_ms = int(cooldown_max_ms)
+        self.min_cooldown_ms = max(0, int(min_cooldown_ms))
         self.max_attempts = max_attempts if max_attempts is not None else max(3, len(specs) + 2)
+        self.max_attempts_ceiling = int(max_attempts_ceiling) if max_attempts_ceiling is not None else None
+        self.max_parallelism = int(max_parallelism) if max_parallelism is not None else None
+        self.task_limits = dict(task_limits or {})
         self.emit_hq_decisions = emit_hq_decisions
         self.query_limit = int(query_limit)
         self.query_max_pages = int(query_max_pages)
+
+    def read_strategy(self) -> tuple[StrategyView | None, str | None]:
+        """Read current `{revision, swarm, human, effective}` via `query({'recovery': space})`."""
+        return query_recovery_strategy(self.call, self.space)
+
+    def set_swarm_preferences(self, strategy: RecoveryStrategy | dict[str, Any]) -> str:
+        """Replace this coordinator's swarm recovery defaults via `emit({'space', 'recovery'})`.
+
+        An empty object clears the coordinator's layer. Person overrides always win by field.
+        """
+        validated = validate_recovery_strategy(strategy)
+        res = self.call("emit", {"space": self.space, "recovery": validated.to_emit_dict()})
+        if not isinstance(res, dict) or not _is_nonempty_str(res.get("id")):
+            raise RejectedError("recovery preference emit rejected")
+        return res["id"]
+
+    def clear_swarm_preferences(self) -> str:
+        """Clear this coordinator's own swarm recovery defaults (`emit({'space', 'recovery': {}})`)."""
+        return self.set_swarm_preferences({})
+
+    def _effective_attempt_cap(self, task: str, effective: RecoveryStrategy) -> int:
+        cap = effective.max_attempts if effective.max_attempts is not None else self.max_attempts
+        if self.max_attempts_ceiling is not None:
+            cap = min(cap, self.max_attempts_ceiling)
+        tlim = self.task_limits.get(task)
+        if isinstance(tlim, dict) and _is_int_ms(tlim.get("max_attempts")) and tlim["max_attempts"] >= 1:
+            cap = min(cap, int(tlim["max_attempts"]))
+        return max(1, cap)
+
+    def _effective_parallelism_limit(self, effective: RecoveryStrategy) -> int | None:
+        # Parallelism is a target, never permission to expand pool or scheduler caps.
+        limit: int | None = effective.target_parallelism
+        if self.max_parallelism is not None:
+            limit = self.max_parallelism if limit is None else min(limit, self.max_parallelism)
+        if limit is not None:
+            limit = min(limit, len(self.pool))
+        return limit
+
+    def _effective_cooldowns(self, effective: RecoveryStrategy) -> tuple[int, int, int]:
+        # Returns (transfer_wait_ms, worker_backoff_base_ms, worker_backoff_max_ms).
+        transfer_wait = max(effective.cooldown_ms or 0, self.min_cooldown_ms)
+        base = effective.cooldown_ms if effective.cooldown_ms is not None else self.cooldown_base_ms
+        base = max(base, self.min_cooldown_ms)
+        mx = max(self.cooldown_max_ms, base)
+        return transfer_wait, base, mx
 
     def _read_budget(self) -> tuple[int, int]:
         raw = self._budget() if callable(self._budget) else self._budget
@@ -993,11 +1280,24 @@ class RecoveryScheduler:
         self.call("subscribe", {"timer": clamped})
         return clamped
 
-    def _emit_hq(self, view: TaskView, decision: RecoveryDecision, cooldowns: dict[str, int]) -> None:
+    def _emit_hq(
+        self,
+        view: TaskView,
+        decision: RecoveryDecision,
+        cooldowns: dict[str, int],
+        wake_cooldowns: dict[str, int] | None = None,
+    ) -> None:
         if not self.emit_hq_decisions:
             return
         sig = json.dumps(
-            [decision.decision, decision.reason, decision.assignment_id, decision.worker, decision.attempt],
+            [
+                decision.decision,
+                decision.reason,
+                decision.assignment_id,
+                decision.worker,
+                decision.attempt,
+                decision.strategy_revision,
+            ],
             separators=(",", ":"),
         )
         if sig == view.last_hq_signature:
@@ -1006,6 +1306,8 @@ class RecoveryScheduler:
         payload["signature"] = sig
         if cooldowns:
             payload["cooldowns"] = dict(cooldowns)
+        if wake_cooldowns:
+            payload["wake_cooldowns"] = dict(wake_cooldowns)
         self.call(
             "emit",
             {
@@ -1081,7 +1383,7 @@ class RecoveryScheduler:
             return False, None, "not_bootstrapped_or_not_ended"
         return True, None, None
 
-    def dispatch_initial(self, task: str, body_str: str) -> RecoveryDecision:
+    def dispatch_initial(self, task: str, body_str: str, *, _allow_retry: bool = True) -> RecoveryDecision:
         """Issue an initial Contract v1 dispatch if `task` has no assignment yet."""
         validate_task_name(task)
         body_data = validate_assignment_body(body_str)
@@ -1091,14 +1393,20 @@ class RecoveryScheduler:
         )
         if q_err is not None:
             return RecoveryDecision(task=task, decision="blocked", reason="incomplete_or_unreadable_history")
+        strat, s_err = self.read_strategy()
+        if s_err is not None or strat is None:
+            return RecoveryDecision(task=task, decision="blocked", reason="recovery_strategy_unavailable")
+        effective = strat.effective
+        _, cd_base, cd_max = self._effective_cooldowns(effective)
+
         view = fold_task(
             rows,
             task=task,
             scheduler_key=self.scheduler_key,
             verifier_keys=self.verifier_keys,
             owner_keys=self.owner_keys,
-            cooldown_base_ms=self.cooldown_base_ms,
-            cooldown_max_ms=self.cooldown_max_ms,
+            cooldown_base_ms=cd_base,
+            cooldown_max_ms=cd_max,
         )
         if view.ambiguous:
             # Ambiguous or withdrawn ownership: strictly ZERO side effects (no emits, no timers).
@@ -1106,34 +1414,66 @@ class RecoveryScheduler:
                 task=task,
                 decision="blocked",
                 reason="ambiguous_ownership",
+                strategy_revision=strat.revision,
                 ignored_stale_count=len(view.ignored_stale),
             )
         if view.current is not None:
-            return self.reconcile_task(task)
+            return self.reconcile_task(task, _allow_retry=_allow_retry)
         if view.explicit_stop is not None:
-            dec = RecoveryDecision(task=task, decision="blocked", reason="explicit_stop_or_hold")
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason="explicit_stop_or_hold",
+                strategy_revision=strat.revision,
+            )
+            self._emit_hq(view, dec, view.worker_cooldowns)
+            return dec
+        if effective.paused is True:
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason="recovery_paused",
+                strategy_revision=strat.revision,
+            )
             self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
         rem, min_req = self._read_budget()
         if rem < min_req or body_data["budget_ceiling"] < min_req:
-            dec = RecoveryDecision(task=task, decision="blocked", reason="insufficient_budget")
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason="insufficient_budget",
+                strategy_revision=strat.revision,
+            )
             self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
-        busy_workers = active_workers_in_space(
+        busy_workers, active_task_count = active_tasks_in_space(
             rows,
             scheduler_key=self.scheduler_key,
             exclude_task=task,
             verifier_keys=self.verifier_keys,
             owner_keys=self.owner_keys,
         )
+        par_limit = self._effective_parallelism_limit(effective)
+        if par_limit is not None and active_task_count >= par_limit:
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason="target_parallelism_reached",
+                strategy_revision=strat.revision,
+            )
+            self._emit_hq(view, dec, view.worker_cooldowns)
+            return dec
+
         agents = self._inspect_agents()
+        ranked_pool = rank_pool_by_prefer(self.pool, effective.prefer)
         chosen: WorkerSpec | None = None
         chosen_sig: AgentSignal | None = None
         earliest_retry: int | None = None
         needs_fresh_wake = False
-        for spec in self.pool:
+        for spec in ranked_pool:
             cd_until = view.worker_cooldowns.get(spec.key, 0)
             if cd_until > now_ms:
                 earliest_retry = cd_until if earliest_retry is None else min(earliest_retry, cd_until)
@@ -1159,25 +1499,58 @@ class RecoveryScheduler:
                     task=task,
                     decision="waiting_cooldown",
                     reason="no_worker_ready_now",
+                    strategy_revision=strat.revision,
                     timer_ms=timer,
                 )
             else:
                 reason = "no_ready_worker_needs_fresh_wake" if needs_fresh_wake else "no_eligible_worker"
-                dec = RecoveryDecision(task=task, decision="blocked", reason=reason)
+                dec = RecoveryDecision(
+                    task=task,
+                    decision="blocked",
+                    reason=reason,
+                    strategy_revision=strat.revision,
+                )
             self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
-        # Exact Contract v1 initial dispatch — NO other emit options.
+        # Exact Contract v1 initial dispatch with opaque strategy_revision — NO other emit options.
         req = {
             "space": self.space,
             "body": body_str,
-            "assignment": {"task": task, "worker": chosen.key},
+            "assignment": {
+                "task": task,
+                "worker": chosen.key,
+                "strategy_revision": strat.revision,
+            },
         }
         eid, err = self._emit_assignment(req)
         if err in ("conflict", "lost_ack"):
-            return self.reconcile_task(task, _allow_retry=False)
+            if _allow_retry:
+                return self.dispatch_initial(task, body_str, _allow_retry=False)
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason=f"assignment_{err}",
+                strategy_revision=strat.revision,
+            )
+            self._emit_hq(view, dec, view.worker_cooldowns)
+            return dec
+        if err == "paused":
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason="recovery_paused",
+                strategy_revision=strat.revision,
+            )
+            self._emit_hq(view, dec, view.worker_cooldowns)
+            return dec
         if err or not eid:
-            dec = RecoveryDecision(task=task, decision="blocked", reason="assignment_rejected")
+            dec = RecoveryDecision(
+                task=task,
+                decision="blocked",
+                reason="assignment_rejected",
+                strategy_revision=strat.revision,
+            )
             self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
@@ -1190,6 +1563,7 @@ class RecoveryScheduler:
             worker=chosen.key,
             attempt=1,
             pre_dispatch_wake=chosen_sig.wake if chosen_sig else None,
+            strategy_revision=strat.revision,
             timer_ms=timer,
             emitted_assignment_id=eid,
         )
@@ -1207,23 +1581,29 @@ class RecoveryScheduler:
         if q_err is not None:
             # Fail closed on incomplete pagination or unreadable head — ZERO side effects.
             return RecoveryDecision(task=task, decision="blocked", reason="incomplete_or_unreadable_history")
+        strat, s_err = self.read_strategy()
+        if s_err is not None or strat is None:
+            return RecoveryDecision(task=task, decision="blocked", reason="recovery_strategy_unavailable")
+        effective = strat.effective
+        transfer_wait_ms, cd_base, cd_max = self._effective_cooldowns(effective)
+
         view = fold_task(
             rows,
             task=task,
             scheduler_key=self.scheduler_key,
             verifier_keys=self.verifier_keys,
             owner_keys=self.owner_keys,
-            cooldown_base_ms=self.cooldown_base_ms,
-            cooldown_max_ms=self.cooldown_max_ms,
+            cooldown_base_ms=cd_base,
+            cooldown_max_ms=cd_max,
         )
 
-        # 0. Ambiguous or withdrawn ownership: ZERO side effects.
+        # 0. Ambiguous or withdrawn ownership: strictly ZERO side effects.
         if view.ambiguous:
-            # Ambiguous or withdrawn ownership: strictly ZERO side effects (no emits, no timers).
             return RecoveryDecision(
                 task=task,
                 decision="blocked",
                 reason="ambiguous_ownership",
+                strategy_revision=strat.revision,
                 ignored_stale_count=len(view.ignored_stale),
             )
 
@@ -1232,6 +1612,7 @@ class RecoveryScheduler:
                 task=task,
                 decision="unassigned",
                 reason="no_assignment",
+                strategy_revision=strat.revision,
                 ignored_stale_count=len(view.ignored_stale),
             )
 
@@ -1267,6 +1648,7 @@ class RecoveryScheduler:
                 previous_assignment=previous,
                 failed_wake=failed_wake,
                 pre_dispatch_wake=pre_dispatch_wake,
+                strategy_revision=strat.revision,
                 timer_ms=timer_ms,
                 preserved_verifications=preserved_v,
                 open_partial_claims=len(open_claims),
@@ -1281,6 +1663,7 @@ class RecoveryScheduler:
             return dec
 
         # 2. Already completed (fenced completion result & no open partial claims).
+        #    Work already assigned can finish even when recovery assignments are paused.
         if view.completion is not None and not open_claims:
             dec = make_dec("completed", "fenced_result_accepted")
             self._emit_hq(view, dec, view.worker_cooldowns)
@@ -1291,8 +1674,8 @@ class RecoveryScheduler:
         sig = agents.get(cur.worker)
         cur_spec = self.pool_by_key.get(cur.worker)
 
-        # 4. HOLD / STOP / REVIEW PRECEDENCE (overrides ALL timeout/retry/degradation paths
-        #    at 1s, 61s, 121s, and after restart).
+        # 4. HOLD / STOP / REVIEW PRECEDENCE (non-overridable; overrides ALL timeout/retry/
+        #    degradation/strategy paths at 1s, 61s, 121s, and after restart).
         if sig is not None:
             if sig.stuck_gates:
                 dec = make_dec("blocked", "stuck_gate")
@@ -1390,6 +1773,12 @@ class RecoveryScheduler:
             self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
+        # Paused blocks new assignments including handoffs.
+        if effective.paused is True:
+            dec = make_dec("blocked", "recovery_paused")
+            self._emit_hq(view, dec, view.worker_cooldowns)
+            return dec
+
         # Kernel rejects handoff while the failed session's retry_at_ms window is still active.
         if sig.retry_at_ms is not None and sig.retry_at_ms > now_ms:
             timer = self._arm_single_timer(sig.retry_at_ms - now_ms)
@@ -1402,26 +1791,39 @@ class RecoveryScheduler:
             self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
-        # Compute bounded cooldown for the failed current worker (honoring retry_at_ms).
-        cooldowns = dict(view.worker_cooldowns)
-        prior_cnt = view.worker_outage_counts.get(cur.worker, 0) + 1
-        backoff = min(self.cooldown_max_ms, self.cooldown_base_ms * (2 ** min(prior_cnt - 1, 6)))
-        cur_cd = now_ms + backoff
-        if sig.retry_at_ms is not None:
-            cur_cd = max(cur_cd, min(now_ms + self.cooldown_max_ms, sig.retry_at_ms))
-        cooldowns[cur.worker] = max(cooldowns.get(cur.worker, 0), cur_cd)
-
-        # Check attempt cap & remaining budget BEFORE selecting candidate.
-        if cur.attempt >= self.max_attempts:
+        # Check attempt cap (counting initial dispatch) & remaining budget BEFORE waiting/selecting.
+        attempt_cap = self._effective_attempt_cap(task, effective)
+        if cur.attempt >= attempt_cap:
             dec = make_dec("blocked", "handoff_budget_exhausted")
-            self._emit_hq(view, dec, cooldowns)
+            self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
 
         rem, min_req = self._read_budget()
         if rem < min_req or cur.body_data["budget_ceiling"] < min_req:
             dec = make_dec("blocked", "insufficient_budget")
-            self._emit_hq(view, dec, cooldowns)
+            self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
+
+        # Honor strategy cooldown_ms: minimum wait after the failed wake closes before handoff.
+        if transfer_wait_ms > 0:
+            if sig.closed_at_ms is not None:
+                wait_until = sig.closed_at_ms + transfer_wait_ms
+            else:
+                wait_until = max(cur.at_ms + transfer_wait_ms, view.wake_cooldowns.get(sig.wake, 0))
+            if wait_until > now_ms:
+                timer = self._arm_single_timer(wait_until - now_ms)
+                dec = make_dec("waiting_cooldown", "recovery_cooldown_pending", timer_ms=timer)
+                self._emit_hq(view, dec, view.worker_cooldowns, {sig.wake: wait_until})
+                return dec
+
+        # Compute bounded cooldown for the failed current worker (honoring retry_at_ms).
+        cooldowns = dict(view.worker_cooldowns)
+        prior_cnt = view.worker_outage_counts.get(cur.worker, 0) + 1
+        backoff = min(cd_max, cd_base * (2 ** min(prior_cnt - 1, 6)))
+        cur_cd = now_ms + backoff
+        if sig.retry_at_ms is not None:
+            cur_cd = max(cur_cd, min(now_ms + cd_max, sig.retry_at_ms))
+        cooldowns[cur.worker] = max(cooldowns.get(cur.worker, 0), cur_cd)
 
         busy_workers = active_workers_in_space(
             rows,
@@ -1431,13 +1833,14 @@ class RecoveryScheduler:
             owner_keys=self.owner_keys,
         )
 
-        # Find highest-priority eligible approved distinct body with IDENTICAL permissions,
-        # data_policy, execution habitat/sealed/writes, and normalized grants.
+        # Find highest-priority eligible approved distinct body (ranked by `effective.prefer`)
+        # with IDENTICAL permissions, data_policy, execution habitat/sealed/writes, and grants.
+        ranked_pool = rank_pool_by_prefer(self.pool, effective.prefer)
         candidate: WorkerSpec | None = None
         candidate_sig: AgentSignal | None = None
         earliest_retry: int | None = None
         saw_needs_fresh_wake = False
-        for spec in self.pool:
+        for spec in ranked_pool:
             if spec.key == cur_spec.key:
                 continue
             if spec.body == cur_spec.body or spec.provider == cur_spec.provider:
@@ -1459,10 +1862,8 @@ class RecoveryScheduler:
                     earliest_retry = retry_at if earliest_retry is None else min(earliest_retry, retry_at)
                 elif why_not == "needs_fresh_wake":
                     saw_needs_fresh_wake = True
-                    # If no cooldown is recorded yet for this unavailable candidate, apply bounded
-                    # cooldown once so a both-down outage waits cleanly before re-inspecting.
                     if spec.key not in cooldowns:
-                        c_cd = now_ms + self.cooldown_base_ms
+                        c_cd = now_ms + cd_base
                         cooldowns[spec.key] = c_cd
                         earliest_retry = c_cd if earliest_retry is None else min(earliest_retry, c_cd)
                 continue
@@ -1481,7 +1882,7 @@ class RecoveryScheduler:
             self._emit_hq(view, dec, cooldowns)
             return dec
 
-        # Exact Contract v1 handoff emit — identical body/task/space/author, NO other options.
+        # Exact Contract v1 handoff emit with opaque strategy_revision — NO other options.
         req = {
             "space": self.space,
             "body": cur.body,
@@ -1490,6 +1891,7 @@ class RecoveryScheduler:
                 "worker": candidate.key,
                 "previous": cur.id,
                 "failed_wake": sig.wake,
+                "strategy_revision": strat.revision,
             },
         }
         new_id, err = self._emit_assignment(req)
@@ -1498,6 +1900,17 @@ class RecoveryScheduler:
                 return self.reconcile_task(task, _allow_retry=False)
             dec = make_dec("blocked", f"assignment_{err}")
             self._emit_hq(view, dec, cooldowns)
+            return dec
+        if err == "cooldown_pending":
+            wait_ms = max(MIN_TIMER_MS, transfer_wait_ms)
+            wait_until = now_ms + wait_ms
+            timer = self._arm_single_timer(wait_ms)
+            dec = make_dec("waiting_cooldown", "recovery_cooldown_pending", timer_ms=timer)
+            self._emit_hq(view, dec, view.worker_cooldowns, {sig.wake: wait_until})
+            return dec
+        if err == "paused":
+            dec = make_dec("blocked", "recovery_paused")
+            self._emit_hq(view, dec, view.worker_cooldowns)
             return dec
         if err or not new_id:
             dec = make_dec("blocked", "assignment_rejected")

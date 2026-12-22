@@ -76,6 +76,7 @@ class MockEkip022Kernel:
         spaces: list[dict[str, Any]] | None = None,
         last_how: str | None = "ended",
         last_signal: Any = "DEFAULT_BOOT",
+        closed_at_ms: int | None = None,
     ) -> None:
         aid = agent_id or f"ag_{key}"
         if last_signal == "DEFAULT_BOOT":
@@ -91,6 +92,15 @@ class MockEkip022Kernel:
                 {"id": "work", "name": "work", "read": True, "write": True},
                 {"id": aid, "name": f"journal-{aid}", "read": True, "write": True},
             ]
+        # Track closed_at internally for kernel cooldown_ms enforcement (matches assignment.rs:93).
+        if not hasattr(self, "agent_closed_at"):
+            self.agent_closed_at: dict[str, int | None] = {}
+        if closed_at_ms is not None:
+            self.agent_closed_at[key] = closed_at_ms
+        elif last_how in ("failed", "ended", "capped", "lost"):
+            self.agent_closed_at[key] = self.now_ms
+        else:
+            self.agent_closed_at[key] = None
         self.agents[key] = {
             "id": aid,
             "key": key,
@@ -117,6 +127,8 @@ class MockEkip022Kernel:
         at_ms: int | None = None,
         eid: str | None = None,
         undone: dict[str, Any] | None = None,
+        origin: str = "internal",
+        stamped: bool = True,
     ) -> str:
         if eid is None:
             self._seq += 1
@@ -130,13 +142,87 @@ class MockEkip022Kernel:
                 "body": body,
                 "tags": list(tags or []),
             },
-            "origin": "local",
+            "origin": origin,
+            "stamped": stamped,
             "tainted": False,
         }
         if undone is not None:
             row["undone"] = undone
         self.events.append(row)
         return eid
+
+    def _strategy_tags(self, strat: recovery.RecoveryStrategy) -> list[str]:
+        tags = [recovery.RECOVERY_TAG]
+        for k, v in strat.to_emit_dict().items():
+            tags.append(f"recovery:{k}={json.dumps(v, separators=(',', ':'))}")
+        return tags
+
+    def _strategy_from_tags(self, tags: list[str]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for t in tags:
+            if t == recovery.RECOVERY_TAG:
+                continue
+            if not t.startswith("recovery:") or "=" not in t:
+                raise recovery.RejectedError("malformed recovery settings")
+            name, val = t[len("recovery:") :].split("=", 1)
+            fields[name] = json.loads(val)
+        return recovery.validate_recovery_strategy(fields).to_emit_dict()
+
+    def _strategy_head(self, space: str, *, coordinator: str | None) -> dict[str, Any] | None:
+        for r in reversed(self.events):
+            if not isinstance(r, dict) or not isinstance(r.get("event"), dict):
+                continue
+            if r.get("undone") or not r.get("stamped", True):
+                continue
+            ev = r["event"]
+            if ev["in"] != space or recovery.RECOVERY_TAG not in ev["tags"]:
+                continue
+            if coordinator is None and r.get("origin") == "person":
+                return ev
+            if coordinator is not None and r.get("origin") == "internal" and ev["by"] == coordinator:
+                return ev
+        return None
+
+    def recovery_strategy_view(self, space: str, coordinator: str | None = None) -> dict[str, Any]:
+        coord = coordinator or self.scheduler_key
+        own = self._strategy_head(space, coordinator=coord)
+        steer = self._strategy_head(space, coordinator=None)
+        swarm = self._strategy_from_tags(own["tags"]) if own else {}
+        human = self._strategy_from_tags(steer["tags"]) if steer else {}
+        effective: dict[str, Any] = {}
+        for fname in ("paused", "prefer", "max_attempts", "cooldown_ms", "target_parallelism"):
+            if fname in human:
+                effective[fname] = human[fname]
+            elif fname in swarm:
+                effective[fname] = swarm[fname]
+        rev = f"{own['id'] if own else ''}:{steer['id'] if steer else ''}"
+        return {"revision": rev, "swarm": swarm, "human": human, "effective": effective}
+
+    def set_human_recovery(self, space: str, strategy: dict[str, Any], *, by: str = "owner_pub") -> str:
+        """Simulate a person steering via `/recovery` or `ekip recovery --set` (origin='person')."""
+        validated = recovery.validate_recovery_strategy(strategy)
+        tags = self._strategy_tags(validated)
+        head = self._strategy_head(space, coordinator=None)
+        if head and head["tags"] == tags:
+            return head["id"]
+        return self.append_raw(
+            space=space,
+            by=by,
+            body=json.dumps(validated.to_emit_dict(), separators=(",", ":")),
+            tags=tags,
+            origin="person",
+            stamped=True,
+        )
+
+    def edit_human_recovery(self, space: str, **updates: Any) -> str:
+        """Simulate cockpit single-field `/recovery` edit preserving other human overrides."""
+        current = dict(self.recovery_strategy_view(space)["human"])
+        for k, v in updates.items():
+            if v is None:
+                current.pop(k, None)
+            else:
+                current[k] = v
+        return self.set_human_recovery(space, current)
 
     def mark_undone(self, eid: str, *, by: str = "owner_pub") -> None:
         for row in self.events:
@@ -178,6 +264,9 @@ class MockEkip022Kernel:
 
         if tool == "query":
             self.queries.append(dict(args))
+            if "recovery" in args:
+                assert set(args.keys()) == {"recovery"}, f"recovery query carried extra keys: {sorted(args)}"
+                return self.recovery_strategy_view(args["recovery"])
             flt = args.get("filter", {})
             spaces = set(flt.get("in", []))
             want_undone = bool(args.get("undone", False))
@@ -206,6 +295,25 @@ class MockEkip022Kernel:
 
         if tool == "emit":
             self.emits.append(dict(args))
+            if "recovery" in args:
+                assert set(args.keys()) == {"space", "recovery"}, (
+                    f"recovery emit carried forbidden extra options: {sorted(args)}"
+                )
+                space = args["space"]
+                validated = recovery.validate_recovery_strategy(args["recovery"])
+                tags = self._strategy_tags(validated)
+                head = self._strategy_head(space, coordinator=self.scheduler_key)
+                if head and head["tags"] == tags:
+                    return {"id": head["id"]}
+                eid = self.append_raw(
+                    space=space,
+                    by=self.scheduler_key,
+                    body=json.dumps(validated.to_emit_dict(), separators=(",", ":")),
+                    tags=tags,
+                    origin="internal",
+                    stamped=True,
+                )
+                return {"id": eid}
             if "assignment" in args:
                 # Contract v1: NO other emit options permitted.
                 assert set(args.keys()) == {"space", "body", "assignment"}, (
@@ -214,10 +322,14 @@ class MockEkip022Kernel:
                 space = args["space"]
                 body = args["body"]
                 asgn = args["assignment"]
+                assert set(asgn.keys()) <= {"task", "worker", "previous", "failed_wake", "strategy_revision"}, (
+                    f"unexpected assignment fields: {sorted(asgn)}"
+                )
                 task = recovery.validate_task_name(asgn["task"])
                 worker = asgn["worker"]
                 previous = asgn.get("previous")
                 failed_wake = asgn.get("failed_wake")
+                strategy_revision = asgn.get("strategy_revision")
                 recovery.validate_assignment_body(body)
 
                 if self.fail_next_assignment == "rejected":
@@ -246,6 +358,29 @@ class MockEkip022Kernel:
                     return {"id": self._idempotency[idem_key]}
 
                 chain = [r["event"] for r in all_rows]
+                if previous is None:
+                    if chain:
+                        raise recovery.ConflictError("assignment conflict; read the current owner")
+                    attempt = 1
+                else:
+                    if not chain or chain[-1]["id"] != previous:
+                        raise recovery.ConflictError("assignment conflict; read the current owner")
+                    if chain[-1]["body"] != body:
+                        raise recovery.RejectedError("handoff body must be identical")
+                    if not failed_wake:
+                        raise recovery.RejectedError("handoff requires failed_wake")
+                    attempt = len(chain) + 1
+
+                # Enforce kernel recovery strategy at commit time (matches assignment.rs:172-188).
+                sview = self.recovery_strategy_view(space)
+                seff = sview["effective"]
+                if seff.get("paused") is True:
+                    raise recovery.RejectedError("recovery assignments paused")
+                if strategy_revision is not None and strategy_revision != sview["revision"]:
+                    raise recovery.RejectedError("recovery strategy changed; query again")
+                if isinstance(seff.get("max_attempts"), int) and attempt > seff["max_attempts"]:
+                    raise recovery.RejectedError("recovery attempt limit reached")
+
                 next_agent = self.agents.get(worker)
                 if not next_agent:
                     raise recovery.RejectedError("worker not registered")
@@ -260,21 +395,16 @@ class MockEkip022Kernel:
                     raise recovery.RejectedError("next worker is not ready")
 
                 if previous is None:
-                    if chain:
-                        raise recovery.ConflictError("assignment conflict; read the current owner")
-                    attempt = 1
                     tags = [recovery.CONTRACT_TAG, f"task-{task}", f"worker-{worker}", "attempt-1"]
                 else:
-                    if not chain or chain[-1]["id"] != previous:
-                        raise recovery.ConflictError("assignment conflict; read the current owner")
-                    if chain[-1]["body"] != body:
-                        raise recovery.RejectedError("handoff body must be identical")
-                    if not failed_wake:
-                        raise recovery.RejectedError("handoff requires failed_wake")
                     prev_w = next(t[7:] for t in chain[-1]["tags"] if t.startswith("worker-"))
                     prev_agent = self.agents.get(prev_w, {})
                     if prev_w == worker or prev_agent.get("body") == next_agent.get("body"):
                         raise recovery.RejectedError("handoff requires distinct model bodies")
+                    cd_ms = int(seff.get("cooldown_ms") or 0)
+                    closed_at = getattr(self, "agent_closed_at", {}).get(prev_w)
+                    if cd_ms > 0 and (closed_at is None or closed_at + cd_ms > self.now_ms):
+                        raise recovery.RejectedError("recovery cooldown has not elapsed")
                     prev_sig = prev_agent.get("last_signal") or {}
                     retry_at = prev_sig.get("retry_at_ms")
                     if (
@@ -294,7 +424,6 @@ class MockEkip022Kernel:
                         raise recovery.RejectedError("worker execution permissions differ")
                     if self._normalized_grants(prev_agent) != self._normalized_grants(next_agent):
                         raise recovery.RejectedError("worker grants differ")
-                    attempt = len(chain) + 1
                     tags = [
                         recovery.CONTRACT_TAG,
                         f"task-{task}",
@@ -391,7 +520,10 @@ class RecoveryContractTests(unittest.TestCase):
                 a1 = d0.assignment_id
                 self.assertIsNotNone(a1)
                 self.assertEqual(len(k.subscribes), 1)
-                self.assertTrue(all(q.get("undone") is True for q in k.queries))
+                self.assertTrue(
+                    all(q.get("undone") is True for q in k.queries if "filter" in q)
+                )
+                self.assertTrue(any(q == {"recovery": "work"} for q in k.queries))
 
                 # Confirmed provider_unavailable with source=provider, last_how=failed, no_work=True
                 k.advance(1_000)
@@ -1114,6 +1246,386 @@ class RecoveryContractTests(unittest.TestCase):
         sched2.call = always_conflict
         dec2 = sched2.reconcile_task("job_pconf")
         self.assertEqual((dec2.decision, dec2.reason), ("blocked", "assignment_conflict"))
+
+    # =========================================================================
+    # 9. Shared kernel recovery preferences (`ekip-recovery-v1`):
+    #    agent changes preferences, human overrides by field, revision conflicts,
+    #    persistence across restart, operational outage recovery, and
+    #    non-overridable kernel/scheduler invariants.
+    # =========================================================================
+
+    def test_agent_changes_recovery_preferences_at_runtime_without_restart(self):
+        k, sched = self._build(FIXTURE_A_POOL)
+        w1, w2 = FIXTURE_A_POOL[0]["key"], FIXTURE_A_POOL[1]["key"]
+
+        # Coordinator sets its own swarm preferences via kernel `emit({"space", "recovery"})`.
+        ev1 = sched.set_swarm_preferences(
+            {
+                "prefer": ["claude-fable", "codex-astra"],
+                "max_attempts": 2,
+                "cooldown_ms": 30_000,
+                "target_parallelism": 1,
+                "paused": False,
+            }
+        )
+        # Writing identical preferences is idempotent (same event id).
+        ev1_dup = sched.set_swarm_preferences(
+            {
+                "prefer": ["claude-fable", "codex-astra"],
+                "max_attempts": 2,
+                "cooldown_ms": 30_000,
+                "target_parallelism": 1,
+                "paused": False,
+            }
+        )
+        self.assertEqual(ev1, ev1_dup)
+
+        # Initial dispatch honors `prefer`: picks claude-fable (w2) first instead of default codex-astra (w1).
+        d0 = sched.dispatch_initial("job_pref_1", _make_body())
+        self.assertEqual((d0.decision, d0.worker, d0.attempt), ("dispatched", w2, 1))
+        self.assertEqual(d0.strategy_revision, f"{ev1}:")
+
+        # Second concurrent task is gated by `target_parallelism == 1`.
+        d_cap = sched.dispatch_initial("job_pref_2", _make_body())
+        self.assertEqual((d_cap.decision, d_cap.reason), ("blocked", "target_parallelism_reached"))
+
+        # w2 hits confirmed provider_unavailable at +5s -> must honor cooldown_ms (30s after wake close)!
+        k.advance(5_000)
+        k.set_agent(
+            w2,
+            "claude-fable",
+            last_how="failed",
+            last_signal={"wake": "wk_p_fail1", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        k.subscribes.clear()
+        d_wait = sched.reconcile_task("job_pref_1")
+        self.assertEqual((d_wait.decision, d_wait.reason), ("waiting_cooldown", "recovery_cooldown_pending"))
+        self.assertEqual(len(k.subscribes), 1)
+        self.assertEqual(len(k._current_task_chain("work", "job_pref_1")), 1)
+
+        # Advance past 30s cooldown from close -> hands off to codex-astra (w1, attempt 2).
+        k.advance(30_000)
+        d_ho = sched.reconcile_task("job_pref_1")
+        self.assertEqual((d_ho.decision, d_ho.worker, d_ho.attempt), ("handed_off", w1, 2))
+        self.assertEqual(d_ho.strategy_revision, f"{ev1}:")
+
+        # Test kernel-enforced cooldown fallback when wake closes AFTER `cur.at_ms + cooldown_ms`
+        # (and `inspect` does not expose `closed_at_ms`): kernel rejects with cooldown_pending ->
+        # scheduler catches cleanly, arms single timer, and hands off once elapsed!
+        k_late, sched_late = self._build(FIXTURE_A_POOL)
+        sched_late.set_swarm_preferences({"cooldown_ms": 30_000, "max_attempts": 2})
+        sched_late.dispatch_initial("job_late_close", _make_body())
+        k_late.advance(40_000)  # cur.at_ms + 30s has passed, now wake closes at +40s
+        k_late.set_agent(
+            w1,
+            "codex-astra",
+            last_how="failed",
+            last_signal={"wake": "wk_late", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        k_late.advance(1_000)  # only 1s since close; kernel cooldown needs 29s more
+        k_late.subscribes.clear()
+        d_late_wait = sched_late.reconcile_task("job_late_close")
+        self.assertEqual((d_late_wait.decision, d_late_wait.reason), ("waiting_cooldown", "recovery_cooldown_pending"))
+        self.assertEqual(len(k_late.subscribes), 1)
+        k_late.advance(30_000)
+        d_late_go = sched_late.reconcile_task("job_late_close")
+        self.assertEqual((d_late_go.decision, d_late_go.worker, d_late_go.attempt), ("handed_off", w2, 2))
+
+        # If w1 also fails at attempt 2, `max_attempts == 2` (counting initial dispatch) stops handoff.
+        k.advance(35_000)
+        k.set_agent(
+            w1,
+            "codex-astra",
+            last_how="failed",
+            last_signal={"wake": "wk_p_fail2", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_exhaust = sched.reconcile_task("job_pref_1")
+        self.assertEqual((d_exhaust.decision, d_exhaust.reason), ("blocked", "handoff_budget_exhausted"))
+
+        # Empty recovery object clears coordinator's own layer cleanly.
+        sched.clear_swarm_preferences()
+        sview, serr = sched.read_strategy()
+        self.assertIsNone(serr)
+        assert sview is not None
+        self.assertEqual(sview.swarm.to_emit_dict(), {})
+        self.assertEqual(sview.effective.to_emit_dict(), {})
+
+    def test_human_overrides_swarm_preferences_by_field_and_wins_on_revision_conflict(self):
+        k, sched = self._build(FIXTURE_A_POOL)
+        w1, w2 = FIXTURE_A_POOL[0]["key"], FIXTURE_A_POOL[1]["key"]
+
+        # 1. Swarm sets defaults.
+        sched.set_swarm_preferences(
+            {"prefer": ["codex-astra", "claude-fable"], "cooldown_ms": 10_000, "max_attempts": 2}
+        )
+        # 2. Human overrides ONLY `prefer` and `max_attempts`; `cooldown_ms` stays inherited from swarm!
+        h1 = k.set_human_recovery("work", {"prefer": ["claude-fable", "codex-astra"], "max_attempts": 3})
+        sv, err = sched.read_strategy()
+        self.assertIsNone(err)
+        assert sv is not None
+        self.assertEqual(sv.effective.prefer, ("claude-fable", "codex-astra"))
+        self.assertEqual(sv.effective.max_attempts, 3)
+        self.assertEqual(sv.effective.cooldown_ms, 10_000)
+
+        # 3. Swarm writes NEW defaults later -> human's overridden fields STILL win, un-overridden field updates!
+        sched.set_swarm_preferences(
+            {"prefer": ["codex-astra"], "cooldown_ms": 15_000, "max_attempts": 1}
+        )
+        sv2, _ = sched.read_strategy()
+        assert sv2 is not None
+        self.assertEqual(sv2.effective.prefer, ("claude-fable", "codex-astra"))
+        self.assertEqual(sv2.effective.max_attempts, 3)
+        self.assertEqual(sv2.effective.cooldown_ms, 15_000)
+
+        # Dispatch follows human `prefer` (claude-fable = w2).
+        d0 = sched.dispatch_initial("job_human", _make_body())
+        self.assertEqual((d0.decision, d0.worker), ("dispatched", w2))
+
+        # 4. Human pauses space via `/recovery work pause`: blocks new dispatches AND handoffs,
+        #    while allowing already-assigned `job_human` to finish!
+        h_pause = k.edit_human_recovery("work", paused=True)
+        d_new_paused = sched.dispatch_initial("job_while_paused", _make_body())
+        self.assertEqual((d_new_paused.decision, d_new_paused.reason), ("blocked", "recovery_paused"))
+
+        # Even if w2 fails with confirmed provider_unavailable, `paused: true` blocks handoff.
+        k.advance(20_000)
+        k.set_agent(
+            w2,
+            "claude-fable",
+            last_how="failed",
+            last_signal={"wake": "wk_h_fail", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_ho_paused = sched.reconcile_task("job_human")
+        self.assertEqual((d_ho_paused.decision, d_ho_paused.reason), ("blocked", "recovery_paused"))
+
+        # Work already assigned can still complete while paused!
+        k.append_raw(
+            space="work",
+            by=w2,
+            body=json.dumps({"kind": "result", "task": "job_human", "assignment": d0.assignment_id, "outcome": "ok"}),
+        )
+        d_done = sched.reconcile_task("job_human")
+        self.assertEqual(d_done.decision, "completed")
+
+        # 5. Undo on `h_pause` reveals preceding human override `h1` (no longer paused!).
+        k.mark_undone(h_pause)
+        sv3, _ = sched.read_strategy()
+        assert sv3 is not None
+        self.assertIsNone(sv3.effective.paused)
+        self.assertTrue(sv3.revision.endswith(f":{h1}"))
+
+        # 6. Intervening strategy_revision change between query and emit -> scheduler re-reads & obeys!
+        k.set_agent(w2, "claude-fable")  # ready again
+        orig_call = k.call
+        intervened = {"done": False}
+
+        def race_human_pause(tool: str, args: dict[str, Any]) -> Any:
+            if tool == "emit" and "assignment" in args and not intervened["done"]:
+                intervened["done"] = True
+                # Human pauses right before commit!
+                k.edit_human_recovery("work", paused=True)
+            return orig_call(tool, args)
+
+        sched.call = race_human_pause
+        d_race = sched.dispatch_initial("job_race", _make_body())
+        self.assertEqual((d_race.decision, d_race.reason), ("blocked", "recovery_paused"))
+        self.assertEqual(len(k._current_task_chain("work", "job_race")), 0)
+
+        # Clear human overrides -> swarm defaults (`prefer: ["codex-astra"]`) take effect cleanly.
+        sched.call = orig_call
+        k.set_human_recovery("work", {})
+        d_after_clear = sched.dispatch_initial("job_race", _make_body())
+        self.assertEqual((d_after_clear.decision, d_after_clear.worker), ("dispatched", w1))
+
+    def test_preferences_and_human_overrides_persist_across_restart_with_auto_outage_recovery(self):
+        k, sched1 = self._build(FIXTURE_A_POOL)
+        w1, w2 = FIXTURE_A_POOL[0]["key"], FIXTURE_A_POOL[1]["key"]
+
+        # Swarm sets defaults and human overrides worker priority + cooldown.
+        sched1.set_swarm_preferences({"prefer": ["codex-astra", "claude-fable"], "max_attempts": 3, "cooldown_ms": 5_000})
+        k.set_human_recovery("work", {"prefer": ["claude-fable", "codex-astra"], "cooldown_ms": 20_000})
+        rev_before = k.recovery_strategy_view("work")["revision"]
+
+        # Simulate full scheduler restart (brand-new instance, zero in-memory state).
+        sched2 = recovery.RecoveryScheduler(
+            call=k.call,
+            clock=k.clock,
+            space="work",
+            scheduler_key=k.scheduler_key,
+            pool=FIXTURE_A_POOL,
+            budget={"remaining": 200_000, "min_required": 50_000},
+            verifier_keys=["verifier_pub"],
+            owner_keys=["owner_pub"],
+        )
+        sv, err = sched2.read_strategy()
+        self.assertIsNone(err)
+        assert sv is not None
+        self.assertEqual(sv.revision, rev_before)
+        self.assertEqual(sv.effective.prefer, ("claude-fable", "codex-astra"))
+        self.assertEqual(sv.effective.cooldown_ms, 20_000)
+        self.assertEqual(sv.effective.max_attempts, 3)
+
+        # Dispatch after restart uses persisted human override (`claude-fable` = w2).
+        d0 = sched2.dispatch_initial("job_persist", _make_body())
+        self.assertEqual((d0.decision, d0.worker, d0.attempt), ("dispatched", w2, 1))
+
+        # Operational outage on w2 at +1s -> waits for 20s cooldown, then restarts AGAIN and auto-recovers!
+        k.advance(1_000)
+        k.set_agent(
+            w2,
+            "claude-fable",
+            last_how="failed",
+            last_signal={"wake": "wk_outage", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_wait = sched2.reconcile_task("job_persist")
+        self.assertEqual((d_wait.decision, d_wait.reason), ("waiting_cooldown", "recovery_cooldown_pending"))
+
+        # Advance 21s + fresh third scheduler instance -> automatic cross-provider handoff to w1!
+        k.advance(21_000)
+        sched3 = recovery.RecoveryScheduler(
+            call=k.call,
+            clock=k.clock,
+            space="work",
+            scheduler_key=k.scheduler_key,
+            pool=FIXTURE_A_POOL,
+            budget={"remaining": 200_000, "min_required": 50_000},
+            verifier_keys=["verifier_pub"],
+            owner_keys=["owner_pub"],
+        )
+        d_ho = sched3.reconcile_task("job_persist")
+        self.assertEqual((d_ho.decision, d_ho.worker, d_ho.attempt), ("handed_off", w1, 2))
+        self.assertEqual(d_ho.failed_wake, "wk_outage")
+        self.assertEqual(d_ho.strategy_revision, rev_before)
+
+        # Backup completes with fenced result -> completed!
+        k.append_raw(
+            space="work",
+            by=w1,
+            body=json.dumps({"kind": "result", "task": "job_persist", "assignment": d_ho.assignment_id, "outcome": "recovered"}),
+        )
+        d_done = sched3.reconcile_task("job_persist")
+        self.assertEqual(d_done.decision, "completed")
+
+    def test_non_overridable_kernel_and_scheduler_invariants_under_recovery_preferences(self):
+        # 1. Coordinator subscription helper matches exact person-origin repeating filter.
+        csub = recovery.coordinator_recovery_subscription("work")
+        self.assertEqual(
+            csub,
+            {"repeat": True, "filter": {"in": ["work"], "tags": ["ekip-recovery-v1"], "origin": "person"}},
+        )
+
+        # 2. Unknown fields / invalid values in recovery strategy are strictly rejected.
+        for bad in (
+            {"bypass_permissions": True},
+            {"skip_verification": True},
+            {"max_attempts": 0},
+            {"target_parallelism": 0},
+            {"prefer": ["dup", "dup"]},
+            {"prefer": ["bad body!"]},
+            {"prefer": [f"body_{i:02d}" for i in range(25)]},  # exceeds 128-byte tag limit
+        ):
+            with self.assertRaises(ValueError):
+                recovery.validate_recovery_strategy(bad)
+
+        # 3. Unrelated writer / outside-origin ekip-recovery-v1 events are ignored by kernel strategy query.
+        k, _ = self._build(FIXTURE_A_POOL)
+        sched = recovery.RecoveryScheduler(
+            call=k.call,
+            clock=k.clock,
+            space="work",
+            scheduler_key=k.scheduler_key,
+            pool=FIXTURE_A_POOL,
+            budget={"remaining": 200_000, "min_required": 50_000},
+            verifier_keys=["verifier_pub"],
+            owner_keys=["owner_pub"],
+            max_parallelism=1,
+            max_attempts_ceiling=2,
+            task_limits={"job_strict": {"max_attempts": 1}},
+        )
+        k.append_raw(
+            space="work",
+            by="rogue_worker",
+            body='{"paused":true}',
+            tags=[recovery.RECOVERY_TAG, "recovery:paused=true"],
+            origin="internal",
+        )
+        k.append_raw(
+            space="work",
+            by="outside_adapter",
+            body='{"paused":true}',
+            tags=[recovery.RECOVERY_TAG, "recovery:paused=true"],
+            origin="outside",
+        )
+        sv, _ = sched.read_strategy()
+        assert sv is not None
+        self.assertEqual(sv.effective.to_emit_dict(), {})
+
+        # 4. Aggressive human/swarm settings NEVER expand pool, max_parallelism, max_attempts_ceiling,
+        #    per-task stricter limits, budget, permissions, verification, or review stops!
+        k.set_human_recovery(
+            "work",
+            {
+                "paused": False,
+                "prefer": ["unapproved-body", "claude-fable", "codex-astra"],
+                "max_attempts": 10,
+                "target_parallelism": 10,
+            },
+        )
+        w1, w2 = FIXTURE_A_POOL[0]["key"], FIXTURE_A_POOL[1]["key"]
+
+        # Unapproved body ignored -> picks approved claude-fable (w2).
+        d0 = sched.dispatch_initial("job_strict", _make_body())
+        self.assertEqual((d0.decision, d0.worker), ("dispatched", w2))
+
+        # target_parallelism=10 NEVER expands stricter max_parallelism=1!
+        d_par = sched.dispatch_initial("job_second", _make_body())
+        self.assertEqual((d_par.decision, d_par.reason), ("blocked", "target_parallelism_reached"))
+
+        # Explicit policy_refusal stays non-overridable even with human paused=False & max_attempts=10!
+        k.advance(1_000)
+        k.set_agent(
+            w2,
+            "claude-fable",
+            last_how="ended",
+            last_signal={"wake": "wk_ref", "reason": "policy_refusal", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_ref = sched.reconcile_task("job_strict")
+        self.assertEqual((d_ref.decision, d_ref.reason), ("blocked", "policy_refusal"))
+
+        # Even on confirmed provider_unavailable, per-task stricter max_attempts=1 stays non-overridable!
+        k.set_agent(
+            w2,
+            "claude-fable",
+            last_how="failed",
+            last_signal={"wake": "wk_strict", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_lim = sched.reconcile_task("job_strict")
+        self.assertEqual((d_lim.decision, d_lim.reason), ("blocked", "handoff_budget_exhausted"))
+
+        # Verification / partial-claim protection stays non-overridable under active human preferences!
+        k2, sched2 = self._build(FIXTURE_A_POOL, verifier_keys=["verifier_pub"])
+        k2.set_human_recovery("work", {"paused": False, "max_attempts": 5, "prefer": ["codex-astra", "claude-fable"]})
+        d_pc0 = sched2.dispatch_initial("job_pc", _make_body())
+        k2.append_raw(
+            space="work",
+            by=w1,
+            body=json.dumps({"kind": "claim", "task": "job_pc", "assignment": d_pc0.assignment_id, "claim": "c_open"}),
+        )
+        k2.advance(1_000)
+        k2.set_agent(
+            w1,
+            "codex-astra",
+            last_how="failed",
+            last_signal={"wake": "wk_pc_fail", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_pc1 = sched2.reconcile_task("job_pc")
+        self.assertEqual((d_pc1.decision, d_pc1.reason), ("draining_partial_claims", "partial_claims_in_flight"))
+
+        # Budget floor stays non-overridable even with human max_attempts=5!
+        k3, sched3 = self._build(FIXTURE_A_POOL, budget_remaining=10_000, min_required=50_000)
+        k3.set_human_recovery("work", {"paused": False, "max_attempts": 5})
+        d_bud = sched3.dispatch_initial("job_low_bud", _make_body())
+        self.assertEqual((d_bud.decision, d_bud.reason), ("blocked", "insufficient_budget"))
 
 
 if __name__ == "__main__":

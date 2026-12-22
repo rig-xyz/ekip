@@ -1,31 +1,40 @@
 # Ekip 0.2.2 Playbook Recovery Scheduler (`recovery.py`)
 
-`examples/playbook/recovery.py` implements the **Contract v1** cross-provider recovery scheduler for opted-in playbook work. It is standard-library-only Python, performs zero free-text parsing, and takes injected `call(tool, args)`, `clock()`, `budget`, and approved `pool` dependencies so it runs deterministically offline in a clean `v0.2.1` checkout before the Rust 0.2.2 kernel branch or the live playbook checkout merges.
+`examples/playbook/recovery.py` is an optional reference implementation and deterministic executor for **Contract v1** cross-provider recovery on opted-in playbook work. It is standard-library-only Python, performs zero free-text parsing, and takes injected `call(tool, args)`, `clock()`, `budget`, and approved `pool` dependencies so it runs deterministically offline in a clean `v0.2.1` checkout before the Rust 0.2.2 kernel branch (`astra/ekip-022-recovery`) or the live playbook checkout merges.
 
-## Contract v1 Guarantees
+## Shared Recovery Preferences (Kernel `ekip-recovery-v1`, No Second Policy Store)
 
-- **Typed kernel evidence only:** Calls `inspect({"scope": "agents"})` and validates `last_signal` (`{wake, reason, source, no_work, retry_at_ms}`), `last_how`, `held`, `stuck_gates`, `needs_review`, `pending_wake`, execution permissions (`sealed`, `writes`, `habitat`), and journal-normalized `spaces` grants conservatively. Unknown or malformed fields fail closed.
-- **Single-writer signed assignment chain:** One trusted `scheduler_key` per plain coordination space (`work`). Queries with `undone: true` and full pagination (500/page) and fails closed on incomplete pagination, stalled cursors, unreadable rows, forks, gaps, mutated bodies, or withdrawn (`undone`) assignment heads with **zero side effects**.
-- **Strict assignment emits:** Initial dispatch and handoff pass **only** `{"space", "body", "assignment"}` to `emit` — no extra options. Immutable JSON body `<= 4096` UTF-8 bytes carrying `revision`, `budget_ceiling`, and `inputs`/`checkpoints` (rejecting secrets/transcript keys). Retries the identical request once on `LostAckError`, re-reads once on `ConflictError`, and **never** falls back to legacy `emit` on `RejectedError`/unsupported.
-- **Dedicated bootstrapped worker pool:** `worker_subscription(space, scheduler_key, worker_key)` produces the exact repeating, cursorless, timerless, countless filter pinned to `["worker-<key>", "ekip-assignment-v1"]`. Target workers must have completed bootstrap (`last_how == "ended"`, `last_signal.reason == "ended"`), have no pending wake, no `needs_review`, no hold/stuck gate, and no concurrent unfinished task in the space.
-- **Pre-dispatch wake comparison:** Records `pre_dispatch_wake` in the HQ decision event when dispatching/handing off. Between dispatch and worker startup, an unchanged wake id waits for evidence (`running`/`waiting_worker_startup`) instead of misclassifying the prior bootstrap wake as `ended_without_result`.
-- **Fresh wake required after cooldown:** A previously failed worker is never targeted again while its `last_signal.reason` is still `provider_unavailable` even after cooldown expires; it requires a fresh successful wake (`ended`/`ended`), or the scheduler selects another freshly bootstrapped approved worker from `pool`, or stops with `no_ready_worker_needs_fresh_wake`.
-- **Fencing & prior verification preservation:** `check_worker_ownership` and `accept_fenced_result` enforce the active assignment id and owner key (and reject earlier results if the latest head was withdrawn). Prior verified claims are preserved across handoffs/restarts; open partial claims drain (`draining_partial_claims`) and forbid handoff.
+Live recovery preferences live in the Ekip 0.2.2 kernel's space-scoped strategy — **no second mandatory policy store, no Python edits, and no node restart required**:
+
+- **Read live preferences before selecting a worker:** `RecoveryScheduler.read_strategy()` calls `query({"recovery": space})` and receives `{revision, swarm, human, effective}` (each a sparse object with optional `paused`, `prefer`, `max_attempts`, `cooldown_ms`, `target_parallelism`). Decisions always use `effective`, where human overrides win by field.
+- **Coordinator (orchestrator) self-steering:** `set_swarm_preferences({...})` calls `emit({"space": space, "recovery": {...}})` to replace the coordinator's own `swarm` defaults; `clear_swarm_preferences()` emits `{}` to clear that layer. Unrelated writers and outside imports are ignored by the kernel.
+- **Human steering at runtime:** A person edits overrides via `/recovery <space> ...` or `ekip recovery --in <space> ...` (`origin: "person"`, tagged `ekip-recovery-v1`). Coordinators subscribe via `coordinator_recovery_subscription(space)` (`{"repeat": True, "filter": {"in": [space], "tags": ["ekip-recovery-v1"], "origin": "person"}}`) to wake on human edits without looping on their own writes.
+- **Optimistic revision fencing:** Both initial dispatch and handoff pass the opaque `revision` in `assignment.strategy_revision` without changing the immutable assignment body. If a person or coordinator changed preferences mid-flight (`"recovery strategy changed; query again"`), the scheduler re-reads `query({"recovery": space})` and the space log and reconsiders cleanly.
+- **Playbook-specific narrowing choices only:** The scheduler may hold stricter local caps (`max_parallelism`, `max_attempts_ceiling`, `min_cooldown_ms`, per-task `task_limits`) and per-task verification/drain logic. `prefer` ranks only approved `pool` bodies (unapproved body names are ignored), `target_parallelism` is a target that never expands limits, `paused` blocks new assignments and handoffs while allowing already-assigned work to finish, `max_attempts` counts the initial dispatch, and `cooldown_ms` enforces a minimum wait after the failed wake closes before handoff.
+
+## Non-Overridable Invariants
+
+Neither swarm preferences nor human recovery overrides can weaken:
+1. **Kernel-enforced ownership:** Single trusted `scheduler_key` chain (`ekip-assignment-v1`), `query(..., undone=True)` fail-closed pagination, withdrawn (`undone`) head refusal with zero side effects, and fenced worker output checks (`check_worker_ownership`, `accept_fenced_result`).
+2. **Permissions & data policy:** Approved worker `pool` allowlist, distinct body/provider requirement, identical `permissions`, `data_policy`, `sealed`/`writes`/`habitat`, and journal-normalized `spaces` grants.
+3. **Budgets:** Remaining budget and immutable `budget_ceiling` floor (`insufficient_budget`).
+4. **Verification requirements:** Preserved verifier receipts across handoffs/restarts, partial-claims draining (`draining_partial_claims`), and `ended` never certifying completion without a fenced `result`.
+5. **Explicit review stops & controls:** `explicit_stop`, `stuck_gates`, `held` (+ `held.retry_at`), `needs_review`, `capped`, `policy_refusal`, `authentication_required`, `rate_limited` (+ `retry_at_ms`), ambiguous silence/timeout, `source != "provider"`, `last_how != "failed"`, and `no_work != True`.
 
 ## Reconciliation Precedence (`reconcile_task`)
 
-Hold, stop, and review controls strictly precede every retry, timeout, and degradation path — at `1s`, `61s`, `121s`, and after scheduler restart:
+Hold, stop, and review controls strictly precede every retry, timeout, degradation, and preference path — at `1s`, `61s`, `121s`, and after restart:
 
 | Priority | Condition | Decision / Reason | Side effects |
 | --- | --- | --- | --- |
-| 0 | Incomplete pagination / unreadable row / ambiguous or withdrawn (`undone`) chain | `blocked` / `incomplete_or_unreadable_history` or `ambiguous_ownership` | **None** (0 emits, 0 timers) |
+| 0 | Incomplete pagination / unreadable row / unreadable strategy / ambiguous or withdrawn (`undone`) chain | `blocked` / `incomplete_or_unreadable_history`, `recovery_strategy_unavailable`, or `ambiguous_ownership` | **None** (0 emits, 0 timers) |
 | 1 | Explicit `stop`/`hold`/`pause`/`review_required` from owner or scheduler | `blocked` / `explicit_stop_or_hold` | Deduplicated HQ emit only |
-| 2 | Fenced `result` from current owner & 0 open partial claims | `completed` / `fenced_result_accepted` | Deduplicated HQ emit only |
+| 2 | Fenced `result` from current owner & 0 open partial claims (even while `paused: true`) | `completed` / `fenced_result_accepted` | Deduplicated HQ emit only |
 | 3 | `stuck_gates`, `held`, `needs_review`, `capped`, `policy_refusal`, `authentication_required`, `rate_limited` | `blocked` or `waiting_hold` / `waiting_rate_limit` (honoring `held.retry_at` / `retry_at_ms`) | At most 1 timer when future retry timestamp exists; never hands off |
 | 4 | Partial work or open partial claims on current assignment | `draining_partial_claims` or `blocked` (`partial_work_present`) | Never hands off |
 | 5 | Missing/malformed `inspect`, unchanged `pre_dispatch_wake`, or `open` session | `running` (until `search_timeout_ms`), then `blocked` (`ambiguous_silence_or_timeout`) | At most 1 timer while `< deadline`; silence/timeout never hands off |
 | 6 | Non-`provider_unavailable` close (`ended`, `failed`, `lost`, `unknown`) | `blocked` (`ended_without_result` or signal reason) | Never hands off |
-| 7 | Confirmed `provider_unavailable` **and** `source == "provider"` **and** `last_how == "failed"` **and** `no_work is True` **and** unused `wake` **and** `retry_at_ms` elapsed **and** within `max_attempts` & remaining budget **and** ready approved distinct body/provider with identical `permissions`, `data_policy`, `sealed`/`writes`/`habitat`, and journal-normalized grants | `handed_off` / `provider_unavailable_handoff` (or `waiting_retry_window` / `waiting_cooldown` / `blocked`) | Exact Contract v1 `emit` + 1 timer + deduplicated HQ emit |
+| 7 | Confirmed `provider_unavailable` (`source == "provider"`, `last_how == "failed"`, `no_work is True`, unused `wake`, elapsed `retry_at_ms`) → check `effective.paused`, effective `max_attempts` (counting initial dispatch), remaining budget, `effective.cooldown_ms` wait after close, then select highest-ranked ready (`ended`/`ended`) approved distinct body by `effective.prefer` with equal permissions/grants | `handed_off` / `provider_unavailable_handoff` (or `waiting_retry_window` / `waiting_cooldown` / `blocked`) | Exact Contract v1 `emit` with `strategy_revision` + 1 timer + deduplicated HQ emit |
 
 ## Exact Integration Hooks for `grid.py` and `pulse.py`
 
@@ -35,7 +44,8 @@ In the live `examples/playbook` checkout (`~/code/personal/ekip-rel/examples/pla
 
 `grid.py::wake(opening)` already receives the script-agent opening payload (`opening["mcp"]`, `opening["agent"]["key"]`, and space bindings) and constructs `call = _mcp_caller(opening["mcp"])`.
 
-Add an opt-in recovery pass right after `reduce_grid` / `deal` (or in a dedicated script agent sharing the trusted `scheduler_key` on `work`):
+1. Register `recovery.coordinator_recovery_subscription("work")` on the coordinator so human `/recovery` edits wake it immediately.
+2. Reconcile opted-in tasks right after `reduce_grid` / `deal` (or in a dedicated script coordinator holding the trusted `scheduler_key` on `work`):
 
 ```python
 import time
@@ -56,6 +66,9 @@ def _reconcile_opted_in_tasks(opening: dict, call) -> list[recovery.RecoveryDeci
         owner_keys=cfg.get("owner_keys", ()),
         hq_space=cfg.get("hq_space", "work"),
         max_attempts=cfg.get("max_attempts"),
+        max_attempts_ceiling=cfg.get("max_attempts_ceiling"),
+        max_parallelism=cfg.get("max_parallelism"),
+        task_limits=cfg.get("task_limits"),
     )
     decisions = []
     for item in cfg.get("tasks", ()):
@@ -68,12 +81,12 @@ def _reconcile_opted_in_tasks(opening: dict, call) -> list[recovery.RecoveryDeci
     return decisions
 ```
 
-**Worker bootstrap wiring:** Each dedicated pool worker in the starter registers `recovery.worker_subscription("work", scheduler_key, my_key)` during bootstrap and exits cleanly (`last_how == "ended"`, `last_signal.reason == "ended"`). Before acting on a wake, a worker calls `recovery.check_worker_ownership(...)`; before accepting a result, the lead/verifier calls `recovery.accept_fenced_result(...)`.
+**Worker bootstrap wiring:** Each dedicated pool worker registers `recovery.worker_subscription("work", scheduler_key, my_key)` during bootstrap and exits cleanly (`last_how == "ended"`, `last_signal.reason == "ended"`). Before acting on a wake, a worker calls `recovery.check_worker_ownership(...)`; before accepting a result, the lead/verifier calls `recovery.accept_fenced_result(...)`. If a separate model proposes new defaults to a script coordinator, the script verifies the author and writes accepted defaults under its own signing key via `sched.set_swarm_preferences(...)`.
 
 ### 2. `pulse.py` (`collect()` line 102, `project()` line 360, `signal()` lines 473–505)
 
-1. **`collect(events, repo)` / `project(repo, events, now)`:** Capture latest scheduler-authored events tagged `ekip-recovery-decision-v1` (filtered to `ev["by"] == scheduler_key`) into a `recovery` map keyed by `task`, and expose `board["recovery"]` in `quality.json` / `grid.json` so HQ renders readable decisions (`dispatched`, `handed_off`, `waiting_hold`, `waiting_rate_limit`, `waiting_retry_window`, `waiting_cooldown`, `draining_partial_claims`, `blocked`, `completed`) alongside `preserved_verifications` and `open_partial_claims`.
-2. **`signal(board, ctx, now)` (around lines 495–505):** Before emitting `reason="recover"` after 180 s of inactivity, check whether any opted-in task in `board["recovery"]` is in a hold/stop/review state (`decision in {"blocked", "waiting_hold", "waiting_rate_limit", "waiting_retry_window", "waiting_cooldown", "draining_partial_claims"}`). When true, suppress `reason="recover"` so Pulse does not nudge the lead to route around a kernel hold, gate, refusal, cap, or partial-claim drain.
+1. **`collect(events, repo)` / `project(repo, events, now)`:** Project latest scheduler-authored `ekip-recovery-decision-v1` events (including `strategy_revision`, `preserved_verifications`, `open_partial_claims`) into `board["recovery"]` for HQ.
+2. **`signal(board, ctx, now)` (around lines 495–505):** Suppress `reason="recover"` whenever any opted-in task in `board["recovery"]` is in `{"blocked", "waiting_hold", "waiting_rate_limit", "waiting_retry_window", "waiting_cooldown", "draining_partial_claims"}` so Pulse never nudges the lead around a pause, hold, gate, refusal, cap, cooldown, or partial-claim drain.
 
 ## Offline Tests & What Is Mocked
 
@@ -83,16 +96,15 @@ Run offline in any clean checkout (stdlib only, no live node or model calls):
 python3 -IB -m unittest discover -s examples/playbook -p 'test_recovery.py' -v
 ```
 
-`MockEkip022Kernel` in `examples/playbook/test_recovery.py` mocks the Ekip 0.2.2 MCP surface (`inspect`, `query`, `emit`, `subscribe`) against Astra's kernel rules (`assignment.rs`, `recovery.rs`, `node.rs`, `tools.rs`):
-- Strict `emit` key enforcement (`{"space", "body", "assignment"}` only), kernel tag generation (`ekip-assignment-v1`, `task-*`, `worker-*`, `attempt-*`, `after-*`, `failure-*`), idempotent retry on lost acknowledgement, and conflict/rejection error injection.
-- Target worker readiness (`last_how == "ended"`, `last_signal.reason == "ended"`, no hold/gate/`needs_review`/`pending_wake`), transfer causal check (`last_how == "failed"`, `source == "provider"`, `no_work is True`, elapsed `retry_at_ms`, distinct body, matching `sealed`/`writes`/`habitat`, and journal-normalized `spaces` grants).
-- Paginated `query` with `undone: true` (marking withdrawn heads with `{"by", "id"}`), plus fault injection for stalled cursors, page-limit truncation, and corrupted rows.
-- Two distinct adapter fixtures (`FIXTURE_A_POOL`: OpenAI/Anthropic `rw-worktree`; `FIXTURE_B_POOL`: Google/Local `ro-verify`).
+`MockEkip022Kernel` in `examples/playbook/test_recovery.py` mocks Astra's 0.2.2 MCP surface (`inspect`, `query`, `emit`, `subscribe`) against `assignment.rs`, `strategy.rs`, `recovery.rs`, `node.rs`, and `tools.rs`:
+- Kernel `query({"recovery": space})` and `emit({"space", "recovery"})` (`ekip-recovery-v1` signed tag layers, `origin: "person"` vs coordinator `internal` separation, field-level human override precedence, undo revealing prior settings, idempotent writes, 128-byte tag bound, and ignoring unrelated/outside writers).
+- Kernel `emit({"space", "body", "assignment"})` with `strategy_revision` conflict enforcement (`"recovery strategy changed; query again"`), `paused`, `max_attempts`, `cooldown_ms` after `closed_at`, target readiness, causal/grants/execution-permission transfer checks, withdrawn-head rejection, and idempotent lost-ack retry.
+- Paginated `query(..., undone=True)` with fault injection for stalled cursors, page-limit truncation, and corrupted rows across two distinct adapter fixtures (`FIXTURE_A_POOL` and `FIXTURE_B_POOL`).
 
 ## Remaining Integration Work (Post-Merge)
 
-1. **Wire into live `examples/playbook` (`grid.py`, `pulse.py`, starter manifest):** Hook `_reconcile_opted_in_tasks` into `grid.py::wake`, surface `ekip-recovery-decision-v1` and suppress `reason="recover"` in `pulse.py`, and declare dedicated pool workers + `worker_subscription(...)` bootstrap in the playbook starter.
-2. **Live budget provider:** Implement `_read_remaining_budget(call, cfg)` against the 0.2.2 kernel's `inspect(scope="budget")` / run-ceiling state so `remaining` reflects real metered token headroom rather than an injected dict.
-3. **End-to-end live-node rehearsal (no paid models):** Run `RecoveryScheduler` as the real script scheduler inside an offline Ekip 0.2.2 node test (similar to `ekip/tests/step4_node.rs::two_provider_handoff_through_real_proxy_and_mcp` with stand-in providers and fake ACP) to verify live MCP error strings, `inspect(scope="agents")` serialization, `query(..., undone=True)` pagination, and timer wakeups end-to-end.
-4. **Fresh-wake recovery trigger policy:** Decide at the playbook/operator layer how a cooled-down previously failed worker receives its fresh health/bootstrap wake (person-triggered vs. scheduled health ping) before becoming eligible again.
-5. **Single-task vs. multi-task timer coalescing:** When `grid.py` reconciles multiple opted-in tasks in one wake, coalesce their `timer_ms` values into a single `subscribe({"timer": min(...)})` call at the wrapper level (or disable per-task timer arming inside the loop and arm the minimum once).
+1. **Wire into live `examples/playbook` (`grid.py`, `pulse.py`, starter manifest):** Hook `_reconcile_opted_in_tasks` and `coordinator_recovery_subscription` into `grid.py::wake`, surface `ekip-recovery-decision-v1` and suppress `reason="recover"` in `pulse.py`, and declare dedicated pool workers + `worker_subscription(...)` bootstrap in the starter.
+2. **Live budget provider:** Connect the injected `budget` callback to the 0.2.2 kernel's live metered remaining budget / run ceiling.
+3. **End-to-end live-node rehearsal (no paid models):** Run `RecoveryScheduler` as the real script coordinator inside an offline Ekip 0.2.2 node test (alongside `ekip/tests/step4_node.rs` with stand-in providers and fake ACP) to verify live `query({"recovery": ...})`, `emit({"space", "recovery"})`, `strategy_revision` conflicts, and timer wakes end-to-end.
+4. **Optional kernel polish (`closed_at_ms` on `inspect`):** `node.rs` does not currently include `closed_at_ms` in `inspect(scope="agents")`. `recovery.py` handles this cleanly via `cur.at_ms + cooldown_ms` pre-check plus catching `"recovery cooldown has not elapsed"` into `waiting_cooldown`, and will use exact `closed_at_ms` automatically if the kernel exposes it later.
+5. **Post-cooldown fresh-wake & multi-task timer coalescing:** Decide how cooled-down failed workers get their fresh successful wake before re-entering the ready pool, and coalesce `timer_ms` across multiple opted-in tasks into one `subscribe({"timer": min(...)})` call in `grid.py`.
