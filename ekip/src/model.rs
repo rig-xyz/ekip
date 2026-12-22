@@ -367,12 +367,25 @@ fn call(shared: &Shared, mut client: TcpStream, id: u64) {
     let priced = model.as_deref().and_then(|m| ask.prices.of(m));
     let price: Price = priced.unwrap_or_else(|| ask.prices.most());
     let held = meter::worst(&price, asked.body.len() as u64, output, meter::refers_elsewhere(&json));
-    if !ask.ledger.reserve(&ask.session, held) {
-        shared.counts.add("refused", 1);
-        journal(shared);
-        return answer(&mut client, 400, "the day's spending ceiling is reached: this call is not sent. A person can raise the ceiling.");
+    // Reserved and entered as in flight under one lock, after a look at `closing`: `finish`
+    // sets `closing` before it takes this lock to charge what is held, so a call is either
+    // charged by it or turned away here, and none is sent after the session has ended.
+    {
+        let mut flying = shared.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.closing.load(Ordering::SeqCst) {
+            drop(flying);
+            shared.counts.add("refused", 1);
+            journal(shared);
+            return answer(&mut client, 503, "the session is over: this call is not sent");
+        }
+        if !ask.ledger.reserve(&ask.session, held) {
+            drop(flying);
+            shared.counts.add("refused", 1);
+            journal(shared);
+            return answer(&mut client, 400, "the day's spending ceiling is reached: this call is not sent. A person can raise the ceiling.");
+        }
+        flying.insert(id, held);
     }
-    shared.inflight.lock().unwrap_or_else(|p| p.into_inner()).insert(id, held);
     shared.counts.add("calls", 1);
     if priced.is_none() {
         shared.counts.add("unpriced", 1);
