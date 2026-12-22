@@ -15,6 +15,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ### Added
 
+- Any starter can [steer recovery live](docs/recovery.md#steer-a-running-swarm). Coordinators keep their own defaults across restarts. A person's `/recovery` overrides win field by field. New assignments check pauses, attempt limits and cooldowns before committing.
 - [Worker recovery](docs/recovery.md) exposes structured wake outcomes in inspect and Pulse. A scheduler can hand off an unused assignment after a confirmed upstream outage, preserving the checkpoint and rejecting duplicate or stale transfers. Explicit refusals stop reassignment.
 
 ### Security

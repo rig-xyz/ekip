@@ -159,3 +159,50 @@ fn ekip_spawn_says_when_the_agent_cannot_answer_or_hear_its_spawner() {
     assert!(out.status.success());
     assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn recovery_command_can_pause_inspect_and_release_a_space() {
+    let b = Bench::new("recovery-policy");
+    b.ok(&["init", "--as", "ada"]);
+    b.ok(&["space", "board", "--as", "ada"]);
+    let cmd = ["recovery", "--in", "board", "--as", "ada"];
+    b.ok(&[&cmd[..], &["--set", r#"{"paused":true}"#]].concat());
+    let read = || serde_json::from_str::<Value>(b.ok(&cmd).trim()).unwrap();
+    assert_eq!(read()["human"]["paused"], true);
+    assert_ne!(b.run(&[&cmd[..], &["--set", r#"{"cooldown_ms":-1}"#]].concat()).0, 0);
+    assert_eq!(read()["effective"]["paused"], true);
+    b.ok(&[&cmd[..], &["--clear"]].concat());
+    assert_eq!(read()["human"], serde_json::json!({}));
+}
+
+#[test]
+fn live_recovery_steering_reaches_a_standalone_coordinator_over_mcp() {
+    struct Serving(Child);
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let b = Bench::new("recovery-live");
+    b.ok(&["init", "--as", "ada"]);
+    b.ok(&["space", "board", "--as", "ada"]);
+    b.ok(&["body", "planner", scripted(), "recovery-coordinator"]);
+    let node = Serving(b.serve());
+    b.ok(&["spawn", "--seed", "plan", "--body", "planner", "--name", "lead", "--grant", "read:board", "--grant", "write:board", "--as", "ada"]);
+    until("the coordinator's defaults", || b.count("saw-defaults") == 1 && b.status("sessions open") == "0");
+    let cmd = ["recovery", "--in", "board", "--as", "ada"];
+    let inspect = || serde_json::from_str::<Value>(b.ok(&[&cmd[..], &["--for","lead"]].concat()).trim()).unwrap();
+    let pause = [&cmd[..], &["--set", r#"{"paused":true,"prefer":["second"]}"#]].concat();
+    assert_eq!(b.ok(&pause), b.ok(&pause));
+    until("a single pause wake", || b.count("saw-pause") == 1 && b.status("sessions open") == "0");
+    let before = inspect();
+    assert_eq!(before["effective"],serde_json::json!({"paused":true,"prefer":["second"],"max_attempts":2}));
+    drop(node);
+    let _again = Serving(b.serve());
+    assert_eq!(before, inspect());
+    b.ok(&[&cmd[..], &["--clear"]].concat());
+    until("the coordinator's own choices again", || b.count("saw-defaults") == 2 && b.status("sessions open") == "0");
+    assert_eq!(inspect()["effective"], serde_json::json!({"prefer":["local"],"max_attempts":2}));
+    assert_eq!(b.status("sessions"), "3");
+}

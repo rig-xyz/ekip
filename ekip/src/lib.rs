@@ -32,6 +32,7 @@ pub mod seal;
 pub mod serve;
 pub mod share;
 pub mod store;
+pub mod strategy;
 pub mod surface;
 pub mod tools;
 pub mod usage;

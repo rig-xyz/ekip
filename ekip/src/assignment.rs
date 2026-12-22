@@ -16,6 +16,7 @@ pub(crate) struct Assignment {
     worker: String,
     previous: Option<String>,
     failed_wake: Option<String>,
+    strategy_revision: Option<String>,
 }
 
 fn tag<'a>(event: &'a Event, prefix: &str) -> Option<&'a str> {
@@ -72,7 +73,7 @@ impl Kernel {
         Ok(())
     }
 
-    fn allowed_transfer(&self, from: &str, to: &str, previous: &str, wake: &str) -> Result<()> {
+    fn allowed_transfer(&self, from: &str, to: &str, previous: &str, wake: &str, cooldown_ms: u64) -> Result<()> {
         let Some(old) = self.agent_of(from)? else {
             return bad("missing prior worker");
         };
@@ -88,6 +89,9 @@ impl Kernel {
         };
         if sat.wake != wake {
             return bad("stale failed wake");
+        }
+        if cooldown_ms > 0 && sat.closed_at.is_none_or(|at| at.saturating_add(cooldown_ms) > (self.clock)()) {
+            return bad("recovery cooldown has not elapsed");
         }
         let signal = self.session_signal(sat, from)?;
         if !signal.no_work
@@ -141,13 +145,7 @@ impl Session<'_> {
         let owner = self.id();
         let task = format!("task-{}", a.task);
         k.tx(|| {
-            if !k.can_read(&owner, space)?
-                || k.outbox_kinds_of(space)?.is_some()
-                || k.conn
-                    .query_row("SELECT EXISTS(SELECT 1 FROM gates WHERE space=?1)", [space], |row| row.get::<_, bool>(0))?
-            {
-                return bad("assignment requires a readable plain space");
-            }
+            self.plain_coordination_space(space)?;
             let head = k.assignment_head(space, &owner, &task)?;
             let mut tags = vec![MARK.to_string(), task, format!("worker-{}", a.worker)];
             let attempt = match (&head, a.previous.as_deref(), a.failed_wake.as_deref()) {
@@ -161,11 +159,6 @@ impl Session<'_> {
                     return Ok(e.clone())
                 }
                 (Some(e), Some(prev), Some(wake)) if e.id == prev && e.body == Body::Text(body.clone()) => {
-                    let Some(old) = tag(e, "worker-") else {
-                        return bad("invalid assignment head");
-                    };
-                    k.dedicated(old, &owner, space)?;
-                    k.allowed_transfer(old, &a.worker, prev, wake)?;
                     tags.extend([format!("after-{prev}"), format!("failure-{wake}")]);
                     let Some(n) = tag(e, "attempt-").and_then(|s| s.parse::<u64>().ok()).and_then(|n| n.checked_add(1)) else {
                         return bad("invalid attempt");
@@ -174,6 +167,26 @@ impl Session<'_> {
                 }
                 _ => return bad("assignment conflict; read the current owner"),
             };
+            // A retry of an acknowledged write returned above. Only a new
+            // decision must obey the policy in force at commit time.
+            let view = self.recovery_strategy(space, &owner)?;
+            let strategy = view.effective;
+            if strategy.paused == Some(true) {
+                return bad("recovery assignments paused");
+            }
+            if a.strategy_revision.is_some_and(|s| s != view.revision) {
+                return bad("recovery strategy changed; query again");
+            }
+            if strategy.max_attempts.is_some_and(|n| attempt > u64::from(n)) {
+                return bad("recovery attempt limit reached");
+            }
+            if let (Some(e), Some(wake)) = (&head, a.failed_wake.as_deref()) {
+                let Some(old) = tag(e, "worker-") else {
+                    return bad("invalid assignment head");
+                };
+                k.dedicated(old, &owner, space)?;
+                k.allowed_transfer(old, &a.worker, &e.id, wake, strategy.cooldown_ms.unwrap_or_default())?;
+            }
             tags.push(format!("attempt-{attempt}"));
             k.dedicated(&a.worker, &owner, space)?;
             let Some(target) = k.agent_of(&a.worker)? else {

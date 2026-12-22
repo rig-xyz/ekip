@@ -109,6 +109,9 @@ In the terminal composer in `#main`, type `/config` to see the daily budget, har
 | --- | --- |
 | `/budget` | Show the daily limit and the amount charged for closed sessions, including estimates. |
 | `/budget 15M` | Set a new daily limit immediately. Usage already charged still counts. |
+| `/recovery work` | Show human recovery overrides in the `work` space. Type `/recovery` for options. |
+| `/recovery work pause` | Pause new managed assignments and handoffs. Existing work can finish. |
+| `/recovery work resume` | Release your pause and leave other preferences intact. |
 | `/model claude sonnet` | Request Sonnet as the default for the `claude` body. The `orchestrator` has its own defaults. |
 | `/effort codex high` | Request high reasoning effort for the `codex` body. Other choices are `low`, `medium` and `max`. |
 
@@ -132,6 +135,8 @@ limit use `ekip ceiling` and proxy-metered bodies. A ceiling prevents unmetered
 bodies from running. Per-body token caps stay unchanged.
 
 Model and effort changes use the starter's live configuration adapter. The cockpit confirms when the setting is saved. The harness checks support at session start. Running sessions keep their model and explicit per-agent overrides still win.
+
+Any starter using [worker recovery](docs/recovery.md) can choose its own worker preferences and change them during a run. Use the actual coordination space in place of `work`. Overrides apply to that space's managed assignments. Ordinary spawns, timers and existing sessions continue independently.
 
 With the built-in starter you can also ask in ordinary language, for example “Set the daily budget to 15M and use high effort for Codex workers.” The agent submits a configuration request. The default open starter applies it directly. A sealed starter asks for approval.
 

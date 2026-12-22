@@ -301,3 +301,101 @@ fn missing_counters_or_an_unrelated_wake_are_not_transfer_evidence() {
         assert!(!w.call(&shot, "emit", req).ok);
     }
 }
+
+fn steer(w: &World, settings: Value) -> String {
+    w.ada().set_recovery(&w.board, &serde_json::from_value(settings).unwrap()).unwrap().id
+}
+
+#[test]
+fn live_steering_survives_rebuild_and_overrides_only_the_requested_fields() {
+    let (mut w, owner, _, _, shot, mut request) = start();
+    let read = json!({"recovery":"board"});
+    let set = json!({"space":"board","recovery":{"max_attempts":2, "prefer":["backup"], "target_parallelism":3}});
+    let defaults = w.ok(&shot, "emit", set.clone());
+    assert_eq!(defaults, w.ok(&shot, "emit", set));
+    let before = w.ok(&shot, "query", read.clone());
+    request["assignment"]["strategy_revision"] = before["revision"].clone();
+    let pause = steer(&w, json!({"paused":true,"prefer":["stand-in"]}));
+    // A coordinator can keep updating its own layer during a human pause.
+    w.ok(&shot, "emit", json!({"space":"board","recovery":{"paused":false,"prefer":["backup"],"target_parallelism":2}}));
+    let paused = w.ok(&shot, "query", read.clone());
+    assert_eq!(paused["effective"], json!({"paused":true,"prefer":["stand-in"],"target_parallelism":2}));
+    assert!(!w.call(&shot, "emit", request.clone()).ok);
+    w.node.k.rebuild().unwrap();
+    w = restart(w);
+    w.ada().wake(&owner.key, None, None).unwrap();
+    w.advance(SETTLE);
+    let next = w.last(&owner);
+    assert_eq!(w.ok(&next, "query", read.clone()), paused);
+    let mut legacy = request.clone();
+    legacy["assignment"].as_object_mut().unwrap().remove("strategy_revision");
+    assert!(!w.call(&next, "emit", legacy).ok);
+    w.ada().undo(&pause).unwrap();
+    let current = w.ok(&next, "query", read);
+    assert_eq!(current["effective"], json!({"paused":false,"prefer":["backup"],"target_parallelism":2}));
+    assert!(!w.call(&next, "emit", request.clone()).ok, "old decision after strategy change");
+    request["assignment"]["strategy_revision"] = current["revision"].clone();
+    let id = w.ok(&next, "emit", request.clone());
+    steer(&w, json!({"paused":true}));
+    assert_eq!(w.ok(&next, "emit", request), id, "lost acknowledgement is still safe");
+}
+
+#[test]
+fn a_new_cooldown_or_attempt_limit_applies_before_transfer_even_for_older_callers() {
+    let (mut w, _, a, b, shot, mut request) = start();
+    let first = w.ok(&shot, "emit", request.clone());
+    let wake = fail(&w, &a, first["id"].as_str().unwrap(), "provider_unavailable", false);
+    request["assignment"] = json!({"task":"job_1","worker":b.key,"previous":first["id"],"failed_wake":wake});
+    steer(&w, json!({"max_attempts":1}));
+    assert!(!w.call(&shot, "emit", request.clone()).ok);
+    steer(&w, json!({"cooldown_ms":10_000}));
+    w.advance(9_999);
+    assert!(!w.call(&shot, "emit", request.clone()).ok);
+    w.advance(1);
+    w.ok(&shot, "emit", request);
+}
+
+#[test]
+fn coordinator_defaults_are_private_to_the_writer_for_routing_and_do_not_spill_across_spaces() {
+    let mut w = world("022-isolation");
+    let a = w.spawn("a", "");
+    let b = w.spawn("b", "");
+    w.advance(SETTLE);
+    let (first, second) = (w.last(&a), w.last(&b));
+    w.ok(&first, "emit", json!({"space":"board","recovery":{"max_attempts":1}}));
+    w.ok(&second, "emit", json!({"space":"board","recovery":{"max_attempts":6}}));
+    let read = json!({"recovery":"board"});
+    assert_eq!(w.ok(&first, "query", read.clone())["effective"]["max_attempts"], 1);
+    assert_eq!(w.ok(&second, "query", read.clone())["effective"]["max_attempts"], 6);
+    steer(&w, json!({"max_attempts":2}));
+    for shot in [&first, &second] {
+        assert_eq!(w.ok(shot, "query", read.clone())["effective"]["max_attempts"], 2);
+    }
+    let private = w.ada().create_space("elsewhere", kernel::Rule::Open, None).unwrap();
+    assert!(w.ada().recovery_strategy(&private, &a.key).unwrap().human.max_attempts.is_none());
+    assert!(!w.call(&first, "query", json!({"recovery":private})).ok);
+    for invalid in [json!({"max_attempts":0}),json!({"prefer":["a","a"]}),json!({"paused":null}),json!({"allow_refusal":true})] {
+        assert!(!w.call(&first, "emit", json!({"space":"board","recovery":invalid})).ok);
+    }
+    assert!(!w.call(&first, "emit", json!({"space":"board","body":"{}","tags":["ekip-recovery-v1"]})).ok);
+    assert_eq!(w.ok(&first, "query", read)["effective"]["max_attempts"], 2);
+}
+
+#[test]
+fn a_person_can_wake_a_parked_coordinator_without_a_polling_loop() {
+    let mut w = world("022-steer");
+    let agent = w.spawn("boss", "");
+    w.first_wake(&agent, Some(json!({"repeat":true,"filter":{"in":["board"],"origin":"person","tags":["ekip-recovery-v1"]}})));
+    let id = steer(&w, json!({"prefer":["backup"]}));
+    assert_eq!(id, steer(&w, json!({"prefer":["backup"]})));
+    w.advance(SETTLE);
+    let s = w.last_shot(&agent, 2);
+    assert_eq!(w.ok(&s, "query", json!({"recovery":"board"}))["effective"]["prefer"], json!(["backup"]));
+    w.ok(&s, "emit", json!({"space":"board","recovery":{"target_parallelism":1}}));
+    w.end(&s);
+    w.advance(SETTLE);
+    assert_eq!(w.shots(&agent).len(), 2);
+    steer(&w, json!({}));
+    w.advance(SETTLE);
+    w.last_shot(&agent, 3);
+}

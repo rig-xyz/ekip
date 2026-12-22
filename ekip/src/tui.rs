@@ -5517,6 +5517,22 @@ mod tests {
             app
         };
         let read = enter("/config", None);
+        let board = ada.create_space("work", kernel::Rule::Open, None).unwrap();
+        let overrides = || ada.recovery_strategy(&board, &ada.id()).unwrap().human;
+        enter("/recovery work pause", None);
+        enter("/recovery work attempts 0", Some("ada"));
+        enter("/recovery work pause\n/recovery work clear", Some("ada"));
+        assert_eq!(overrides(), Default::default());
+        enter("/recovery work prefer claude codex", Some("ada"));
+        enter("/recovery work pause", Some("ada"));
+        assert_eq!(overrides().paused, Some(true));
+        enter("/recovery work resume", Some("ada"));
+        assert_eq!(overrides().paused, None);
+        assert_eq!(overrides().prefer.unwrap(), ["claude", "codex"]);
+        let read_back = enter("/recovery work", Some("ada"));
+        assert!(read_back.main_feed.iter().any(|i| i.body.contains("Recovery overrides for work") && i.body.contains("codex")));
+        enter("/recovery work clear", Some("ada"));
+        assert_eq!(overrides(), Default::default());
         assert!(read.main_feed.iter().any(|i| i.body.contains("worker · model before")));
         assert!(read.main_feed.iter().any(|i| i.body.contains("/model <name> <model>")));
         let worker = ada.spawn(Some("runner"), "test", "worker", &[], None).unwrap();

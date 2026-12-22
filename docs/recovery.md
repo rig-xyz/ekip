@@ -2,6 +2,55 @@
 
 A scheduler can use a dedicated worker pool to move an unused assignment after a confirmed upstream outage. A provider refusal always stops that route. A normal session close alone says nothing about whether the task succeeded.
 
+## Steer a running swarm
+
+Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. These examples apply to the build containing this feature.
+
+In the cockpit, enter one command at a time in `#main`. Each edit preserves your other overrides. The edit writes a signed event directly. A subscribed coordinator can then wake to act on it.
+
+| Command | Effect |
+| --- | --- |
+| `/recovery work` | Show the person's overrides. |
+| `/recovery work prefer codex claude` | Ask coordinators to prefer these approved body names in order. |
+| `/recovery work width 2` | Suggest two concurrent workers. The coordinator interprets this target under existing limits. |
+| `/recovery work attempts 3` | Allow at most three assignments per task, counting the original. |
+| `/recovery work cooldown 30000` | Wait at least 30 seconds from the failed wake's close before handoff. Longer provider waits still apply. |
+| `/recovery work pause` | Stop new managed assignments and handoffs. Work already assigned can finish. |
+| `/recovery work resume` | Remove the person's pause override. A coordinator that paused itself stays paused. |
+| `/recovery work clear` | Release all human overrides in this space. |
+
+From a second terminal in the swarm directory, the CLI can read the effective settings for a coordinator, replace the entire human layer, or clear it. Use `--as` if your local identity differs from your username. Without `--for`, the read shows the human layer with no coordinator defaults.
+
+```bash
+ekip recovery --in work --for orchestrator
+ekip recovery --in work --set '{"max_attempts":2,"prefer":["codex","claude"]}'
+ekip recovery --in work --clear
+```
+
+The kernel checks pauses, attempts and the minimum wait in the assignment transaction, even for an older caller. Body order and parallelism are preferences. The coordinator decides how to rank eligible workers, when to wait and what independent work to keep moving. An override grants no access, changes no node cap and cannot turn a refusal or partial work into an eligible outage. Ordinary spawns, messages, timers and work already running are outside the assignment protocol.
+
+## Give any starter a recovery strategy
+
+Use the same signing identity for the coordinator's defaults and its assignments. Only that identity's own defaults count for its decisions. A person steers all coordinators in that space. Each layer stores the latest complete settings from its author class. An omitted human field inherits the current coordinator value. Settings are visible to readers of the space. Store only body names and numbers here.
+
+1. Register one repeating subscription on the coordinator for human settings during bootstrap. The person-only filter avoids polling and prevents a feedback loop when the coordinator changes its own defaults. Keep the dedicated workers on their separate assignment filters.
+
+```json
+{"repeat":true,"filter":{"in":["work"],"tags":["ekip-recovery-v1"],"origin":"person"}}
+```
+
+2. The coordinator chooses defaults and can replace them via `emit` as conditions change. An empty recovery object clears its layer. Writing the same current settings twice returns the same event id. The preference list must fit a single 128-byte tag including its name and JSON encoding.
+
+```json
+{"space":"work","recovery":{"prefer":["codex","claude"],"max_attempts":3,"cooldown_ms":10000,"target_parallelism":2}}
+```
+
+3. Before deciding, call `query` with only `{"recovery":"work"}`. Read `effective`, keeping the opaque `revision`. The response also includes the two contributing objects, `swarm` and `human`. For example, a person's change to `prefer` leaves the coordinator's cooldown in effect. If a separate model proposes defaults to a script coordinator, the script should verify the proposal author and apply the accepted defaults under its own key.
+
+4. Put the returned revision in `assignment.strategy_revision` for initial dispatch and transfer. An intervening change rejects a new decision. Read again and reconsider. Retrying an identical acknowledged assignment still returns its id. Keep the task payload and checkpoint unchanged.
+
+The node uses local event stamps and signed tags. It ignores settings from unrelated writers, unstamped imports and outside adapters. Rebuilding the index restores the same decisions. Undo reveals the preceding settings in that layer. Prefer an explicit clear to wake a coordinator waiting on the settings tag. No policy runs code in the kernel.
+
 ## Read the evidence
 
 Read `inspect` with `{"scope":"agents"}`. Each agent has a nullable `last_signal`. Pulse exposes it on the corresponding `waits` row. It describes the latest local wake only. Keep the wake identifier with the assignment and disregard stale observations.
