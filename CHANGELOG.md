@@ -13,6 +13,24 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Security
+
+- **The model proxy refuses a call whose body it cannot check** (compressed, not a JSON object, or naming a member twice). It used to pass such a call to the provider with the credential on it, past the checks on uncounted work and with too little held against the day's ceiling.
+- **A guest's agents can no longer post to the host.** `ekip join` now sends on only what a person writes in the guest's `#patches`, as `ekip share` already did in the other direction. A patch an agent writes there stays with the guest until a person posts it.
+- A guest can no longer claim an invite with the shared room's own host key.
+- A longer credential no longer leaves its tail in what a session leaves behind when a shorter credential begins the same way.
+- Installing an ACP Registry agent from npm refuses a package that is not pinned to an exact version (a scope with no version, a tag, a range) before anything is installed.
+
+### Fixed
+
+- A model call still being read when its session ends is turned away, and not sent to the provider after the end.
+- An action a person undoes after it was released, but before the adapter ran it, is no longer run outside: the adapter records it as failed.
+- A guest patch bridged into a gated `#patches` space is now checked by the gate. It used to be refused every time, for the tags the bridge put on it. In a gated space the patch therefore no longer carries the guest's name as a tag.
+- A guest is told a patch was admitted when a person admits it after the check refused it.
+- A share room no longer loses a guest patch to a failed write on the host, and no longer delivers a task or patch twice after a pass that failed midway.
+- A worktree left by a node that stopped is cleaned up in a repository with a separate git folder when `safe.bareRepository` is `explicit`.
+- The meter no longer overflows on extreme counts, prices or times. A model with no price is never charged less than a priced one, and an answer whose usage names no count is charged what was held, not nothing.
+
 ## [0.2.1] - 2026-12-21
 
 **A changed limit.** `--max-agents` now counts only agents that can still wake (waiting, running or armed). A swarm may therefore create more agents over time than the number you gave; `--max-sessions` and the daily budget still bound what runs and what is spent. Nothing else needs a change on your side. The node writes format 3 and reads formats 2 and 3.

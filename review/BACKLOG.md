@@ -132,3 +132,11 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 
 - ekip's suite has never passed on Linux, and nothing sealed has run there (ekip itself ran unsealed in the benchmark's Linux containers on 7 and 8 December). In a container on 10 December: clippy clean, 443 tests pass, 22 fail in 11 files (`cli`, `gates`, `gates6c`, `modes_hillclimb`, `review2a`, `step5b_count`, `step6a`, `step6e`, `step6f`, `step6h`, `taint_sealed`), and five more files are macOS only by `cfg`. Most of the 22 are a gate's check, which runs sealed, and sealing is macOS Seatbelt. Not looked into: `review2a` item 7 (stopping a body stops what it started), `step6f` r3 (fetch at a terminal), `step6e` (login flags in `up`), `step6h` (the starter at `up`), `cli` (a node and two agents from the command line). CI stays on macOS until these are sorted into "needs sealing" and "broken on Linux".
 - `review2b`'s test of a token cap counted turn after turn failed once on CI, on `main` after the price-warning change merged (10 December, 00:45), and passes on the same code locally. Not explained. Nothing in the swarm noticed `main` was red.
+
+## Seen in the first quality run, 21 December
+
+- The live index and a rebuilt one can disagree on order. `admit` (`src/index.rs`) looks for a later event only among accepted ones, but a rebuild also orders rejected lines: when an accepted event refers to a rejected line with a clock ahead of now, the next event written goes after it live and before it on a rebuild, and the last budget set can flip. Replayed by a test that is not merged. A fix must not let a writer with no grant force a rebuild on every write.
+- A share pass killed between an emit and its save delivers the same event again after a restart. Two ignored tests in `tests/share_order_faults.rs` replay it. A pass that fails without dying is fixed.
+- Six `step6f` tests that make a bare remote fail on a machine with `safe.bareRepository=explicit`. At least two fail in the tests' own git calls; whether the gh_pr path also fails there is not checked.
+- `cargo mutants` gets no passing baseline here: its copy of the tree misses `connectors/gh_pr.py`.
+- Finished agents that are still armed hold slots under `--max-agents`: the lead could not start fixes until they were undone.

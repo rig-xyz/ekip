@@ -8,7 +8,7 @@
 use kernel::share::{HostBridge, InviteSpec, ShareMode, ShareOptions};
 use kernel::{Cursor, Filter, Kernel, Rule, Setup};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -331,6 +331,3 @@ fn a_pass_that_dies_before_saving_mirrors_a_host_post_twice() {
     }
     w.check_always("replay");
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Path) {}
