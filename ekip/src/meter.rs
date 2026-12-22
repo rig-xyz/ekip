@@ -33,13 +33,14 @@ impl Ceiling {
     /// The moment the day that holds `now` started, in wall milliseconds.
     pub fn day_start(&self, now: u64) -> u64 {
         let shift = self.day_starts * 60_000;
-        let shifted = now.saturating_sub(shift);
+        // before the first start the day is the first one, cut short: it begins at the epoch
+        let Some(shifted) = now.checked_sub(shift) else { return 0 };
         shifted - shifted % DAY_MS + shift
     }
     /// The day that holds `now`, and the one after it.
     pub fn day(&self, now: u64) -> (u64, u64) {
         let start = self.day_start(now);
-        (start, start + DAY_MS)
+        (start, start.saturating_add(DAY_MS))
     }
 }
 
@@ -130,10 +131,12 @@ impl Prices {
     pub fn most(&self) -> Price {
         let mut most = Price { input: 0, output: 0, cache_read: 0, cache_write: 0, long_above: None, long_times: 1 };
         for (_, p) in &self.0 {
-            most.input = most.input.max(p.input * p.long_times);
-            most.output = most.output.max(p.output * p.long_times);
-            most.cache_read = most.cache_read.max(p.cache_read * p.long_times);
-            most.cache_write = most.cache_write.max(p.cache_write * p.long_times);
+            // a call below the long threshold is charged once over, whatever long_times says
+            let times = p.long_times.max(1);
+            most.input = most.input.max(p.input.saturating_mul(times));
+            most.output = most.output.max(p.output.saturating_mul(times));
+            most.cache_read = most.cache_read.max(p.cache_read.saturating_mul(times));
+            most.cache_write = most.cache_write.max(p.cache_write.saturating_mul(times));
         }
         most
     }
@@ -154,7 +157,7 @@ impl Usage {
         let all_input = self.input.saturating_add(self.cache_read).saturating_add(self.cache_write);
         let times = if p.long_above.is_some_and(|above| all_input > above) { p.long_times } else { 1 };
         let parts = [(self.input, p.input), (self.output, p.output), (self.cache_read, p.cache_read), (self.cache_write, p.cache_write)];
-        let sum: u128 = parts.iter().map(|(n, per)| *n as u128 * *per as u128 * times as u128).sum();
+        let sum: u128 = parts.iter().map(|(n, per)| (*n as u128 * *per as u128).saturating_mul(times as u128)).fold(0u128, u128::saturating_add);
         // whole millionths, rounded up: never cheaper than it was
         sum.div_ceil(1_000_000).min(MAX as u128) as u64
     }
@@ -299,6 +302,7 @@ impl Scan {
                 // that is not a stream carries both at its top.
                 let usage = if v["type"] == "message_start" { &v["message"]["usage"] } else { &v["usage"] };
                 if usage.is_object() {
+                    let counted = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"].iter().any(|k| n(&usage[*k]).is_some());
                     if let Some(i) = n(&usage["input_tokens"]) {
                         self.usage.input = i;
                     }
@@ -311,7 +315,7 @@ impl Scan {
                     if let Some(o) = n(&usage["output_tokens"]) {
                         self.usage.output = o;
                     }
-                    self.seen = true;
+                    self.seen |= counted;
                 }
             }
             Provider::Openai => {
@@ -456,6 +460,37 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_always_holds_the_moment_it_is_asked_for() {
+        // every start minute near the edges and every moment around each start, near the epoch
+        // and a few days on: the day that holds `now` starts at or before it and ends after it
+        for day_starts in [0, 1, 59, 60, 360, 1380, 1439] {
+            let c = Ceiling { per_day: 1, day_starts, reserve: 0 };
+            let shift = day_starts * 60_000;
+            let moments = (0..3).flat_map(|d| [0, 1, DAY_MS - 1, DAY_MS, DAY_MS + 1].map(|m| d * DAY_MS + m)).chain([shift.saturating_sub(1), shift, shift + 1]);
+            for now in moments {
+                let (start, end) = c.day(now);
+                assert!(start <= now && now < end, "day_starts {day_starts}, now {now}: day {start}..{end}");
+                assert_eq!(end - start, DAY_MS);
+            }
+        }
+    }
+
+    #[test]
+    fn a_day_never_ends_before_it_starts_at_any_timestamp() {
+        // every start of day, at and around the ends of the range, and at every day edge
+        for day_starts in 0..24 * 60 {
+            let c = Ceiling { per_day: 1, day_starts, reserve: 0 };
+            for now in (0..3).flat_map(|i| [i, DAY_MS - 1 + i, u64::MAX - i, u64::MAX - DAY_MS + i]) {
+                let (start, end) = c.day(now);
+                assert!(start <= now.max(c.day_start(0)) && end >= start, "{day_starts} {now}");
+                if end < u64::MAX {
+                    assert_eq!(end - start, DAY_MS, "{day_starts} {now}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_day_starts_where_the_ceiling_says() {
