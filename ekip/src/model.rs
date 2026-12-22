@@ -136,6 +136,8 @@ struct Shared {
     stop: AtomicBool,
     counts: Counts,
     outcome: Mutex<Option<ProviderStop>>,
+    /// Calls the provider answered with an outage. Not in the log: only compared with `calls`.
+    outages: AtomicU64,
     open: Mutex<HashMap<u64, TcpStream>>,
     next: AtomicU64,
     /// No new call is taken: the session is ending (S4-F3).
@@ -165,7 +167,7 @@ impl Models for Forward {
             .timeout_recv_response(Some(Duration::from_secs(600)))
             .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
             .build();
-        let shared = Arc::new(Shared { ask, agent: config.into(), stop: AtomicBool::new(false), counts: Counts::default(), outcome: Mutex::default(), open: Mutex::new(HashMap::new()), next: AtomicU64::new(0), closing: AtomicBool::new(false), inflight: Mutex::new(HashMap::new()) });
+        let shared = Arc::new(Shared { ask, agent: config.into(), stop: AtomicBool::new(false), counts: Counts::default(), outcome: Mutex::default(), outages: AtomicU64::new(0), open: Mutex::new(HashMap::new()), next: AtomicU64::new(0), closing: AtomicBool::new(false), inflight: Mutex::new(HashMap::new()) });
         let inside = shared.clone();
         std::thread::Builder::new()
             .name("model-proxy".into())
@@ -214,10 +216,12 @@ impl Metering for Lease {
     fn provider_stop(&self) -> Option<ProviderStop> {
         let signal = (*self.shared.outcome.lock().unwrap_or_else(|p| p.into_inner()))?;
         let counts = self.metered();
-        // Multiple calls, a local denial or an unsettled response cannot prove
-        // a clean upstream outage. A provider refusal is always retained.
+        // A harness retries a failed call by itself, so an outage is every call answered with
+        // one. A single other answer, a local denial or an unsettled response is no proof of
+        // it. A provider refusal is always retained.
+        let outages = self.shared.outages.load(Ordering::SeqCst);
         if signal.reason == Reason::ProviderUnavailable &&
-            (counts.get("calls") != Some(&1) || counts.contains_key("unsettled") || counts.contains_key("refused")) {
+            (counts.get("calls") != Some(&outages) || counts.contains_key("unsettled") || counts.contains_key("refused")) {
             return None;
         }
         Some(signal)
@@ -494,9 +498,13 @@ fn forward(shared: &Shared, asked: &Asked, client: &mut TcpStream, price: &Price
         _ if refused => Some(Reason::PolicyRefusal),
         401 => Some(Reason::AuthenticationRequired),
         429 => Some(Reason::RateLimited),
-        502..=504 if clean => Some(Reason::ProviderUnavailable),
+        // 529 is how Anthropic says it is overloaded
+        502..=504 | 529 if clean => Some(Reason::ProviderUnavailable),
         _ => None,
     };
+    if reason == Some(Reason::ProviderUnavailable) {
+        shared.outages.fetch_add(1, Ordering::SeqCst);
+    }
     if let Some(reason) = reason {
         let mut current = shared.outcome.lock().unwrap_or_else(|p| p.into_inner());
         if current.is_none_or(|s| s.reason != Reason::PolicyRefusal) {

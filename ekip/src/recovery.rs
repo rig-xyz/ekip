@@ -51,9 +51,10 @@ pub struct Signal {
 }
 
 impl Outcome {
+    /// Only a refusal waits for a person. A missing sign-in and a rate limit pass by
+    /// themselves, and the ordinary backoff finds out when they have.
     pub(crate) fn review(self) -> bool {
-        matches!(self.reason, Reason::PolicyRefusal | Reason::AuthenticationRequired)
-            || (self.reason == Reason::RateLimited && self.retry_at_ms.is_none())
+        self.reason == Reason::PolicyRefusal
     }
 
     fn ordinary(how: Option<How>) -> Self {

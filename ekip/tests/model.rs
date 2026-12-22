@@ -478,6 +478,32 @@ fn upstream_outage_rate_limit_and_refusal_are_distinct_from_local_errors() {
         let stop = l.provider_stop().unwrap();
         assert_eq!((stop.reason, stop.retry_after_ms), (expected, retry));
     }
+    // a harness calls again by itself: every answer an outage is still an outage
+    for wire in ["HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", "HTTP/1.1 529 Overloaded\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"] {
+        let p = provider(wire);
+        let l = lease(p.port, &ledger);
+        for _ in 0..3 {
+            let _ = call(l.port(), &bearer(STAND_IN), BODY);
+        }
+        l.finish(Duration::from_secs(2));
+        assert_eq!(l.provider_stop().map(|s| s.reason), Some(Reason::ProviderUnavailable), "{wire}");
+    }
+    // and one call that got through, or that the proxy turned away, is not
+    let two = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = two.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for wire in ["HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"] {
+            let (mut s, _) = two.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(wire.as_bytes());
+        }
+    });
+    let l = lease(port, &ledger);
+    assert!(call(l.port(), &bearer(STAND_IN), BODY).starts_with("HTTP/1.1 200"));
+    assert!(call(l.port(), &bearer(STAND_IN), BODY).starts_with("HTTP/1.1 503"));
+    l.finish(Duration::from_secs(2));
+    assert_eq!(l.provider_stop(), None);
     let p = provider(STREAM);
     let l = lease(p.port, &ledger);
     let _ = call(l.port(), &bearer("wrong"), BODY);

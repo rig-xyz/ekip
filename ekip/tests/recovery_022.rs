@@ -232,33 +232,73 @@ fn refusals_ambiguity_and_partial_progress_never_transfer() {
 }
 
 #[test]
-fn explicit_stop_does_not_spend_or_replay_an_unused_timer_on_restart() {
-    for auth in [true, false] {
-        let mut w = world("022-stop");
-        let a = w.spawn("worker", "");
-        w.first_wake(&a, Some(json!({"timer":500})));
-        w.advance(700);
-        let s = w.last(&a);
-        let mut ended = Ended::new(false, "not a classification");
-        ended.usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
-        ended.signed_out = auth;
-        if !auth {
-            ended.trace = Some(json!({"stop":"refusal"}));
-        }
-        *s.over.lock().unwrap() = Some(ended);
-        w.tick();
-        let sig = signal(&w, &a);
-        assert_eq!(sig["reason"], if auth { "authentication_required" } else { "policy_refusal" });
-        w.advance(61_000);
-        assert_eq!(w.shots(&a).len(), 2);
-        w = restart(w);
-        w.advance(121_000);
-        assert_eq!(w.shots(&a).len(), 2);
-        assert_eq!(signal(&w, &a), sig);
-        w.ada().wake(&a.key, None, None).unwrap();
-        w.advance(SETTLE);
-        assert_eq!(w.shots(&a).len(), 3);
-    }
+fn a_refusal_does_not_spend_or_replay_an_unused_timer_on_restart() {
+    let mut w = world("022-stop");
+    let a = w.spawn("worker", "");
+    w.first_wake(&a, Some(json!({"timer":500})));
+    w.advance(700);
+    let s = w.last(&a);
+    let mut ended = Ended::new(false, "not a classification");
+    ended.usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
+    ended.trace = Some(json!({"stop":"refusal"}));
+    *s.over.lock().unwrap() = Some(ended);
+    w.tick();
+    let sig = signal(&w, &a);
+    assert_eq!(sig["reason"], "policy_refusal");
+    w.advance(61_000);
+    assert_eq!(w.shots(&a).len(), 2);
+    w = restart(w);
+    w.advance(121_000);
+    assert_eq!(w.shots(&a).len(), 2);
+    assert_eq!(signal(&w, &a), sig);
+    w.ada().wake(&a.key, None, None).unwrap();
+    w.advance(SETTLE);
+    assert_eq!(w.shots(&a).len(), 3);
+}
+
+/// Nobody has to wake each agent by hand after the sign-in is renewed or the limit passes.
+#[test]
+fn a_missing_sign_in_is_tried_again_without_a_person() {
+    let mut w = world("022-sign-in");
+    let a = w.spawn("worker", "");
+    w.first_wake(&a, Some(json!({"timer":500})));
+    w.advance(700);
+    let mut ended = Ended::new(false, "signed out");
+    ended.usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
+    ended.signed_out = true;
+    *w.last(&a).over.lock().unwrap() = Some(ended);
+    w.tick();
+    assert_eq!(signal(&w, &a)["reason"], "authentication_required");
+    assert_eq!(w.shots(&a).len(), 2);
+    w.advance(61_000);
+    assert_eq!(w.shots(&a).len(), 3);
+}
+
+/// A retry time the proxy cannot read is kept as the last moment there is.
+#[test]
+fn a_provider_can_hold_an_agent_for_an_hour_at_most() {
+    let mut w = world("022-hold");
+    w = restart(w);
+    let a = w.ada().spawn(Some("one"), "", "stand-in", &w.on_board(), None).unwrap();
+    w.first_wake(&a, Some(json!({"timer":500})));
+    w.advance(700);
+    let mut ended = Ended::new(false, "limited");
+    ended.usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
+    *w.last(&a).over.lock().unwrap() = Some(ended);
+    w.tick();
+    let k = &w.node.k;
+    let key = k.store.load_agent_key("one").unwrap();
+    let triggers = k.triggers(&a, &key).unwrap();
+    let opened = k.open_wake(&a, &key, &triggers, false, &Default::default()).unwrap();
+    let trace = json!({"observed":{"outcome":{"reason":"rate_limited","source":"provider","retry_at_ms":kernel::event::MAX_SAFE}}});
+    let usage = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
+    k.close_wake_with(&opened.wake, How::Failed, &usage, Some(&trace)).unwrap();
+    w = restart(w);
+    let before = w.shots(&a).len();
+    w.advance(59 * 60_000);
+    assert_eq!(w.shots(&a).len(), before, "the provider's word is kept for a while");
+    w.advance(2 * 60_000);
+    assert_eq!(w.shots(&a).len(), before + 1, "and not for ever");
 }
 
 #[test]

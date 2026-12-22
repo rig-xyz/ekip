@@ -94,9 +94,9 @@ Read `inspect` with `{"scope":"agents"}`. Each agent has a nullable `last_signal
 | --- | --- |
 | open, ended, failed, capped, lost | Kernel lifecycle outcome. None authorizes switching providers. |
 | policy_refusal | A structured refusal reported by the harness or observed in a provider response. Stop for review. |
-| authentication_required | The harness reports sign-in required or the provider returned 401. |
+| authentication_required | The harness reports sign-in required or the provider returned 401. Retried with the ordinary backoff. |
 | rate_limited | Upstream 429. Observe the provider wait window. |
-| provider_unavailable | A single completed upstream 502, 503 or 504 on a failed session, without a proxy denial or pending charge. |
+| provider_unavailable | Every model call of a failed session got a complete upstream 502, 503, 504 or 529, without a proxy denial or pending charge. |
 | unknown or unavailable evidence | Retain work for investigation. |
 
 The proxy recognizes structured refusals in [Anthropic messages](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons), [OpenAI responses](https://developers.openai.com/api/docs/guides/structured-outputs) and [Gemini safety fields](https://ai.google.dev/api/generate-content). [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) can report the refusal directly. These paths cover only signals actually received. An open harness can hide the upstream response. Neither an English sentence nor a timeout establishes the cause. The signal contains no response text.
@@ -105,7 +105,7 @@ The existing close record points to a trace blob. Its optional `observed.outcome
 
 `no_work` requires a failed close with explicit zero turns, zero tool calls and no events written by the worker during the wake. It cannot certify the absence of arbitrary external effects. Restrict this path to replayable work. A partially completed task needs reconciliation and independent verification.
 
-An unused failed wake with a refusal, missing sign-in or a rate limit without a retry time waits for a new person-triggered wake. The node rebuilds that decision on restart. The proxy interprets Retry-After seconds relative to close time, in Unix milliseconds. Other header forms conservatively prevent automatic retry. The ordinary local backoff may extend a wait. Observe both `held` and `retry_at_ms`.
+An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. The proxy interprets Retry-After seconds relative to close time, in Unix milliseconds. Other header forms, such as a date, conservatively prevent a handoff. The node holds an agent on a provider's word for an hour at most, then tries again. The ordinary local backoff may extend a wait. Observe both `held` and `retry_at_ms`.
 
 ## Register dedicated workers
 

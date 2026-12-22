@@ -32,6 +32,9 @@ pub type Tokens = Arc<Mutex<HashSet<String>>>;
 /// twice as long after each further failure, up to the second number.
 pub const BACKOFF_FIRST_MS: u64 = 1_000;
 pub const BACKOFF_MAX_MS: u64 = 5 * 60 * 1_000;
+/// The longest an agent is held on a provider's word. The word can be a date the proxy does not
+/// read, or days away, and not even a person can wake an agent that is held.
+pub const PROVIDER_HOLD_MAX_MS: u64 = 60 * 60 * 1_000;
 
 /// How long a session's calls in flight are given to settle once it is over, before what is
 /// held for them is charged.
@@ -318,7 +321,7 @@ pub struct Node {
     /// Consecutive untaken `Failed` closes (0 turns, 0 tool calls, 0 writes) per agent, kept
     /// across retries so exponential backoff grows until a session actually runs.
     untaken_failures: HashMap<String, u32>,
-    // An unused one-shot must not loop on a refusal or a missing sign-in.
+    // An unused one-shot must not loop on a refusal.
     // Only a new person-triggered wake can resume it.
     needs_review: HashSet<String>,
     /// Harnesses whose last session here, open or sealed, failed because the harness was
@@ -615,6 +618,7 @@ impl Node {
         if outcome.review() {
             self.needs_review.insert(agent.to_owned());
         } else if let Some(at) = outcome.retry_at_ms.filter(|at| *at > self.now()) {
+            let at = at.min(self.now().saturating_add(PROVIDER_HOLD_MAX_MS));
             self.held.insert(agent.to_owned(), (1, at, "provider retry window".into()));
         }
     }
@@ -1749,7 +1753,8 @@ impl Node {
             let failures = self.untaken_failures.get(&live.agent.id).copied().unwrap_or(0) + 1;
             self.untaken_failures.insert(live.agent.id.clone(), failures);
             let wait = BACKOFF_FIRST_MS.saturating_mul(1u64 << (failures - 1).min(20)).min(BACKOFF_MAX_MS);
-            let retry = self.now().saturating_add(wait).max(outcome.retry_at_ms.unwrap_or_default());
+            let window = outcome.retry_at_ms.unwrap_or_default().min(self.now().saturating_add(PROVIDER_HOLD_MAX_MS));
+            let retry = self.now().saturating_add(wait).max(window);
             self.held.insert(live.agent.id.clone(), (failures, retry, detail));
         } else {
             self.untaken_failures.remove(&live.agent.id);
