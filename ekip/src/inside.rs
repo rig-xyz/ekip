@@ -571,4 +571,57 @@ mod tests {
         assert!(!remove(&habitat, ".harness/auth.json").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unlock_and_own_restore_locked_directories_without_following_symlinks_or_exceeding_depth() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("unlock-safety");
+        let (habitat, theirs) = (dir.join("habitat"), dir.join("theirs"));
+
+        // External locked directory tree that a hostile body points symlinks at.
+        let ext_dir = theirs.join("locked");
+        let ext_inner = ext_dir.join("inner");
+        std::fs::create_dir_all(&ext_inner).unwrap();
+        std::fs::set_permissions(&ext_inner, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Real nested locked directory inside the habitat, plus a symlink to the external tree.
+        let nested = habitat.join("sub").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("file.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(&ext_dir, habitat.join("escape")).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(habitat.join("sub"), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Unlocking the habitat restores owner rights on real subdirectories only,
+        // leaving the external symlink target untouched.
+        unlock(&habitat).unwrap();
+        assert_eq!(std::fs::read(nested.join("file.txt")).unwrap(), b"ok");
+        assert_eq!(std::fs::symlink_metadata(&ext_dir).unwrap().permissions().mode() & 0o777, 0o500, "symlink target directory must not be chmodded");
+        assert_eq!(std::fs::symlink_metadata(&ext_inner).unwrap().permissions().mode() & 0o777, 0o500, "symlink target subtree must not be entered");
+
+        // A symlink passed directly to `own` or `unlock` never follows or changes its target.
+        let linked_root = dir.join("linked-root");
+        std::os::unix::fs::symlink(&ext_dir, &linked_root).unwrap();
+        let _ = own(&linked_root);
+        assert_eq!(std::fs::symlink_metadata(&ext_dir).unwrap().permissions().mode() & 0o777, 0o500, "own() must not follow a symlink at the root");
+        assert!(unlock(&linked_root).is_err(), "unlock() must refuse a symlink root");
+        assert_eq!(std::fs::symlink_metadata(&ext_dir).unwrap().permissions().mode() & 0o777, 0o500);
+
+        // Deeply nested folders past DEPTH (256) are refused rather than walked without bound.
+        let deep_root = dir.join("d");
+        let mut cursor = deep_root.clone();
+        std::fs::create_dir(&cursor).unwrap();
+        for _ in 0..258 {
+            cursor.push("a");
+            std::fs::create_dir(&cursor).unwrap();
+        }
+        let err = unlock(&deep_root).unwrap_err().to_string();
+        assert!(err.contains("deeper than the node follows"), "{err}");
+
+        // Restore external permissions so cleanup succeeds.
+        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ext_inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

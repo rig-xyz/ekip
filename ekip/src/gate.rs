@@ -523,3 +523,61 @@ impl Drop for Checking {
         }
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // Never crashes, and a score that comes out is one `score_ok` allows and a number that reads back.
+        #[test]
+        fn parse_score_gives_nothing_or_a_clean_number(output in "(?s).{0,200}") {
+            if let Some(s) = parse_score(&output) {
+                prop_assert!(score_ok(&s));
+                prop_assert!(s.parse::<f64>().unwrap().is_finite());
+            }
+        }
+
+        // A finite number written as a final `score=` or JSON line is read back to the same value.
+        #[test]
+        fn a_final_score_line_round_trips(v in -1.0e12f64..1.0e12, json: bool, noise in "[a-z0-9 \n=]{0,40}") {
+            let line = if json { format!("{{\"score\": {v}}}") } else { format!("score={v}") };
+            let got = parse_score(&format!("{noise}\n{line}\n\n"));
+            let got: f64 = got.expect("a finite score line is read").parse().unwrap();
+            if json {
+                // serde_json without `float_roundtrip` may be one unit in the last place off: not a defect
+                prop_assert!((got - v).abs() <= v.abs() * 1e-14);
+            } else {
+                prop_assert_eq!(got, if v == 0.0 { 0.0 } else { v });
+            }
+        }
+
+        // Earlier lines cannot inject a score: whatever came before, the last non-empty line decides.
+        #[test]
+        fn earlier_lines_never_decide(v in 0.0f64..1000.0, last in "[a-z ]{1,20}") {
+            prop_assume!(!last.trim().is_empty());
+            prop_assert_eq!(parse_score(&format!("score={v}\n{last}")), None);
+        }
+
+        #[test]
+        fn score_ok_is_bounded_and_finite(raw in "[0-9.+eE-]{0,40}") {
+            if score_ok(&raw) {
+                prop_assert!(raw.len() <= 32 && raw.parse::<f64>().unwrap().is_finite());
+            }
+        }
+
+        // What a writer is shown is bounded, has no control character but line break and tab, and keeps the tail.
+        #[test]
+        fn shown_output_is_bounded_clean_and_keeps_the_tail(bytes in prop::collection::vec(any::<u8>(), 0..9000), extra in 0u64..100_000) {
+            let total = bytes.len() as u64 + extra;
+            let shown = shown_output(&bytes, total);
+            prop_assert!(shown.len() <= OUTPUT_MAX, "{} bytes", shown.len());
+            prop_assert!(shown.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));
+            prop_assert!(shown.chars().all(|c| !crate::prompt::unseen(c)));
+            if total > OUTPUT_MAX as u64 {
+                prop_assert!(shown.starts_with("[only the last part of"));
+            }
+        }
+    }
+}

@@ -542,4 +542,212 @@ mod tests {
         assert_eq!(shown.folder(), made.folder());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    fn shown(policy: Policy) -> Result<Sealed> {
+        let base = real(&std::env::temp_dir()).unwrap().join("ekip-seal-never-made");
+        Sealed::shown("one", base.join("habitats").join("one"), policy)
+    }
+
+    #[test]
+    fn a_credential_by_its_usual_name_is_private_in_any_case_and_other_files_are_not() {
+        for private_one in [
+            "proj/.env", "proj/.env.local", "proj/.ENV", "proj/.env/anything", "proj/.envrc", "proj/.netrc", "proj/.npmrc", "proj/.pypirc", "proj/.git-credentials", "proj/.htpasswd",
+            "proj/.dockercfg", "proj/.git/config", "proj/a/.git/HEAD", "proj/.ssh/known_hosts", "proj/.aws/credentials", "proj/.gnupg/x", "proj/.kube/config", "proj/.docker/config.json",
+            "proj/id_rsa", "proj/id_dsa", "proj/id_ecdsa", "proj/ID_ED25519", "proj/a.pem", "proj/a.KEY", "proj/a.p8", "proj/a.p12", "proj/a.pfx", "proj/a.jks", "proj/a.keystore",
+            "proj/x.tfstate", "proj/credentials.json", "proj/secrets.json", "proj/secrets.yml", "proj/secrets.yaml", "proj/terraform.tfvars",
+        ] {
+            assert!(private(Path::new(private_one)), "{private_one} was let through");
+        }
+        for open in [
+            "proj/src/main.rs", "proj/environment", "proj/.gitignore", "proj/.environment", "proj/id_rsa.pub", "proj/monkey", "proj/key", "proj/pem", "proj/secrets.txt",
+            "proj/credentials.json.md", "proj/a.tfvars", "proj/envrc", "proj/netrc", "proj/README.md",
+        ] {
+            assert!(!private(Path::new(open)), "{open} was held back");
+        }
+        assert!(!private(Path::new("")));
+    }
+
+    #[test]
+    fn a_pattern_stands_for_each_letter_in_both_cases_and_leaves_the_rest_alone() {
+        assert_eq!(either_case("/.env(/.*)?"), "/.[eE][nN][vV](/.*)?");
+        assert_eq!(either_case("a1_"), "[aA]1_");
+    }
+
+    #[test]
+    fn a_path_in_a_pattern_stands_for_itself() {
+        assert_eq!(literal(Path::new("/a.b+c*d?(e)[f]{g}^h$i|j k")).unwrap(), r"/a\.b\+c\*d\?\(e\)\[f\]\{g\}\^h\$i\|j k");
+        assert_eq!(literal(Path::new("/plain/path")).unwrap(), "/plain/path");
+        assert!(literal(Path::new("/with\"quote")).is_err());
+        assert!(literal(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn two_folders_overlap_when_one_is_inside_the_other_and_not_when_they_only_share_a_prefix() {
+        assert!(overlaps(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(overlaps(Path::new("/a/b/c"), Path::new("/a/b")));
+        assert!(overlaps(Path::new("/a/b"), Path::new("/a/b/c")));
+        assert!(!overlaps(Path::new("/a/bc"), Path::new("/a/b")));
+        assert!(!overlaps(Path::new("/a/b"), Path::new("/a/c")));
+    }
+
+    #[test]
+    fn the_folders_that_hold_the_home_or_the_temporary_folder_are_wide_and_a_folder_in_them_is_not() {
+        let temp = std::env::temp_dir();
+        assert!(wide(&temp).is_some(), "the temporary folder");
+        assert!(wide(temp.parent().unwrap()).is_some(), "what holds the temporary folder");
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir()) {
+            assert!(wide(&home).is_some(), "the home folder");
+            assert!(wide(home.parent().unwrap()).is_some(), "what holds the home folder");
+        }
+        for shared in ["/", "/usr", "/usr/local", "/bin", "/sbin", "/dev", "/Users", "/Applications", "/Library", "/System", "/opt", "/opt/homebrew", "/Volumes", "/home"] {
+            assert!(wide(Path::new(shared)).is_some(), "{shared}");
+        }
+        let base = real(&temp).unwrap().join(format!("ekip-seal-wide-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("tool").join("bin")).unwrap();
+        std::fs::create_dir_all(base.join("tool").join("binary")).unwrap();
+        std::fs::write(base.join("tool").join("lib"), b"x").unwrap();
+        // a folder named bin holds programs of every kind
+        assert!(wide(&base.join("tool").join("bin")).unwrap().contains("name the one program"));
+        assert!(wide(&base.join("tool")).is_none());
+        assert!(wide(&base.join("tool").join("binary")).is_none());
+        // a file is not a folder of programs, whatever its name
+        std::fs::write(base.join("tool").join("sbin"), b"x").unwrap();
+        std::fs::remove_dir_all(base.join("tool").join("binary")).unwrap();
+        std::fs::write(base.join("tool").join("binary"), b"x").unwrap();
+        assert!(wide(&base.join("tool").join("binary")).is_none());
+        std::fs::remove_dir(base.join("tool").join("bin")).unwrap();
+        std::fs::write(base.join("tool").join("bin"), b"x").unwrap();
+        assert!(wide(&base.join("tool").join("bin")).is_none(), "a file named bin");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_wide_folder_is_refused_as_a_readable_root_and_as_the_project_with_its_reason() {
+        let wide_one = shown(Policy { read: vec![PathBuf::from("/usr")], ..Policy::default() }).err().map(|e| e.to_string()).unwrap();
+        assert!(wide_one.contains("not let read /usr") && wide_one.contains("shared by everything"), "{wide_one}");
+        let project = shown(Policy { project: Some(PathBuf::from("/usr")), ..Policy::default() }).err().map(|e| e.to_string()).unwrap();
+        assert!(project.contains("not let read /usr"), "{project}");
+    }
+
+    #[test]
+    fn the_folder_an_agent_may_read_may_hold_what_is_never_reachable_but_not_be_inside_it_or_hold_a_habitat() {
+        let base = real(&std::env::temp_dir()).unwrap().join(format!("ekip-seal-project-{}", std::process::id()));
+        let (project, swarm, elsewhere) = (base.join("proj"), base.join("proj").join(".ekip"), base.join("elsewhere"));
+        std::fs::create_dir_all(swarm.join("deeper")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let habitat = |at: &Path| at.join("habitats").join("one");
+        let make = |folder: PathBuf, policy: Policy| Sealed::shown("one", folder, policy);
+        // holds the swarm folder: allowed
+        make(habitat(&elsewhere), Policy { project: Some(project.clone()), never: vec![swarm.clone()], ..Policy::default() }).unwrap();
+        // inside it: refused
+        let e = make(habitat(&elsewhere), Policy { project: Some(swarm.join("deeper")), never: vec![swarm.clone()], ..Policy::default() }).err().map(|e| e.to_string()).unwrap();
+        assert!(e.contains("inside what no habitat may reach"), "{e}");
+        // the habitat in it, or its temporary folder beside it: refused
+        let e = make(habitat(&project), Policy { project: Some(project.clone()), ..Policy::default() }).err().map(|e| e.to_string()).unwrap();
+        assert!(e.contains("is inside the folder its body may read"), "{e}");
+        // an unrelated project and habitat: allowed
+        make(habitat(&elsewhere), Policy { project: Some(project.clone()), ..Policy::default() }).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_profile_of_a_project_denies_what_is_private_there_and_the_swarm_folder_in_either_case() {
+        let base = real(&std::env::temp_dir()).unwrap().join(format!("ekip-seal-profile-{}", std::process::id()));
+        let (project, swarm) = (base.join("proj"), base.join("proj").join(".ekip"));
+        std::fs::create_dir_all(&swarm).unwrap();
+        let text = shown(Policy { project: Some(project.clone()), never: vec![swarm.clone()], ..Policy::default() }).unwrap().profile_text(None).unwrap();
+        let at = project.display().to_string();
+        assert!(text.contains(&format!("(allow file-read* (subpath \"{at}\"))")), "{text}");
+        let denies = |what: &str| text.lines().filter(|l| l.starts_with("(deny file-read* file-write* (regex") && l.contains(what)).count();
+        assert_eq!(text.lines().filter(|l| l.starts_with("(deny file-read* file-write* (regex")).count(), PRIVATE.len() + 1);
+        assert_eq!(denies("[gG][iI][tT](/.*)?$"), 1);
+        assert_eq!(denies(&format!("^{at}/\\.[eE][kK][iI][pP](/.*)?$")), 1, "{text}");
+        // never read or written from inside the project, and the project is not written at all
+        assert!(!text.contains(&format!("file-write* (subpath \"{at}\"")), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_program_inside_what_is_never_reachable_is_refused_and_any_other_is_let_run() {
+        let base = real(&std::env::temp_dir()).unwrap().join(format!("ekip-seal-program-{}", std::process::id()));
+        let kept = base.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let sealed = shown(Policy { never: vec![kept.clone()], ..Policy::default() }).unwrap();
+        assert!(sealed.profile_text(Some(&kept.join("tool"))).is_err());
+        assert!(sealed.profile_text(Some(&base)).is_err());
+        let text = sealed.profile_text(Some(&base.join("other").join("tool"))).unwrap();
+        assert!(text.contains(&format!("(subpath \"{}\")", base.join("other").join("tool").display())));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_profile_names_the_ports_it_connects_to_and_binds_only_when_the_body_listens() {
+        let quiet = shown(Policy { ports: vec![4000, 4001], ..Policy::default() }).unwrap().profile_text(None).unwrap();
+        assert!(quiet.contains("(allow network-outbound (remote tcp \"localhost:4000\"))\n(allow network-outbound (remote tcp \"localhost:4001\"))\n"));
+        assert!(!quiet.contains("network-bind") && !quiet.contains("network-inbound"));
+        assert!(!quiet.contains("deny file-read* file-write* process-exec*"), "nothing is never reachable");
+        let loud = shown(Policy { listen: true, ..Policy::default() }).unwrap().profile_text(None).unwrap();
+        assert!(loud.contains("(allow network-bind (local ip \"localhost:*\"))") && loud.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+        assert!(!loud.contains("network-outbound"));
+    }
+
+    #[test]
+    fn the_profile_lets_the_habitat_and_its_temporary_folder_be_written_but_not_taken_away() {
+        let sealed = shown(Policy::default()).unwrap();
+        let text = sealed.profile_text(None).unwrap();
+        let (folder, tmp) = (sealed.folder().display().to_string(), sealed.tmp().unwrap().display().to_string());
+        assert!(text.contains(&format!("(allow file-read* file-write* (subpath \"{folder}\") (subpath \"{tmp}\"))\n")), "{text}");
+        assert!(text.contains("(allow process-exec* "), "{text}");
+        assert!(text.contains(&format!("(deny file-write-unlink (literal \"{folder}\") (literal \"{tmp}\"))\n")), "{text}");
+        // the folders above are looked at, as a name, and nothing more
+        let parent = sealed.folder().parent().unwrap().display().to_string();
+        assert!(text.contains(&format!("(literal \"{parent}\")")) && text.contains("(literal \"/tmp\")"), "{text}");
+        assert!(!text.contains(&format!("(subpath \"{parent}\")")));
+    }
+
+    // Rule (comment in `profile_text`): a body does not take its habitat away and leave
+    // something else at its name. Oracle: a real attempt under the operating system's sandbox.
+    #[test]
+    fn a_sealed_body_cannot_move_or_remove_its_habitat_or_its_temporary_folder() {
+        if !available() {
+            return;
+        }
+        let base = real(&std::env::temp_dir()).unwrap().join(format!("ekip-seal-unlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let habitat = base.join("habitats").join("one");
+        let sealed = Sealed::new("one", habitat, Policy::default()).unwrap();
+        let (folder, tmp) = (sealed.folder().to_path_buf(), sealed.tmp().unwrap().to_path_buf());
+        let run = |argv: Vec<String>| {
+            let mut command = sealed.command(&argv, &BTreeMap::new()).unwrap();
+            command.output().unwrap()
+        };
+        // control: inside the folder a body may make and remove what it likes
+        assert!(run(vec!["/bin/sh".into(), "-c".into(), "mkdir d && rmdir d".into()]).status.success(), "the control failed: the sandbox did not run the shell");
+        for target in [&folder, &tmp] {
+            for command in [format!("rmdir '{}'", target.display()), format!("mv '{}' '{}.moved'", target.display(), target.display())] {
+                let out = run(vec!["/bin/sh".into(), "-c".into(), command.clone()]);
+                assert!(!out.status.success(), "`{command}` succeeded in the sandbox");
+                assert!(target.is_dir(), "`{command}` took the folder away");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Rule (module doc): a body connects to loopback on the ports it is given "and nothing
+    // else", also when it may listen. Oracle: the profile's network lines are exactly the ports.
+    #[test]
+    fn the_profile_names_no_network_but_the_given_ports_whatever_else_is_allowed() {
+        if !available() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ekip-seal-net-{}", std::process::id()));
+        let sealed = Sealed::shown("one", base.join("habitats").join("one"), Policy { ports: vec![4242, 4343], listen: true, ..Policy::default() }).unwrap();
+        let text = sealed.profile_text(None).unwrap();
+        let outbound: Vec<&str> = text.lines().filter(|l| l.contains("network-outbound")).collect();
+        assert_eq!(outbound, ["(allow network-outbound (remote tcp \"localhost:4242\"))", "(allow network-outbound (remote tcp \"localhost:4343\"))"]);
+        assert!(!text.contains("(allow network*") && !text.contains("(allow default") && !text.contains("(remote ip"), "{text}");
+        let none = Sealed::shown("one", base.join("habitats").join("one"), Policy::default()).unwrap().profile_text(None).unwrap();
+        assert!(!none.contains("network-outbound") && !none.contains("network-bind"), "{none}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

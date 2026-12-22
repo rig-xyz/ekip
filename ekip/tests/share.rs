@@ -1518,3 +1518,102 @@ fn f1_guest_only_person_posts_after_join_leave_to_host() {
         .collect();
     assert_eq!(texts, vec!["AFTER JOIN: person patch"], "only post-join person posts may leave guest #patches: {texts:?}");
 }
+
+fn open_spec(mode: ShareMode) -> InviteSpec {
+    InviteSpec {
+        mode,
+        label: "rules".into(),
+        max_uses: Some(5),
+        expires_hours: 1,
+        title: "t".into(),
+        brief: "b".into(),
+        repo_url: None,
+    }
+}
+
+/// Rule: a guest is told which mode its invite grants, and it is the invite's mode, not a constant.
+#[test]
+fn guest_read_reports_the_mode_of_its_invite() {
+    let (dir, state, _host) = init_swarm("mode", "alice");
+    let mut bridge = HostBridge::open_or_init(&dir, Some(state), "alice", ShareOptions::default()).unwrap();
+    for (mode, want) in [(ShareMode::Open, "open"), (ShareMode::Teammate, "teammate")] {
+        let inv = bridge.create_invite(open_spec(mode)).unwrap();
+        let claim = bridge.claim_invite(&inv.invite_id, &inv.secret, Some("g"), None).unwrap();
+        let read = bridge.mcp_read(&claim.token, 10).unwrap();
+        assert_eq!(read["mode"], want, "{read}");
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// Rule: invites and guests survive a host restart, so a guest's token keeps working.
+#[test]
+fn invites_and_guest_tokens_survive_a_host_restart() {
+    let (dir, state, _host) = init_swarm("restart", "alice");
+    let mut bridge =
+        HostBridge::open_or_init(&dir, Some(state.clone()), "alice", ShareOptions::default()).unwrap();
+    let inv = bridge.create_invite(open_spec(ShareMode::Open)).unwrap();
+    let claim = bridge.claim_invite(&inv.invite_id, &inv.secret, Some("early"), None).unwrap();
+    drop(bridge);
+
+    let mut again = HostBridge::open_or_init(&dir, Some(state), "alice", ShareOptions::default()).unwrap();
+    again.mcp_read(&claim.token, 10).expect("guest token must survive a restart");
+    again
+        .claim_invite(&inv.invite_id, &inv.secret, Some("late"), None)
+        .expect("invite must survive a restart");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// Rule: a guest clock up to five minutes ahead is tolerated; past that the push is refused.
+#[test]
+fn guest_clock_is_tolerated_up_to_five_minutes_ahead() {
+    use kernel::event::{At, Body, Draft, Event, Line};
+
+    let (dir, state, _host) = init_swarm("clock", "alice");
+    let mut bridge = HostBridge::open_or_init(&dir, Some(state), "alice", ShareOptions::default()).unwrap();
+    let inv = bridge.create_invite(open_spec(ShareMode::Open)).unwrap();
+    let key = Identity::generate();
+    let claim = bridge.claim_invite(&inv.invite_id, &inv.secret, Some("g"), Some(&key.id())).unwrap();
+    let host_log = std::fs::read_to_string(
+        bridge.room_dir.join(format!(".{NAME}")).join("log").join(format!("{}.jsonl", bridge.state.room_host_key)),
+    )
+    .unwrap();
+    let grant_id = host_log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Line>(l).ok())
+        .find(|l| match &l.event.body {
+            Body::Text(t) => t.contains(&key.id()) && t.contains("\"op\":\"grant\""),
+            _ => false,
+        })
+        .unwrap()
+        .event
+        .id;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let tasks_space = bridge.state.room_tasks_space.clone();
+    let line_ahead_by = |ms: u64| {
+        let ev = Event::sign(
+            &key,
+            Draft {
+                at: At(now + ms, 0),
+                via: Some(grant_id.clone()),
+                space: tasks_space.clone(),
+                prev: None,
+                refs: Vec::new(),
+                tags: Vec::new(),
+                weight: None,
+                verdict: None,
+                body: Body::Text("hello".to_string()),
+            },
+        );
+        format!("{}\n", serde_json::to_string(&Line { event: ev, stamp: None }).unwrap())
+    };
+
+    let too_far = line_ahead_by(6 * 60 * 1000);
+    let err = bridge.sync_push_log(&claim.token, &key.id(), too_far.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("clock"), "{err}");
+
+    let near = line_ahead_by(3 * 60 * 1000);
+    if let Err(e) = bridge.sync_push_log(&claim.token, &key.id(), near.as_bytes()) {
+        assert!(!e.to_string().contains("clock"), "3 minutes ahead must not be a clock refusal: {e}");
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

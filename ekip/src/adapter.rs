@@ -566,3 +566,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A slow decoder of ten lines, as an oracle independent of the encoder's bit tricks.
+    fn decode(s: &str) -> Vec<u8> {
+        let val = |c: char| "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".find(c).unwrap() as u32;
+        let mut out = Vec::new();
+        for quad in s.as_bytes().chunks(4) {
+            let pad = quad.iter().filter(|b| **b == b'=').count();
+            let n = quad.iter().filter(|b| **b != b'=').fold(0u32, |n, b| (n << 6) | val(*b as char)) << (6 * pad as u32);
+            out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+        }
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn base64_round_trips_and_is_padded(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            let text = base64_encode(&bytes);
+            prop_assert_eq!(text.len() % 4, 0);
+            prop_assert_eq!(decode(&text), bytes);
+        }
+
+        // The label of an outside id fits a done record: one line, no control character, at most 256 bytes.
+        #[test]
+        fn outside_label_fits_a_done(s in "(?s).{0,400}") {
+            let l = outside_label(&s);
+            prop_assert!(l.len() <= 256);
+            let bad = l.contains(|c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}');
+            prop_assert!(!bad);
+            prop_assert_eq!(l.trim(), l.as_str());
+        }
+    }
+}

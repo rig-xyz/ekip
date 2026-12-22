@@ -1,6 +1,6 @@
 //! State-model checks for the outbox action lifecycle (area: holds-outbox-gates, path: state-model).
 //!
-//! Companion passing tests for the invariants checked by `models/outbox_action.qnt`:
+//! Companion passing tests for the invariants checked by `ekip/models/outbox_action.qnt`:
 //! - `invHoldCondition`: timely `Answer(Yes)` still releases even if the node ticks past `until`;
 //!   `Answer(Yes)` followed by `undo` before `step_holds` cancels rather than releasing;
 //!   an action whose ref was undone before `step_holds` is never released.

@@ -251,7 +251,11 @@ pub fn metered(spec: &mut Spec) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::package_of;
+    use super::{metered, package_of};
+    use kernel::body::{Harness, Spec};
+    use kernel::meter::Provider;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
 
     #[test]
     fn package_of_detects_npm_and_standalone_codex_roots() {
@@ -274,5 +278,71 @@ mod tests {
         assert_eq!(package_of(&npm_js), Some(npm));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metered_routes_each_api_key_harness_and_refuses_codex_main_sign_in() {
+        // Claude: ANTHROPIC_BASE_URL + stand-in, model_hosts cleared
+        let mut claude = Spec {
+            harness: Some(Harness::Claude),
+            model_hosts: vec!["api.anthropic.com".into()],
+            secret_env: BTreeMap::from([("CLAUDE_CODE_OAUTH_TOKEN".into(), "claude".into())]),
+            ..Spec::default()
+        };
+        metered(&mut claude).unwrap();
+        assert!(claude.secret_env.is_empty() && claude.model_hosts.is_empty());
+        assert_eq!(claude.env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str), Some("{stand_in}"));
+        assert_eq!(claude.env.get("ANTHROPIC_BASE_URL").map(String::as_str), Some("{model_proxy}"));
+        assert_eq!(claude.metered.as_ref().unwrap().provider, Provider::Anthropic);
+
+        // Codex API key: CODEX_CONFIG.openai_base_url (never OPENAI_BASE_URL) + stand-in
+        let mut codex = Spec {
+            harness: Some(Harness::Codex),
+            env: BTreeMap::from([("CODEX_CONFIG".into(), json!({ "model": "gpt-6-luna" }).to_string())]),
+            model_hosts: vec!["api.openai.com".into()],
+            secret_env: BTreeMap::from([("OPENAI_API_KEY".into(), "openai".into())]),
+            ..Spec::default()
+        };
+        metered(&mut codex).unwrap();
+        assert!(codex.secret_env.is_empty() && codex.model_hosts.is_empty());
+        assert_eq!(codex.env.get("OPENAI_API_KEY").map(String::as_str), Some("{stand_in}"));
+        assert!(!codex.env.contains_key("OPENAI_BASE_URL"), "Codex ignores OPENAI_BASE_URL");
+        let cfg: Value = serde_json::from_str(codex.env.get("CODEX_CONFIG").unwrap()).unwrap();
+        assert_eq!(cfg["openai_base_url"], "{model_proxy}/v1");
+        assert_eq!(codex.metered.as_ref().unwrap().provider, Provider::Openai);
+
+        // Antigravity: GOOGLE_GEMINI_BASE_URL + stand-in + x-goog-api-key header
+        let mut agy = Spec {
+            harness: Some(Harness::Agy),
+            model_hosts: vec!["generativelanguage.googleapis.com".into()],
+            secret_env: BTreeMap::from([("GEMINI_API_KEY".into(), "gemini".into())]),
+            ..Spec::default()
+        };
+        metered(&mut agy).unwrap();
+        assert!(agy.secret_env.is_empty() && agy.model_hosts.is_empty());
+        assert_eq!(agy.env.get("GEMINI_API_KEY").map(String::as_str), Some("{stand_in}"));
+        assert_eq!(agy.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str), Some("{model_proxy}"));
+        let route = agy.metered.as_ref().unwrap();
+        assert_eq!((route.provider, route.header.as_str(), route.scheme.as_str()), (Provider::Gemini, "x-goog-api-key", ""));
+
+        // Codex on the owner's own sign-in is refused and keeps its tunnel untouched
+        let mut main_sign_in = Spec {
+            harness: Some(Harness::Codex),
+            model_hosts: vec!["chatgpt.com".into()],
+            secret_files: BTreeMap::from([(".codex/auth.json".into(), "codex".into())]),
+            ..Spec::default()
+        };
+        let err = metered(&mut main_sign_in).unwrap_err().to_string();
+        assert!(err.contains("keeps its tunnel"), "{err}");
+        assert!(main_sign_in.metered.is_none() && main_sign_in.model_hosts == vec!["chatgpt.com"]);
+
+        // Non-harness body and mismatched secret name are both refused
+        assert!(metered(&mut Spec::default()).is_err());
+        let mut wrong_secret = Spec {
+            harness: Some(Harness::Codex),
+            secret_env: BTreeMap::from([("OPENAI_API_KEY".into(), "other".into())]),
+            ..Spec::default()
+        };
+        assert!(metered(&mut wrong_secret).is_err() && wrong_secret.metered.is_none());
     }
 }

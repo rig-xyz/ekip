@@ -165,4 +165,18 @@ mod tests {
         let cut_text = cut(text, &[short, long]);
         assert_eq!(cut_text, CUT, "the longer credential's suffix must not remain in the trace");
     }
+
+    // Rule (VALUE_MIN): a value too short to be told from honest text is never looked for, and a
+    // file a body hands over is looked at byte for byte.
+    #[test]
+    fn nothing_shorter_than_the_minimum_is_a_value_and_a_file_is_searched_bytewise() {
+        for secret in ["1234567", "  1234567  ", r#"{"api_key":"1234567","n":"abc"}"#] {
+            assert!(values_of(secret.as_bytes()).is_empty(), "{secret}");
+        }
+        assert_eq!(values_of(b"12345678").len(), 1);
+        let values = values_of(b"sk-a-token-of-the-test");
+        assert!(holds_bytes(b"\x00\xffprefix sk-a-token-of-the-test suffix", &values));
+        assert!(!holds_bytes(b"sk-a-token-of-the-tes", &values));
+        assert!(!holds_bytes(b"anything", &[String::new()]));
+    }
 }

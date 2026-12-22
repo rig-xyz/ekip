@@ -382,3 +382,108 @@ fn start_for_validates_person_root_and_node_and_app_js_flags_unseen_card_chars()
     assert_eq!(status, 200);
     assert!(js.contains("visibleText") && js.contains("hidden characters"), "app.js should sanitize and flag hidden/bidi characters in card text");
 }
+
+/// History pass: three rules of the write path that had no check of their own. Each is shown
+/// to fail when the line that carries it is removed (see the commit message).
+#[test]
+fn a_write_with_every_credential_is_still_refused_when_the_browser_says_cross_site_the_cookie_name_is_exact_and_bad_bodies_change_nothing() {
+    let s = swarm("surface-history-rules");
+    let surface = kernel::surface::Surface::start_for(&s.folder, Some(&s.k.node()), None, "ada").unwrap();
+    assert!(surface.url.starts_with("http://127.0.0.1:"), "the surface listens on the loopback address: {}", surface.url);
+    let port = port_of(&surface.url);
+    let token = surface.enter.clone().unwrap().rsplit('/').next().unwrap().to_string();
+    let host = format!("127.0.0.1:{port}");
+    let own = format!("http://127.0.0.1:{port}");
+    let json_type = ("Content-Type", "application/json");
+    let (_, head, _) = request(port, "GET", &format!("/enter/{token}"), &[("Host", &host)], "");
+    let cookie = head.lines().find_map(|l| l.strip_prefix("set-cookie: ")).unwrap().split(';').next().unwrap().to_string();
+    let secret = cookie.split_once('=').unwrap().1.to_string();
+    let c0 = s.k.cards(s.k.now()).unwrap().into_iter().find(|c| c.act == s.acts[0]).unwrap();
+    let body = json!({ "hold": c0.hold, "say": "yes", "shown": c0.shown }).to_string();
+    let still_waiting = || s.k.cards(s.k.now()).unwrap().into_iter().find(|c| c.act == s.acts[0]).unwrap().state == State::Waiting;
+
+    // rule 1: a request a browser marks as made by a page of another site is no write, even
+    // with the cookie, the page's own Origin and JSON
+    for site in ["cross-site", "same-site"] {
+        let (status, ..) = request(port, "POST", "/api/answer", &[("Host", &host), ("Origin", &own), ("Cookie", &cookie), ("Sec-Fetch-Site", site), json_type], &body);
+        assert_eq!(status, 403, "{site}");
+    }
+    assert!(still_waiting());
+
+    // rule 2: the cookie is found by its exact name: a name that merely ends in it is no cookie
+    let (status, ..) = request(port, "POST", "/api/answer", &[("Host", &host), ("Origin", &own), ("Cookie", &format!("x{cookie}")), json_type], &body);
+    assert_eq!(status, 401, "another name is no cookie");
+    let (status, ..) = request(port, "POST", "/api/answer", &[("Host", &host), ("Origin", &own), ("Cookie", &format!("ekip_surface={secret}0")), json_type], &body);
+    assert_eq!(status, 401, "a secret with more after it is no secret");
+    assert!(still_waiting());
+
+    // rule 3: a body that is not what a write names is refused before the kernel is asked
+    let hold = c0.hold.clone();
+    let bad = [
+        ("/api/answer", "not json".to_string()),
+        ("/api/answer", json!({ "hold": hold, "say": "maybe", "shown": c0.shown }).to_string()),
+        ("/api/answer", json!({ "hold": "abc", "say": "yes", "shown": c0.shown }).to_string()),
+        ("/api/answer", json!({ "hold": hold, "say": "yes" }).to_string()),
+        ("/api/undo", json!({ "act": "../../etc" }).to_string()),
+        ("/api/promote", json!({ "outbox": s.space, "kind": "line\nbreak", "tier": "delay" }).to_string()),
+        ("/api/promote", json!({ "outbox": s.space, "kind": "k".repeat(65), "tier": "delay" }).to_string()),
+        ("/api/promote", json!({ "outbox": s.space, "kind": "publish", "tier": "nonsense" }).to_string()),
+    ];
+    for (path, text) in &bad {
+        let (status, head, _) = request(port, "POST", path, &[("Host", &host), ("Origin", &own), ("Cookie", &cookie), json_type], text);
+        assert_eq!(status, 400, "{path} {text}");
+        assert!(head.contains("content-security-policy") && head.contains("no-store"), "a refusal is as hardened as an answer: {head}");
+    }
+    assert!(still_waiting());
+
+    // and the right cookie among others still writes
+    let (status, ..) = request(port, "POST", "/api/answer", &[("Host", &host), ("Origin", &own), ("Cookie", &format!("a=b; {cookie}; c=d")), json_type], &body);
+    assert_eq!(status, 200);
+}
+
+/// State model of the write path (found by drawing the states, not by a defect): a card moves
+/// Waiting -> Going | Cancelled, and the page may write again to a card that already moved.
+/// A second answer, an answer after an undo, and a second undo must each leave the log as the
+/// first write left it. And before the launch address is opened, an empty or guessed cookie is
+/// no cookie.
+#[test]
+fn a_card_that_moved_is_not_moved_again_from_the_page() {
+    let s = swarm("surface-states");
+    let surface = kernel::surface::Surface::start_for(&s.folder, Some(&s.k.node()), None, "ada").unwrap();
+    let port = port_of(&surface.url);
+    let token = surface.enter.clone().unwrap().rsplit('/').next().unwrap().to_string();
+    let host = format!("127.0.0.1:{port}");
+    let own = format!("http://127.0.0.1:{port}");
+    let json_type = ("Content-Type", "application/json");
+    let card = |act: &str| s.k.cards(s.k.now()).unwrap().into_iter().find(|c| c.act == act).unwrap();
+    let (c0, c1) = (card(&s.acts[0]), card(&s.acts[1]));
+    let yes0 = json!({ "hold": c0.hold, "say": "yes", "shown": c0.shown }).to_string();
+    let no0 = json!({ "hold": c0.hold, "say": "no", "shown": c0.shown }).to_string();
+    let yes1 = json!({ "hold": c1.hold, "say": "yes", "shown": c1.shown }).to_string();
+
+    // armed, not entered: an empty cookie value is no cookie
+    for cookie in ["ekip_surface=", "ekip_surface", ""] {
+        let (status, ..) = request(port, "POST", "/api/answer", &[("Host", &host), ("Origin", &own), ("Cookie", cookie), json_type], &yes0);
+        assert_eq!(status, 401, "cookie {cookie:?} before entry");
+    }
+    let (_, head, _) = request(port, "GET", &format!("/enter/{token}"), &[("Host", &host)], "");
+    let cookie = head.lines().find_map(|l| l.strip_prefix("set-cookie: ")).unwrap().split(';').next().unwrap().to_string();
+    let post = |path: &str, body: &str| request(port, "POST", path, &[("Host", &host), ("Origin", &own), ("Cookie", &cookie), json_type], body).0;
+    // a refused second entry does not rotate the cookie
+    let (status, ..) = request(port, "GET", &format!("/enter/{token}"), &[("Host", &host)], "");
+    assert_eq!(status, 403);
+
+    // answered yes, then yes again, then no: one answer in the log
+    let before = s.k.cards(s.k.now()).unwrap().len();
+    assert_eq!(post("/api/answer", &yes0), 200);
+    let (second, third) = (post("/api/answer", &yes0), post("/api/answer", &no0));
+    assert_eq!((second, third), (422, 422), "a hold answered is not answered again");
+    assert_eq!(s.k.cards(s.k.now()).unwrap().len(), before);
+
+    // undone, then undone again, then answered
+    assert_eq!(post("/api/undo", &json!({ "act": s.acts[1] }).to_string()), 200);
+    assert_eq!(card(&s.acts[1]).state, State::Cancelled);
+    assert_eq!(post("/api/undo", &json!({ "act": s.acts[1] }).to_string()), 422, "undone twice");
+    assert_eq!(post("/api/answer", &yes1), 422, "a cancelled action is not approved after");
+    assert_eq!(card(&s.acts[1]).state, State::Cancelled);
+}

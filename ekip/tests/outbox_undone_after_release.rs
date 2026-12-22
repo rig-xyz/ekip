@@ -1,4 +1,4 @@
-//! State-model replay (area: holds-outbox-gates, path: state-model, model: models/outbox_action.qnt).
+//! State-model replay (area: holds-outbox-gates, path: state-model, model: ekip/models/outbox_action.qnt).
 //!
 //! Quint invariant `invUndoneActNotApplied` fails with trace:
 //!   emitAction -> nodeHold -> [personAnswer(Yes)] -> nodeGoForward (Going) -> personUndoAct -> adapterForward

@@ -327,6 +327,60 @@ fn registry_rejects_archive_path_traversal() {
     assert!(!b.tools.join("registry").join("evil-agent").join("1.0.0").join("escape").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn registry_rejects_archive_symlink_escape() {
+    let b = Bench::new("registry-symlink");
+    let target = registry::platform_target().expect("supported test platform");
+
+    // A tar entry with a clean relative name ("demo-bin") that is a symlink pointing outside
+    // the extract directory passes `safe_rel` and must be rejected after canonicalization.
+    let evil_tar = b.base.join("symlink.tar.gz");
+    let status = Command::new("python3")
+        .args([
+            "-c",
+            "import sys, tarfile\nwith tarfile.open(sys.argv[1], 'w:gz') as t:\n  info = tarfile.TarInfo('demo-bin')\n  info.type = tarfile.SYMTYPE\n  info.linkname = '/bin/sh'\n  t.addfile(info)\n",
+        ])
+        .arg(&evil_tar)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let tar_bytes = Arc::new(std::fs::read(&evil_tar).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_http(&mut stream);
+            send_http(&mut stream, "200 OK", "application/gzip", &tar_bytes);
+        }
+    });
+
+    let agent = registry::RegistryAgent {
+        id: "symlink-agent".into(),
+        name: "Symlink".into(),
+        version: "1.0.0".into(),
+        description: String::new(),
+        repository: None,
+        distribution: registry::Distribution {
+            binary: Some(BTreeMap::from([(
+                target.to_string(),
+                registry::BinaryTarget {
+                    archive: format!("http://127.0.0.1:{port}/symlink.tar.gz"),
+                    cmd: "./demo-bin".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            )])),
+            npx: None,
+            uvx: None,
+        },
+    };
+    let err = registry::install_agent(&b.tools, &agent).unwrap_err();
+    assert!(err.to_string().contains("escapes its install folder"), "{err}");
+    assert!(!b.tools.join("registry").join("symlink-agent").join("installed.json").exists());
+}
+
 #[test]
 fn oauth_secret_refreshes_persists_and_routes_through_model_proxy() {
     let b = Bench::new("oauth-refresh");

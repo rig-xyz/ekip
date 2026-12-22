@@ -494,4 +494,35 @@ mod tests {
         }
         assert!(id_ok("claude-acp") && version_ok("1.2.3-rc.1+b5"));
     }
+
+    #[test]
+    fn spec_for_carries_what_the_install_needs() {
+        let item = Installed {
+            id: "a".into(),
+            name: "A".into(),
+            version: "1".into(),
+            distribution: "npx".into(),
+            executable: PathBuf::from("/t/a/bin/a"),
+            args: vec!["--x".into()],
+            env: BTreeMap::from([("K".to_string(), "V".to_string())]),
+            root: PathBuf::from("/t/a"),
+            node: Some(PathBuf::from("/t/node/bin/node")),
+        };
+        let spec = spec_for(&item, Some(PathBuf::from("/b")));
+        assert_eq!(spec.acp, ["/t/node/bin/node", "/t/a/bin/a", "--x"]);
+        assert_eq!(spec.env.get("K").map(String::as_str), Some("V"));
+        assert_eq!(spec.env.get("SSL_CERT_FILE").map(String::as_str), Some("/etc/ssl/cert.pem"));
+        assert!(spec.env["PATH"].starts_with("/t/node/bin:"));
+        assert_eq!(spec.read, [PathBuf::from("/t/a"), PathBuf::from("/t/node/bin/node")]);
+        assert_eq!(spec.bridge, Some(PathBuf::from("/b")));
+        assert_eq!(spec.caps, crate::body::Limits::of_a_harness());
+        // without node the executable is run itself, and the cert file of the install is kept
+        let mut plain = item.clone();
+        plain.node = None;
+        plain.env.insert("SSL_CERT_FILE".into(), "/mine".into());
+        let spec = spec_for(&plain, None);
+        assert_eq!(spec.acp, ["/t/a/bin/a", "--x"]);
+        assert_eq!(spec.env["SSL_CERT_FILE"], "/mine");
+        assert_eq!(spec.bridge, None);
+    }
 }
