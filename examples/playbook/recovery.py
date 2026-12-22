@@ -1078,6 +1078,59 @@ def active_workers_in_space(
     return busy
 
 
+def known_tasks_in_space(
+    rows: list[dict[str, Any]],
+    *,
+    scheduler_key: str,
+) -> list[str]:
+    """Return sorted Contract v1 task names authored by `scheduler_key` in `rows`."""
+    tasks: set[str] = set()
+    for raw in rows:
+        row = _norm_row(raw) if "undone" not in raw else raw
+        if not row or row["by"] != scheduler_key or CONTRACT_TAG not in row["tags"]:
+            continue
+        tname, ok_t = _extract_single_prefixed(row["tags"], "task-")
+        if ok_t and tname and TASK_RE.fullmatch(tname):
+            tasks.add(tname)
+    return sorted(tasks)
+
+
+def read_live_budget(
+    call: Callable[[str, dict[str, Any]], Any],
+    *,
+    min_required: int = 1,
+    default_remaining: int = 1_000_000_000,
+) -> dict[str, int]:
+    """Read live remaining budget via `inspect({'scope': 'budget'})`, failing closed on errors."""
+    req = max(1, int(min_required))
+    try:
+        raw = call("inspect", {"scope": "budget"})
+    except Exception:  # noqa: BLE001 - fail closed when budget cannot be inspected
+        return {"remaining": 0, "min_required": req}
+    if not isinstance(raw, dict) or not isinstance(raw.get("budget"), dict):
+        return {"remaining": 0, "min_required": req}
+    b = raw["budget"]
+    ceiling_usd = b.get("ceiling_usd")
+    spent_usd = b.get("spent_usd", 0.0)
+    if ceiling_usd is not None:
+        if not isinstance(ceiling_usd, (int, float)) or not isinstance(spent_usd, (int, float)):
+            return {"remaining": 0, "min_required": req}
+        if spent_usd >= ceiling_usd:
+            return {"remaining": 0, "min_required": req}
+    per_day = b.get("budget_tokens_per_day")
+    if per_day is None:
+        return {"remaining": max(0, int(default_remaining)), "min_required": req}
+    if not _is_int_ms(per_day):
+        return {"remaining": 0, "min_required": req}
+    used = b.get("used_tokens_today")
+    open_est = b.get("open_estimate", 0)
+    if used is None:
+        used = 0
+    if not _is_int_ms(used) or not _is_int_ms(open_est):
+        return {"remaining": 0, "min_required": req}
+    return {"remaining": max(0, per_day - used - open_est), "min_required": req}
+
+
 def check_worker_ownership(
     rows: list[dict[str, Any]],
     *,
@@ -1174,6 +1227,7 @@ class RecoveryScheduler:
         max_parallelism: int | None = None,
         task_limits: dict[str, dict[str, Any]] | None = None,
         emit_hq_decisions: bool = True,
+        arm_timers: bool = True,
         query_limit: int = DEFAULT_QUERY_LIMIT,
         query_max_pages: int = DEFAULT_QUERY_PAGES,
     ):
@@ -1204,6 +1258,7 @@ class RecoveryScheduler:
         self.max_parallelism = int(max_parallelism) if max_parallelism is not None else None
         self.task_limits = dict(task_limits or {})
         self.emit_hq_decisions = emit_hq_decisions
+        self.arm_timers = bool(arm_timers)
         self.query_limit = int(query_limit)
         self.query_max_pages = int(query_max_pages)
 
@@ -1277,7 +1332,8 @@ class RecoveryScheduler:
         if wait_ms is None:
             return None
         clamped = max(MIN_TIMER_MS, int(wait_ms))
-        self.call("subscribe", {"timer": clamped})
+        if self.arm_timers:
+            self.call("subscribe", {"timer": clamped})
         return clamped
 
     def _emit_hq(

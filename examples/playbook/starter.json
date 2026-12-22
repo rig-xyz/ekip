@@ -1,0 +1,128 @@
+{
+  "name": "quality-playbook",
+  "description": "Map product promises, choose useful checks and replay repairs independently.",
+  "budget": "40M/day",
+  "limits": {
+    "max_agents": 32,
+    "max_running": 6
+  },
+  "tidy": false,
+  "orchestrator": {
+    "seed": "starter.md",
+    "spaces": [
+      "grid",
+      "map",
+      "changes",
+      "artifacts"
+    ],
+    "create_spaces": 8
+  },
+  "spaces": [
+    {
+      "name": "grid",
+      "rule": "open"
+    },
+    {
+      "name": "map",
+      "rule": "open"
+    },
+    {
+      "name": "changes",
+      "rule": "open"
+    },
+    {
+      "name": "artifacts",
+      "rule": "open"
+    }
+  ],
+  "items": [
+    {
+      "space": "work",
+      "file": "survey.md",
+      "tags": [
+        "reference",
+        "survey"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/README.md",
+      "tags": [
+        "reference",
+        "paths"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/history.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:history"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/tests-that-bite.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:tests-that-bite"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/properties.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:properties"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/every-small-input.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:every-small-input"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/state-model.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:state-model"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/order-and-faults.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:order-and-faults"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "paths/step-back.md",
+      "tags": [
+        "reference",
+        "path",
+        "path:step-back"
+      ]
+    },
+    {
+      "space": "work",
+      "file": "review.md",
+      "tags": [
+        "reference",
+        "review"
+      ]
+    }
+  ],
+  "agents": []
+}

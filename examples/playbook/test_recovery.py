@@ -14,6 +14,8 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import grid  # noqa: E402
+import pulse  # noqa: E402
 import recovery  # noqa: E402
 
 
@@ -48,6 +50,14 @@ class MockEkip022Kernel:
         self.events: list[dict[str, Any]] = []
         self.agents: dict[str, dict[str, Any]] = {}
         self.subscribes: list[dict[str, Any]] = []
+        self.schedules: list[dict[str, Any]] = []
+        self.budget_state: dict[str, Any] = {
+            "budget_tokens_per_day": 40_000_000,
+            "used_tokens_today": 0,
+            "open_estimate": 0,
+            "spent_usd": 0.0,
+            "ceiling_usd": None,
+        }
         self.emits: list[dict[str, Any]] = []
         self.queries: list[dict[str, Any]] = []
         self.fail_next_assignment: str | None = None  # "lost_ack" | "conflict" | "rejected"
@@ -259,8 +269,14 @@ class MockEkip022Kernel:
 
     def call(self, tool: str, args: dict[str, Any]) -> Any:
         if tool == "inspect":
-            assert args == {"scope": "agents"}, f"unexpected inspect args: {args}"
-            return {"agents": list(self.agents.values())}
+            scope = args.get("scope")
+            if scope == "agents":
+                return {"agents": list(self.agents.values())}
+            if scope == "schedules":
+                return {"schedules": list(self.schedules)}
+            if scope == "budget":
+                return {"budget": dict(self.budget_state)}
+            raise AssertionError(f"unexpected inspect args: {args}")
 
         if tool == "query":
             self.queries.append(dict(args))
@@ -291,6 +307,16 @@ class MockEkip022Kernel:
 
         if tool == "subscribe":
             self.subscribes.append(dict(args))
+            if args.get("repeat") and isinstance(args.get("filter"), dict):
+                self.schedules.append(
+                    {
+                        "key": self.scheduler_key,
+                        "stopped": False,
+                        "has_filter": True,
+                        "timer_ms": args.get("timer"),
+                        "filter": dict(args["filter"]),
+                    }
+                )
             return {"ok": True}
 
         if tool == "emit":
@@ -1626,6 +1652,108 @@ class RecoveryContractTests(unittest.TestCase):
         k3.set_human_recovery("work", {"paused": False, "max_attempts": 5})
         d_bud = sched3.dispatch_initial("job_low_bud", _make_body())
         self.assertEqual((d_bud.decision, d_bud.reason), ("blocked", "insufficient_budget"))
+
+    # =========================================================================
+    # 10. Playbook wake-path (`grid.wake`) & `pulse.signal` integration tests
+    # =========================================================================
+
+    def test_grid_wake_unchanged_without_approved_pool(self):
+        k = MockEkip022Kernel()
+        k.append_raw(
+            space="grid",
+            by="surveyor",
+            body=json.dumps({"grid": 1, "kind": "area", "area": "billing", "signals": [], "files": ["src/**"], "risk": 2}),
+        )
+        opening = {
+            "agent": k.scheduler_key,
+            "mcp": {"url": "http://127.0.0.1:1/mcp", "token": "unused"},
+            "digest": {"seed": {"body": json.dumps({"grid": "grid"})}},
+        }
+        decisions = grid.wake(opening, call=k.call, clock=k.clock)
+        self.assertEqual(decisions, [])
+        # Only the grid subscription was armed — NO ekip-recovery-v1 sub and NO query({"recovery": ...}).
+        self.assertEqual(k.subscribes, [{"filter": {"in": ["grid"]}, "repeat": True}])
+        self.assertFalse(any("recovery" in q for q in k.queries))
+        self.assertTrue(any("next" in (e.get("tags") or []) for e in k.emits))
+
+        # Second wake does not re-subscribe or emit duplicate next.
+        k.subscribes.clear()
+        k.emits.clear()
+        grid.wake(opening, call=k.call, clock=k.clock)
+        self.assertEqual(k.subscribes, [])
+        self.assertEqual(k.emits, [])
+
+    def test_grid_wake_opted_in_subscribes_once_coalesces_timers_and_honors_pulse_suppression(self):
+        k, _ = self._build(FIXTURE_A_POOL)
+        w1, w2 = FIXTURE_A_POOL[0]["key"], FIXTURE_A_POOL[1]["key"]
+        k.append_raw(
+            space="grid",
+            by="surveyor",
+            body=json.dumps({"grid": 1, "kind": "area", "area": "billing", "signals": [], "files": ["src/**"], "risk": 3}),
+        )
+        # Human sets preference for claude-fable (w2) first.
+        k.set_human_recovery("work", {"prefer": ["claude-fable", "codex-astra"], "max_attempts": 2, "cooldown_ms": 5_000})
+
+        opening = {
+            "agent": k.scheduler_key,
+            "mcp": {"url": "http://127.0.0.1:1/mcp", "token": "unused"},
+            "digest": {
+                "seed": {
+                    "body": json.dumps(
+                        {
+                            "grid": "grid",
+                            "recovery": {
+                                "space": "work",
+                                "pool": FIXTURE_A_POOL,
+                                "search_timeout_ms": 10_000,
+                            },
+                        }
+                    )
+                }
+            },
+        }
+
+        # Wake 1: arms grid sub + ONE person-authored ekip-recovery-v1 sub + ONE coalesced timer,
+        # and dispatches dealt grid cell to preferred claude-fable (w2)!
+        d_wake1 = grid.wake(opening, call=k.call, clock=k.clock)
+        self.assertEqual(len(d_wake1), 1)
+        self.assertEqual((d_wake1[0].decision, d_wake1[0].worker), ("dispatched", w2))
+        filter_subs = [s for s in k.subscribes if "filter" in s]
+        timer_subs = [s for s in k.subscribes if "timer" in s]
+        self.assertEqual(len(filter_subs), 2)
+        self.assertIn(recovery.coordinator_recovery_subscription("work"), filter_subs)
+        self.assertEqual(len(timer_subs), 1)
+
+        # Wake 2 (after pause): ZERO new repeating subscriptions; pauses cleanly!
+        k.subscribes.clear()
+        k.set_human_recovery("work", {"paused": True, "prefer": ["claude-fable", "codex-astra"]})
+        k.advance(1_000)
+        k.set_agent(
+            w2,
+            "claude-fable",
+            last_how="failed",
+            last_signal={"wake": "wk_gw1", "reason": "provider_unavailable", "source": "provider", "no_work": True, "retry_at_ms": None},
+        )
+        d_wake2 = grid.wake(opening, call=k.call, clock=k.clock)
+        self.assertEqual([s for s in k.subscribes if "filter" in s], [])
+        self.assertEqual((d_wake2[0].decision, d_wake2[0].reason), ("blocked", "recovery_paused"))
+
+        # Verify `pulse.signal()` suppresses `reason="recover"` when an opted-in recovery task is paused/blocked,
+        # while remaining unchanged when `ctx["recovery"]` is empty!
+        board = {"head": "a" * 40, "areas": [{"area": "billing"}], "options": [{"area": "billing", "path": "history", "why": "empty", "risk": 3}]}
+        prev_msg = pulse.signal(board, {"lead": "lead", "active": set(), "previous": None, "checkpoint": {}, "progress": 0, "survey": 0, "last": 0}, 5_000)
+        ctx_plain = {"lead": "lead", "active": set(), "previous": prev_msg, "checkpoint": {}, "progress": 0, "survey": 0, "last": 5_000, "recovery": {}}
+        self.assertEqual(pulse.signal(board, ctx_plain, 200_000)["reason"], "recover")
+        ctx_paused = dict(ctx_plain, recovery={"grid-billing-history": {"decision": "blocked", "reason": "recovery_paused"}})
+        self.assertEqual(pulse.signal(board, ctx_paused, 200_000), prev_msg)
+
+        # Verify `read_live_budget` enforces token & USD ceilings and fails closed on errors.
+        self.assertEqual(recovery.read_live_budget(k.call, min_required=50)["remaining"], 40_000_000)
+        k.budget_state["used_tokens_today"] = 39_999_990
+        self.assertEqual(recovery.read_live_budget(k.call, min_required=50)["remaining"], 10)
+        k.budget_state["ceiling_usd"] = 1.0
+        k.budget_state["spent_usd"] = 1.0
+        self.assertEqual(recovery.read_live_budget(k.call, min_required=50)["remaining"], 0)
 
 
 if __name__ == "__main__":
