@@ -111,3 +111,43 @@ fn an_entry_that_hands_the_body_the_secret_the_proxy_holds_is_refused() {
     spec.secret_env.insert("ANTHROPIC_API_KEY".into(), "claude".into());
     assert!(spec.check().is_err());
 }
+
+#[test]
+fn two_provider_handoff_through_real_proxy_and_mcp() {
+    let bad = provider("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    let good = provider("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}");
+    let fake = |name: &str| vec![env!("CARGO_BIN_EXE_fake-acp").to_string(),format!("handoff-{name}")];
+    let mut bodies = BTreeMap::new();
+    bodies.insert("scheduler".into(), Spec { acp: fake("scheduler"), ..Spec::default() });
+    for (name, port, kind) in [("primary",bad.port,Provider::Anthropic),("backup",good.port,Provider::Openai)] {
+        let template = caller(port);
+        let mut route = template.metered.unwrap();
+        route.provider = kind;
+        bodies.insert(name.into(), Spec { acp:fake(name),env:template.env,metered:Some(route),..Spec::default() });
+    }
+    let b = served("022-pool-proxy", Profile::Sealed, bodies);
+    let owner = b.spawn("scheduler","scheduler","");
+    b.run(1);
+    let primary = b.spawn("first","primary",&owner.key);
+    let backup = b.spawn("second","backup",&owner.key);
+    b.run(3);
+    b.mention(&owner);
+    b.run(4);
+    assert_eq!(b.tagged("ekip-assignment-v1"),1,"{:?}",b.notes());
+    b.run(5);
+    let agents = b.serving.ask(|n| n.inspect(Some("agents")));
+    let row = agents["agents"].as_array().unwrap().iter().find(|r| r["key"]==primary.key).unwrap();
+    assert_eq!(row["last_signal"]["reason"],"provider_unavailable","{:?}",b.notes());
+    assert_eq!(row["last_signal"]["no_work"],true);
+    b.advance(2_000);
+    b.mention(&owner);
+    b.run(6);
+    assert_eq!(b.tagged("ekip-assignment-v1"),2,"{:?}",b.notes());
+    b.run(7);
+    b.advance(61_000);
+    assert_eq!(b.sessions().len(),7);
+    assert_eq!(b.tagged("finished-once"),1,"{:?}",b.notes());
+    assert_eq!(b.events("finished-once")[0].event.by,backup.key);
+    assert_eq!(bad.sent.lock().unwrap().len(),1);
+    assert_eq!(good.sent.lock().unwrap().len(),1);
+}

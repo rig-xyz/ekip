@@ -405,6 +405,17 @@ async fn run(script: &str) -> Result<(), Failure> {
     let outcome = match script {
         "asker" => asker(&agent).await,
         "answerer" => answerer(&agent).await,
+        "recovery-coordinator" => {
+            let board = agent.board();
+            if agent.first_wake() {
+                agent.must("emit", json!({"space":board,"recovery":{"max_attempts":2,"prefer":["local"]}})).await?;
+                agent.must("subscribe", json!({"repeat":true,"filter":{"in":[board],"tags":["ekip-recovery-v1"],"origin":"person"}})).await?;
+            }
+            let view = agent.must("query", json!({"recovery":board})).await?;
+            let tag = if view["effective"]["paused"] == true { "saw-pause" } else { "saw-defaults" };
+            agent.must("emit", json!({"space":board,"body":view.to_string(),"tags":[tag]})).await?;
+            Ok(())
+        }
         "steered" => steered(&agent).await,
         "reader" => reader(&agent).await,
         "caller" => caller(&agent).await,

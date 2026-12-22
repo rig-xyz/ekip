@@ -20,6 +20,7 @@ use std::time::Instant;
 mod tools;
 mod config_outbox;
 mod starter;
+mod steering;
 mod tui;
 
 #[derive(Parser)]
@@ -88,6 +89,25 @@ enum Command {
         cap: Option<u64>,
         #[arg(long = "as")]
         who: String,
+    },
+    /// Inspect or replace the person's live recovery overrides in a coordination space
+    Recovery {
+        #[arg(long = "in")]
+        space: String,
+        /// Coordinator name or key whose defaults to show alongside overrides
+        #[arg(long = "for")]
+        coordinator: Option<String>,
+        /// Replace the person's override layer with this JSON object
+        #[arg(long, conflicts_with_all = ["clear", "say"])]
+        set: Option<String>,
+        /// Apply one plain-language edit locally, e.g. "prefer codex over claude"
+        #[arg(long, conflicts_with = "clear")]
+        say: Option<String>,
+        /// Return all settings to the coordinator
+        #[arg(long)]
+        clear: bool,
+        #[arg(long = "as")]
+        who: Option<String>,
     },
     /// Append an event
     Emit {
@@ -2322,6 +2342,13 @@ fn talk(folder: &std::path::Path, initial: Option<WatchStart>) -> Result<()> {
             if line.is_empty() {
                 continue;
             }
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                if let Some(result) = steering::from_main(&k, &who, line) {
+                    let text = result.unwrap_or_else(|e| format!("Recovery settings unchanged · {e}"));
+                    println!("· {}", prompt::for_terminal(&text));
+                    continue;
+                }
+            }
             let tags: Vec<String> = to.iter().map(|key| kernel::lens::mention(key)).collect();
             if let Err(e) = me.emit(&main, line, &[], &tags, None, None) {
                 println!("· not sent: {e}");
@@ -2951,6 +2978,25 @@ fn run(cli: &Cli) -> Result<()> {
                 _ => session.grant(&to, what, on.as_deref(), *pass)?,
             };
             println!("{}", granted.id);
+        }
+        Command::Recovery { space: into, coordinator, set, say, clear, who } => {
+            let who = who.clone().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "me".to_string());
+            let me = k.session_as(&who)?;
+            if !me.is_person()? {
+                return Err(Error::Bad("recovery steering needs a person".into()));
+            }
+            let space = space(&k, into)?;
+            let key = coordinator.as_deref().map(|name| identity(&k, name)).transpose()?.unwrap_or_else(|| me.id());
+            if let Some(line) = say {
+                println!("{}", prompt::for_terminal(&steering::say(&k, &me, into, line)?));
+            } else if *clear || set.is_some() {
+                let strategy = serde_json::from_str(set.as_deref().unwrap_or("{}"))?;
+                let event = me.set_recovery(&space, &strategy)?;
+                println!("{}", event.id);
+            } else {
+                let view = me.recovery_strategy(&space, &key)?;
+                println!("{}", terminal_json(&serde_json::to_string(&view)?));
+            }
         }
         Command::Emit { space: into, body, body_file, refs, tags, weight, verdict, who } => {
             let body = match body_file {

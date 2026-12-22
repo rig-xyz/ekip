@@ -225,6 +225,7 @@ pub fn dearer(a: &Price, b: &Price) -> Price {
 /// of server-sent events, or one JSON body. What it holds is bounded: a line longer than
 /// `LINE_MAX` is skipped, and a body longer than `BODY_MAX` is not read.
 pub struct Scan {
+    refused: bool,
     provider: Provider,
     stream: bool,
     line: Vec<u8>,
@@ -244,7 +245,7 @@ pub const BODY_MAX: usize = 4 << 20;
 
 impl Scan {
     pub fn new(provider: Provider, content_type: &str) -> Scan {
-        Scan { provider, stream: content_type.contains("event-stream"), line: Vec::new(), skipping: false, body: Vec::new(), usage: Usage::default(), seen: false, model: None, complete: false }
+        Scan { refused: false, provider, stream: content_type.contains("event-stream"), line: Vec::new(), skipping: false, body: Vec::new(), usage: Usage::default(), seen: false, model: None, complete: false }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -284,6 +285,7 @@ impl Scan {
     }
 
     fn read(&mut self, v: &serde_json::Value) {
+        self.refused |= crate::recovery::refused(self.provider, v);
         let n = |v: &serde_json::Value| v.as_u64();
         let said = [&v["message"]["model"], &v["response"]["model"], &v["model"], &v["modelVersion"]].into_iter().find_map(|m| m.as_str());
         if let Some(model) = said {
@@ -340,7 +342,12 @@ impl Scan {
     }
 
     /// What the answer said it used, if it said, and which model it said answered.
-    pub fn finish(mut self) -> (Option<Usage>, Option<String>) {
+    pub fn finish(self) -> (Option<Usage>, Option<String>) {
+        let (usage, model, _) = self.finish_with_signal();
+        (usage, model)
+    }
+
+    pub(crate) fn finish_with_signal(mut self) -> (Option<Usage>, Option<String>, bool) {
         if self.stream {
             let line = std::mem::take(&mut self.line);
             if !self.skipping && !line.is_empty() {
@@ -357,7 +364,7 @@ impl Scan {
                 self.feed(b"\n");
             }
         }
-        ((self.seen && self.complete).then_some(self.usage), self.model)
+        ((self.seen && self.complete).then_some(self.usage), self.model, self.refused)
     }
 }
 

@@ -253,6 +253,53 @@ async fn play(script: &str, s: &mut Session, prompt: &str) -> Result<Value, Fail
         return Ok(json!({ "stopReason": "end_turn" }));
     }
     match script {
+        // Offline release rehearsal. A scheduler and two separate harnesses
+        // talk to a real node over MCP, with local stand-ins behind its proxy.
+        "handoff-scheduler" => {
+            if !told(prompt).first {
+                let t = told(prompt);
+                let kernel = s.kernel().await?;
+                let roster = call(&kernel, "inspect", json!({"scope":"agents"})).await?;
+                let agents = roster[0]["agents"].as_array().ok_or("no agents")?;
+                let one = agents.iter().find(|r| r["body"]=="primary").ok_or("no primary")?;
+                let two = agents.iter().find(|r| r["body"]=="backup").ok_or("no backup")?;
+                let history = call(&kernel,"query",json!({"filter":{"in":[t.board],"by":[t.me],"tags":["ekip-assignment-v1"]}})).await?;
+                let mut assignment = json!({"task":"example","worker":one["key"]});
+                if let Some(first) = history[0]["events"].as_array().and_then(|a| a.first()) {
+                    assignment["worker"] = two["key"].clone();
+                    assignment["previous"] = first["event"]["id"].clone();
+                    assignment["failed_wake"] = one["last_signal"]["wake"].clone();
+                }
+                let params = json!({"space":t.board, "body":"{\"revision\":\"r1\",\"budget\":17}", "assignment":assignment});
+                let a = call(&kernel,"emit",params.clone()).await?;
+                let b = call(&kernel,"emit",params).await?;
+                if a[0]["id"] != b[0]["id"] { return Err("duplicate assignment".into()); }
+                let _ = kernel.cancel().await;
+            }
+            Ok(json!({"stopReason":"end_turn"}))
+        }
+        "handoff-primary" | "handoff-backup" => {
+            let t = told(prompt);
+            if t.first {
+                let kernel = s.kernel().await?;
+                call(&kernel,"subscribe",json!({"filter":{"in":[t.board],"by":[t.seed.trim()],"tags":[format!("worker-{}",t.me)]},"repeat":true})).await?;
+                let _ = kernel.cancel().await;
+            } else {
+                let path = if script == "handoff-primary" {"messages"} else {"responses"};
+                let endpoint = std::env::var("MODEL")?;
+                if !endpoint.starts_with("http://127.0.0.1:") {return Err("expected local fixture".into());}
+                let body = r#"{"model":"stand-in","max_tokens":20,"messages":[]}"#;
+                let mut answer = ureq::post(format!("{endpoint}/v1/{path}"))
+                    .header("authorization", format!("Bearer {}", std::env::var("KEY")?))
+                    .header("content-type","application/json")
+                    .send(body)?;
+                answer.body_mut().read_to_string()?;
+                let kernel = s.kernel().await?;
+                call(&kernel,"emit",json!({"space":t.board,"body":"done","tags":["finished-once"]})).await?;
+                let _ = kernel.cancel().await;
+            }
+            Ok(json!({"stopReason":"end_turn"}))
+        }
         "listens" => listens(s, prompt).await,
         // its second session runs a tool, which leaves a file, and then fails; the others
         // say one word and end

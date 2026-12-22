@@ -70,6 +70,27 @@ pub fn specs() -> Vec<Spec> {
                     "file": { "type": "string", "description": "In place of body: the path of a file inside your folder. The event carries the file's bytes, at most 4 MiB. Not a link, and not outside your folder." },
                     "refs": { "type": "array", "items": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
+                    "recovery_revision": {"type":"string","description":"When editing coordinator defaults, use the revision returned by query recovery to avoid overwriting newer decisions."},
+                    "recovery": {
+                        "type": "object", "additionalProperties": false,
+                        "description": "Replace your own recovery defaults in a plain space. Use space, recovery and optionally recovery_revision. An empty object clears your settings. Person overrides take precedence.",
+                        "properties": {
+                            "paused": {"type":"boolean"},
+                            "prefer": {"type":"array","items":{"type":"string"}},
+                            "max_attempts": {"type":"integer","minimum":1},
+                            "cooldown_ms": {"type":"integer","minimum":0},
+                            "target_parallelism": {"type":"integer","minimum":1}
+                        }
+                    },
+                    "assignment": {
+                        "description": "Optional persistent assignment in a plain space. Use only space and body with this. On handoff supply both the prior assignment id and failed wake.",
+                        "type": "object", "additionalProperties": false, "required": ["task","worker"],
+                        "properties": {
+                            "task": {"type":"string"}, "worker": {"type":"string"},
+                            "previous": {"type":"string"}, "failed_wake": {"type":"string"},
+                            "strategy_revision": {"type":"string","description":"Revision from query recovery. Reject a new decision if steering changed."}
+                        }
+                    },
                     "weight": { "type": "integer" }
                 },
                 "required": ["space"],
@@ -82,6 +103,7 @@ pub fn specs() -> Vec<Spec> {
             schema: json!({
                 "type": "object",
                 "properties": {
+                    "recovery": {"type":"string","description":"Give only the coordination space name or id to read swarm defaults, human overrides, effective strategy and revision."},
                     "filter": filter_schema(),
                     "cursor": { "type": "string", "description": "The cursor a previous query with the same filter returned. Empty: from the beginning." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Default 50." },
@@ -259,6 +281,10 @@ pub const QUERY_MAX: usize = 500;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Emit {
+    #[serde(default, deserialize_with = "crate::event::present")]
+    recovery_revision: Option<String>,
+    recovery: Option<crate::strategy::Strategy>,
+    assignment: Option<crate::assignment::Assignment>,
     space: String,
     body: Option<String>,
     file: Option<String>,
@@ -412,6 +438,28 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
     match tool {
         "emit" => {
             let a: Emit = args(tool, value)?;
+            if let Some(strategy) = a.recovery {
+                if a.assignment.is_some() || a.body.is_some() || a.file.is_some() || !a.tags.is_empty() || !a.refs.is_empty() || a.verdict.is_some() || a.weight.is_some() {
+                    return bad("emit: recovery takes only space and optional recovery_revision");
+                }
+                return Ok(json!({"id":session.set_recovery_at(&a.space, &strategy, a.recovery_revision.as_deref())?.id}));
+            }
+            if a.recovery_revision.is_some() {
+                return bad("emit: recovery_revision requires recovery");
+            }
+            if a.tags.iter().any(|t| t == crate::strategy::MARK) {
+                return bad("emit: use recovery to set a strategy");
+            }
+            if let Some(assignment) = a.assignment {
+                if a.file.is_some() || !a.tags.is_empty() || !a.refs.is_empty() || a.verdict.is_some() || a.weight.is_some() {
+                    return bad("emit: assignment takes only space and body");
+                }
+                let (Some(body),Some(inspect)) = (a.body,host.inspect) else {return bad("emit: assignment needs a body and a live node")};
+                return Ok(json!({"id":session.assign(&a.space,body,assignment,inspect)?.id}));
+            }
+            if a.tags.iter().any(|t| t == crate::assignment::MARK) {
+                return bad("emit: use assignment to create a worker assignment");
+            }
             let (content, from_file) = match (a.body, a.file) {
                 (Some(body), None) => (Content::Text(body), None),
                 (None, Some(path)) => {
@@ -460,6 +508,13 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
             Ok(said)
         }
         "query" => {
+            if let Some(space) = value.get("recovery").and_then(Value::as_str) {
+                if value.as_object().is_none_or(|args| args.len() != 1) {
+                    return bad("query: use recovery alone");
+                }
+                let space = session.k.space_named(&session.id(), space)?;
+                return Ok(serde_json::to_value(session.recovery_strategy(&space, &session.id())?)?);
+            }
             let a: Query = args(tool, value)?;
             let limit = a.limit.unwrap_or(50).clamp(1, QUERY_MAX);
             let (found, next) = match a.undone {

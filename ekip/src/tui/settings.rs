@@ -5,6 +5,7 @@ use kernel::holds::State;
 use kernel::{body, prompt, Error, Kernel, Result};
 
 const USAGE: &str = "/budget 15M  ·  /model <name> <model>  ·  /effort <name> low|medium|high|max";
+const RECOVERY: &str = "/recovery <space> [pause | resume | prefer <bodies…> | attempts <n> | cooldown <ms> | width <n> | clear]";
 
 fn notice(app: &mut App, text: &str) {
     app.push_main(FeedItem {
@@ -39,6 +40,11 @@ fn budget(k: &Kernel) -> Result<String> {
 
 fn edit(k: &Kernel, person: Option<&str>, app: &mut App, words: &[&str]) -> Result<()> {
     match words {
+        ["/recovery"] => {
+            notice(app, RECOVERY);
+            notice(app, "In #main try “Pause recovery” or “For recovery in #work, prefer codex over claude and wait 30 seconds between attempts”.");
+            return Ok(());
+        }
         ["/budget"] => {
             notice(app, &budget(k)?);
             return Ok(());
@@ -51,6 +57,7 @@ fn edit(k: &Kernel, person: Option<&str>, app: &mut App, words: &[&str]) -> Resu
                 }
             }
             notice(app, USAGE);
+            notice(app, RECOVERY);
             notice(app, "Budget changes apply now. Model and effort defaults apply to future sessions without overrides.");
             return Ok(());
         }
@@ -61,6 +68,30 @@ fn edit(k: &Kernel, person: Option<&str>, app: &mut App, words: &[&str]) -> Resu
         return Err(Error::Bad("Only a person can change settings here".into()));
     }
     match words {
+        ["/recovery", name, args @ ..] => {
+            let space = k.space_named(&me.id(), name)?;
+            let human = if args.is_empty() {
+                me.recovery_strategy(&space, &me.id())?.human
+            } else {
+                let invalid = || Error::Bad(RECOVERY.into());
+                me.edit_recovery_overrides(&space, |settings| {
+                    match args {
+                        ["pause"] => settings.paused = Some(true),
+                        ["resume"] => settings.paused = None,
+                        ["prefer", names @ ..] if !names.is_empty() => settings.prefer = Some(names.iter().map(|s| s.to_string()).collect()),
+                        ["attempts", n] => settings.max_attempts = Some(n.parse().map_err(|_| invalid())?),
+                        ["cooldown", n] => settings.cooldown_ms = Some(n.parse().map_err(|_| invalid())?),
+                        ["width", n] => settings.target_parallelism = Some(n.parse().map_err(|_| invalid())?),
+                        ["clear"] => *settings = Default::default(),
+                        _ => return Err(invalid()),
+                    }
+                    Ok(())
+                })?
+            };
+            let json = serde_json::to_string(&human)?;
+            let summary = if json == "{}" { "none, coordinator defaults apply" } else { &json };
+            notice(app, &format!("Recovery overrides for {name} · {summary}"));
+        }
         ["/budget", amount] => {
             let n = crate::tokens(amount)?;
             if n == 0 {
@@ -99,8 +130,14 @@ fn edit(k: &Kernel, person: Option<&str>, app: &mut App, words: &[&str]) -> Resu
 
 /// Consume these commands even on error so they never become a chat instruction.
 pub(super) fn handle(k: &Kernel, person: Option<&str>, app: &mut App, line: &str) -> bool {
+    if app.active_space == prompt::FIRST_SPACE && !line.starts_with('/') {
+        if let Some(result) = person.and_then(|who| crate::steering::from_main(k, who, line)) {
+            notice(app, &result.unwrap_or_else(|e| format!("Recovery settings unchanged · {e}")));
+            return true;
+        }
+    }
     let mut parts = line.split_whitespace();
-    if !matches!(parts.next(), Some("/config" | "/budget" | "/model" | "/effort")) {
+    if !matches!(parts.next(), Some("/config" | "/budget" | "/model" | "/effort" | "/recovery")) {
         return false;
     }
     if app.active_space != prompt::FIRST_SPACE {
