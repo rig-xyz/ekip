@@ -203,8 +203,13 @@ def reduce_grid(rows: list[dict[str, Any]], now_ms: int, started_ms: int = DEFAU
                     continue
                 c["settled"], c["claim"], c["taken"] = rec, None, None
             elif r in SETTLING:
-                if c["claim"] is not None and r == "fixed":
-                    continue  # a claim nobody else confirmed cannot be closed by a fix
+                if c["claim"] is not None:
+                    # A claim is closed only by another writer's verdict. Any other result while
+                    # it waits, a fix or a second run of the path that found nothing, leaves it
+                    # waiting: otherwise a later "holds" would silently drop a claimed defect.
+                    c["passed_over"] = c.get("passed_over", 0) + 1
+                    c["taken"] = None
+                    continue
                 c["settled"], c["claim"], c["taken"] = rec, None, None
         elif kind == "next":
             last_next = d
@@ -255,6 +260,8 @@ def reduce_grid(rows: list[dict[str, Any]], now_ms: int, started_ms: int = DEFAU
                     entry["why"] = "changed"
             if c and c["self_checked"]:
                 entry["self_checked"] = c["self_checked"]
+            if c and c.get("passed_over"):
+                entry["passed_over"] = c["passed_over"]
             grid.append(entry)
 
     return {"areas": [a for a in areas.values() if not a["gone"]], "cells": grid, "last_next": last_next}

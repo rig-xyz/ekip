@@ -4,8 +4,7 @@
 Standard library only. Zero text parsing. Zero live model calls.
 
 Callable with injected `call(tool, args)`, `clock()`, `budget`, and approved
-worker `pool`, so it runs offline in a clean v0.2.1 checkout before the Rust
-kernel 0.2.2 branch or the live playbook checkout merges.
+worker `pool`, so it can be tested without a node.
 """
 
 from __future__ import annotations

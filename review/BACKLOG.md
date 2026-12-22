@@ -140,3 +140,5 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 - Six `step6f` tests that make a bare remote fail on a machine with `safe.bareRepository=explicit`. At least two fail in the tests' own git calls; whether the gh_pr path also fails there is not checked.
 - `cargo mutants` gets no passing baseline here: its copy of the tree misses `connectors/gh_pr.py`.
 - Finished agents that are still armed hold slots under `--max-agents`: the lead could not start fixes until they were undone.
+- The quality playbook's launcher sets up no backup workers, so a provider outage still stops its work. `examples/playbook/RECOVERY.md` lists what is missing.
+- In the playbook's grid, a confirmed defect that nobody fixed yet is still dropped when a later run of the same path says "holds".

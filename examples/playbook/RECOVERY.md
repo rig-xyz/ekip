@@ -1,4 +1,4 @@
-# Ekip 0.2.2 Playbook Recovery Scheduler (`recovery.py`)
+# Playbook recovery scheduler (`recovery.py`)
 
 `examples/playbook/recovery.py` is an optional reference implementation and deterministic executor for **Contract v1** cross-provider recovery on opted-in playbook work, wired directly into the actual playbook script-agent wake path (`examples/playbook/grid.py::wake`) and HQ pulse projection (`examples/playbook/pulse.py`).
 
@@ -6,7 +6,7 @@ It is standard-library-only Python, performs zero free-text parsing, uses **no s
 
 ## Shared Recovery Preferences (Kernel `ekip-recovery-v1`)
 
-Live recovery preferences live in the Ekip 0.2.2 kernel's space-scoped strategy (`astra/ekip-022-recovery`):
+Live recovery preferences live in the kernel, per space (see [Worker recovery](../../docs/recovery.md)):
 
 - **Read before each decision:** `RecoveryScheduler` calls `query({"recovery": space})` before every dispatch and handoff decision, receiving `{revision, swarm, human, effective}` (sparse objects with optional `paused`, `prefer`, `max_attempts`, `cooldown_ms`, `target_parallelism`), and always executes against `effective` (human overrides win by field).
 - **Coordinator self-steering:** `set_swarm_preferences({...})` emits `{"space": space, "recovery": {...}}`; `clear_swarm_preferences()` emits `{}`.
@@ -49,13 +49,13 @@ python3 -IB examples/playbook/test_playbook.py -v
 python3 -IB -m unittest discover -s examples/playbook -p 'test_recovery.py' -v
 ```
 
-Run the real temporary Ekip 0.2.2 node wake-path rehearsal (local loopback HTTP stand-in providers + ACP stand-in workers + actual `grid.py`, zero external network, zero paid models):
+Run the real temporary node wake-path rehearsal (local loopback HTTP stand-in providers + ACP stand-in workers + actual `grid.py`, zero external network, zero paid models):
 
 ```bash
-EKIP_BIN=/path/to/ekip-0.2.2 python3 -IB examples/playbook/test_wake_recovery.py -v
+EKIP_BIN=/path/to/ekip python3 -IB examples/playbook/test_wake_recovery.py -v
 ```
 
-`test_wake_recovery.py` proves end-to-end on a real temporary Ekip 0.2.2 node:
+`test_wake_recovery.py` proves end-to-end on a real temporary node:
 - Unchanged `grid.py` behavior without `recovery.pool` (1 grid sub, `next` dealt, zero recovery events).
 - One-time person-authored `ekip-recovery-v1` subscription (stays at 2 repeating filter subs across restart and all wakes).
 - Live preference change via `ekip recovery --set` routing initial dispatch to `codex` with `strategy_revision`.
@@ -63,10 +63,8 @@ EKIP_BIN=/path/to/ekip-0.2.2 python3 -IB examples/playbook/test_wake_recovery.py
 - One eligible operational outage handoff (real proxy HTTP 503 → kernel `provider_unavailable` / `no_work: true` → kernel `ekip-assignment-v1` `attempt-2` transfer to `codex` → fenced completion).
 - Zero transfers on structured provider refusal (real proxy `{"stop_reason":"refusal"}` → kernel `policy_refusal` / `needs_review` → zero handoffs).
 
-## Remaining Integration Gaps
+## Not wired yet
 
-1. **Launcher & starter provisioning (`launch.py`, `starter.json`):** `launch.py` and `starter.json` are copied verbatim to preserve existing 0.2.1 behavior; adding an optional CLI flag / starter template to register dedicated pool workers (each with `worker_subscription`) and spawn `grid.py` with `seed.recovery.pool` belongs to the 0.2.2 starter rollout once `astra/ekip-022-recovery` and the playbook branch merge.
-2. **Real-harness model worker bootstrap prompt:** Dedicated model workers (`claude`, `codex`, `agy`) need a brief bootstrap instruction in the 0.2.2 starter to arm `worker_subscription` once on creation, recheck `check_worker_ownership` before acting, and attach `assignment` to checkpoints/results.
-3. **Optional kernel polish (`closed_at_ms` on `inspect`):** `inspect({"scope": "agents"})` does not currently include `closed_at_ms`; `recovery.py` safely handles this via `cur.at_ms + cooldown_ms` pre-checking plus catching `"recovery cooldown has not elapsed"` into `waiting_cooldown`.
-4. **Post-cooldown fresh-wake policy:** Decide at the operator/playbook layer how a cooled-down failed worker receives a fresh healthy wake before re-entering the ready pool.
-5. **`launch.py::fingerprint()`:** When `recovery.py` becomes part of the installed starter, include `recovery.py` in `launch.fingerprint()` if desired (left unchanged for now so existing installations keep identical fingerprints).
+- `launch.py` and `starter.json` do not register dedicated pool workers, so a normal run never hands work over.
+- A model worker needs a short instruction to subscribe once, to check that it still owns a task before acting, and to attach the assignment to its results.
+- A worker that failed needs a new successful wake before it can take work again. Nothing gives it one.

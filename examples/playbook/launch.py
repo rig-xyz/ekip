@@ -54,7 +54,7 @@ def cli(binary, repo, *args):
 
 
 def fingerprint():
-    names = ["starter.json", "starter.md", "pulse.py", "review.py", "grid.py"]
+    names = ["starter.json", "starter.md", "pulse.py", "review.py", "grid.py", "recovery.py"]
     names.extend(
         i["file"] for i in json.loads((HERE / "starter.json").read_text())["items"]
     )

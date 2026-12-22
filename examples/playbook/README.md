@@ -7,7 +7,7 @@ review on its exact commit.
 
 ## Start on macOS
 
-From the Ekip checkout, with the released Ekip 0.2.1, Python 3, Git and your local harnesses installed, run
+From the Ekip checkout, with Ekip, Python 3, Git and your local harnesses installed, run
 
 ```bash
 python3 -IB examples/playbook/launch.py --binary "$(command -v ekip)" \
@@ -50,7 +50,7 @@ The grid ranks reviews, repairs, changed areas, stalled work and unexplored path
 records the reason for team size and next steps in a mission checkpoint. The seven active
 functional paths cover history, test sensitivity, properties, bounded inputs, state models,
 ordering and faults, and recurring mistakes. The advisory and permissions pages are inactive.
-The standalone grid and trial scripts are older diagnostics. Use the launcher exports for HQ.
+The standalone grid script is an older diagnostic. Use the launcher exports for HQ.
 
 ## Evidence
 
@@ -71,9 +71,14 @@ the app checkout for a direct bridge check.
 ```bash
 python3 -IB test_grid.py
 python3 -IB test_playbook.py
-EKIP_BIN="$(command -v ekip)" python3 -IB rehearsal.py
+python3 -IB test_recovery.py
+EKIP_BIN="$(command -v ekip)" python3 -IB test_wake_recovery.py
 ```
 
-The rehearsal installs twice in a temporary home, imports fixture records, substitutes
-scripted bodies and checks the wake count, independent receipt and return to idle.
-It does not exercise live model decisions or the upstream fetch.
+The last one starts a temporary node with stand-in workers and providers, and needs an Ekip
+with `ekip recovery`. It does not exercise live model decisions or the upstream fetch.
+
+## When a provider is down
+
+[RECOVERY.md](RECOVERY.md) describes moving unstarted work to a worker on another model. It is
+off in this starter: `launch.py` does not set up the backup workers.

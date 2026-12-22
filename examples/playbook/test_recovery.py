@@ -22,7 +22,7 @@ import recovery  # noqa: E402
 class MockEkip022Kernel:
     """Offline mock of Ekip 0.2.2 Contract v1 MCP tools (`inspect`, `query`, `emit`, `subscribe`).
 
-    Mirrors Astra's Rust kernel checks (`assignment.rs`, `recovery.rs`, `node.rs`, `tools.rs`):
+    Mirrors the kernel's checks (`assignment.rs`, `recovery.rs`, `node.rs`, `tools.rs`):
       - Assignment emits carry ONLY `space`, `body`, and `assignment` (no extra options).
       - Generates exact kernel tags (`ekip-assignment-v1`, `task-*`, `worker-*`, `attempt-*`,
         and `after-*`, `failure-*` on handoffs).

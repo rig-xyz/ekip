@@ -125,6 +125,16 @@ class Claims(unittest.TestCase):
         cell = [c for c in log.state()["cells"] if c["path"] == "properties"][0]
         self.assertEqual(cell["why"], "replay")
 
+    def test_a_later_run_that_found_nothing_does_not_drop_a_waiting_claim(self) -> None:
+        for result in ("holds", "nothing", "blocked", "skip"):
+            log = Log()
+            log.area("billing", ["pure"])
+            log.cell("billing", "properties", "claimed", by="finder")
+            log.cell("billing", "properties", "started", by="second")
+            log.cell("billing", "properties", result, by="second")
+            cell = [c for c in log.state()["cells"] if c["path"] == "properties"][0]
+            self.assertEqual((cell["state"], cell["why"], cell["passed_over"]), ("claimed", "replay", 1), result)
+
     def test_another_writer_confirms_then_the_cell_is_dealt_for_a_fix_then_done(self) -> None:
         log = Log()
         log.area("billing", ["pure"])
