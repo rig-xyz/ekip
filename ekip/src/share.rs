@@ -797,6 +797,9 @@ impl HostBridge {
                 if !is_hash(pk) {
                     return bad("client pubkey must be a 64-hex Ed25519 public key");
                 }
+                if pk == self.state.room_host_key {
+                    return bad("client pubkey cannot be the room host's public key");
+                }
                 if self.state.guests.values().any(|g| g.pubkey == pk) {
                     return bad("client pubkey is already used by another guest");
                 }
@@ -1417,7 +1420,7 @@ fn is_invite_or_guest_id(target: &str) -> bool {
 
     pub fn sync_push_log(&mut self, token: &str, writer: &str, data: &[u8]) -> Result<SyncReport> {
         let guest = self.authenticate(token)?;
-        if writer != guest.pubkey {
+        if writer != guest.pubkey || writer == self.state.room_host_key {
             return bad("guests may only push their own writer log");
         }
         if data.len() > MAX_HTTP_LOG_BYTES {
@@ -2600,7 +2603,12 @@ impl GuestBridge {
         let mut wrote_any = false;
         let mut missing_local_blob = false;
         for found in local_patches {
-            if found.event.by == guest_adapter_pub || self.state.local_to_room.contains(&found.event.id) {
+            // F1: only events a person wrote leave the guest through the mirror — never an agent's
+            // internal (clean or tainted) post, nor bridged outside events.
+            if found.event.by == guest_adapter_pub
+                || found.origin != Origin::Person
+                || self.state.local_to_room.contains(&found.event.id)
+            {
                 continue;
             }
             let bytes = match &found.event.body {

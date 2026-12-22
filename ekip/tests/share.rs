@@ -1411,3 +1411,110 @@ fn claim_refuses_a_public_key_another_guest_already_holds() {
     bridge.claim_invite(&inv.invite_id, &inv.secret, Some("mallory"), Some(&own.id())).unwrap();
     let _ = std::fs::remove_dir_all(hdir.parent().unwrap());
 }
+
+#[test]
+fn claim_refuses_room_host_key_without_spending_an_invite_use() {
+    let (hdir, hstate, _host) = init_swarm("share-host-pubkey", "alice");
+    let mut bridge = HostBridge::open_or_init(&hdir, Some(hstate), "alice", ShareOptions::default()).unwrap();
+    let inv = bridge
+        .create_invite(InviteSpec {
+            mode: ShareMode::Open,
+            label: "guest".into(),
+            expires_hours: 1,
+            max_uses: Some(2),
+            title: "t".into(),
+            brief: "b".into(),
+            repo_url: None,
+        })
+        .unwrap();
+    let first = bridge.claim_invite(&inv.invite_id, &inv.secret, Some("ann"), None).unwrap();
+    let host_key = bridge.sync_heads(&first.token).unwrap()["room_host_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let err = bridge
+        .claim_invite(&inv.invite_id, &inv.secret, Some("mallory"), Some(&host_key))
+        .expect_err("a guest must not claim the room host's public key");
+    assert!(err.to_string().contains("room host"), "{err}");
+    assert_eq!(bridge.state.guests.len(), 1);
+    assert_eq!(bridge.state.invites[&inv.invite_id].uses, 1);
+    // The second invite slot remains available for a fresh key.
+    let own = Identity::generate();
+    bridge.claim_invite(&inv.invite_id, &inv.secret, Some("bob"), Some(&own.id())).unwrap();
+    let _ = std::fs::remove_dir_all(hdir.parent().unwrap());
+}
+
+#[test]
+fn f1_guest_only_person_posts_after_join_leave_to_host() {
+    let (hdir, hstate, host) = init_swarm("guest-f1-host", "alice");
+    let (gdir, gstate, guest_swarm) = init_swarm("guest-f1-guest", "bob");
+    let alice = host.session_as("alice").unwrap();
+    let bob = guest_swarm.session_as("bob").unwrap();
+    let host_work = host.space_id("work").unwrap();
+    let host_patches = host.space_id("patches").unwrap();
+    let guest_work = guest_swarm.space_id("work").unwrap();
+    let guest_patches = guest_swarm.space_id("patches").unwrap();
+
+    // Pre-join person post in guest #patches must not leave after joining.
+    bob.emit(&guest_patches, "BEFORE JOIN: private draft", &[], &[], None, None).unwrap();
+
+    let clean_agent_key = Identity::generate();
+    bob.grant(&clean_agent_key.id(), What::Write, Some(&guest_patches), false).unwrap();
+    let tainted_agent_key = Identity::generate();
+    bob.grant(&tainted_agent_key.id(), What::Read, Some(&guest_work), false).unwrap();
+    bob.grant(&tainted_agent_key.id(), What::Write, Some(&guest_patches), false).unwrap();
+
+    let mut bridge = HostBridge::open_or_init(&hdir, Some(hstate), "alice", ShareOptions::default()).unwrap();
+    let inv = bridge
+        .create_invite(InviteSpec {
+            mode: ShareMode::Teammate,
+            label: "bob".into(),
+            max_uses: Some(1),
+            expires_hours: 1,
+            title: "t".into(),
+            brief: "b".into(),
+            repo_url: None,
+        })
+        .unwrap();
+    alice.emit(&host_work, "task from host", &[], &[], None, None).unwrap();
+    bridge.sync_once().unwrap();
+    let server = ShareServer::start(bridge, "127.0.0.1:0", None).unwrap();
+    let link = server.join_link(&inv);
+
+    let mut joined = GuestBridge::join_link(&gdir, Some(gstate), "bob", &link, Some("bob"), "work", "patches").unwrap();
+
+    // Clean agent and tainted agent both emit into guest #patches; neither may leave.
+    let clean_agent = guest_swarm.session(clean_agent_key);
+    clean_agent.emit(&guest_patches, "CLEAN AGENT DRAFT", &[], &[], None, None).unwrap();
+
+    let tainted_agent = guest_swarm.session(tainted_agent_key);
+    let _ = tainted_agent
+        .query(&Filter { spaces: vec![guest_work], ..Filter::default() }, &Cursor::default(), 50)
+        .unwrap();
+    assert!(tainted_agent.tainted());
+    tainted_agent.emit(&guest_patches, "TAINTED AGENT SECRET", &[], &[], None, None).unwrap();
+
+    // Person posts a legitimate patch after joining; this one must leave to the host.
+    bob.emit(&guest_patches, "AFTER JOIN: person patch", &[], &[], None, None).unwrap();
+
+    for _ in 0..2 {
+        joined.sync_once().unwrap();
+        server.bridge.lock().unwrap().sync_once().unwrap();
+    }
+
+    let (host_claims, _) = alice
+        .query(&Filter { spaces: vec![host_patches], ..Filter::default() }, &Cursor::default(), 50)
+        .unwrap();
+    drop(server);
+    let _ = std::fs::remove_dir_all(hdir.parent().unwrap());
+    let _ = std::fs::remove_dir_all(gdir.parent().unwrap());
+
+    let texts: Vec<&str> = host_claims
+        .iter()
+        .filter_map(|f| match &f.event.body {
+            kernel::Body::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["AFTER JOIN: person patch"], "only post-join person posts may leave guest #patches: {texts:?}");
+}
