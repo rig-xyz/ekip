@@ -421,3 +421,18 @@ fn s4_f3_a_session_that_ends_while_a_call_is_at_the_provider_is_charged_for_it()
     assert_eq!((m["cost"], m.get("unsettled")), (350, None), "{m:?}");
     let _ = caller.join();
 }
+
+/// A body the proxy cannot read as JSON is a body it cannot vet for work it does not count:
+/// a request that names a content-encoding, or is not JSON at all, would pass every check of
+/// `admitted` with its tools unseen, and go to the provider with the credential on it.
+#[test]
+fn a_body_the_proxy_cannot_read_is_not_sent_to_the_provider() {
+    let p = provider(STREAM);
+    let l = lease(p.port, &Arc::new(Ledger::default()));
+    for (extra, body) in [("content-encoding: gzip\r\n", "\u{1f}\u{8b}opaque"), ("", "not json at all"), ("", r#"["tools"]"#)] {
+        let request = format!("POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\n{}{extra}content-length: {}\r\n\r\n{body}", bearer(STAND_IN), body.len());
+        let answer = ask_raw(l.port(), request.as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 403"), "{extra}{body}: {answer}");
+    }
+    assert!(p.sent.lock().unwrap().is_empty());
+}
