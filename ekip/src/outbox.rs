@@ -697,3 +697,24 @@ impl Kernel {
         (self.clock)()
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // `cut` is a prefix, never longer than asked, and whole when it fits.
+        #[test]
+        fn cut_is_a_bounded_prefix(text in "\\PC{0,60}", max in 0usize..80) {
+            let got = cut(&text, max);
+            prop_assert!(got.len() <= max);
+            prop_assert!(text.starts_with(&got));
+            if text.len() <= max {
+                prop_assert_eq!(&got, &text);
+            }
+            // the longest such prefix: one more character would not fit
+            if let Some(next) = text[got.len()..].chars().next() { prop_assert!(got.len() + next.len_utf8() > max); }
+        }
+    }
+}

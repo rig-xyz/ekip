@@ -37,6 +37,9 @@ crossterm = "0.29.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+proptest = "1"
+
 [[bin]]
 name = "ekip"
 path = "src/main.rs"

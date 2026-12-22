@@ -352,24 +352,40 @@ fn call(shared: &Shared, mut client: TcpStream, id: u64) {
         return answer(&mut client, 503, "the session is over");
     }
     // only the model's own calls, and nothing in them the proxy cannot count (S4-F2)
-    let json: serde_json::Value = serde_json::from_slice(&asked.body).unwrap_or(serde_json::Value::Null);
-    if let Err(why) = admitted(ask.route.provider, &asked.method, &asked.path, &json) {
-        shared.counts.add("refused", 1);
-        journal(shared);
-        return answer(&mut client, 403, &why);
-    }
+    let vetted = readable(&asked.headers, &asked.body).and_then(|json| admitted(ask.route.provider, &asked.method, &asked.path, &json).map(|()| json));
+    let json = match vetted {
+        Ok(json) => json,
+        Err(why) => {
+            shared.counts.add("refused", 1);
+            journal(shared);
+            return answer(&mut client, 403, &why);
+        }
+    };
 
     // the most it can cost, held before it is sent
     let (model, output) = meter::asked(ask.route.provider, &asked.path, &json);
     let priced = model.as_deref().and_then(|m| ask.prices.of(m));
     let price: Price = priced.unwrap_or_else(|| ask.prices.most());
     let held = meter::worst(&price, asked.body.len() as u64, output, meter::refers_elsewhere(&json));
-    if !ask.ledger.reserve(&ask.session, held) {
-        shared.counts.add("refused", 1);
-        journal(shared);
-        return answer(&mut client, 400, "the day's spending ceiling is reached: this call is not sent. A person can raise the ceiling.");
+    // Reserved and entered as in flight under one lock, after a look at `closing`: `finish`
+    // sets `closing` before it takes this lock to charge what is held, so a call is either
+    // charged by it or turned away here, and none is sent after the session has ended.
+    {
+        let mut flying = shared.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.closing.load(Ordering::SeqCst) {
+            drop(flying);
+            shared.counts.add("refused", 1);
+            journal(shared);
+            return answer(&mut client, 503, "the session is over: this call is not sent");
+        }
+        if !ask.ledger.reserve(&ask.session, held) {
+            drop(flying);
+            shared.counts.add("refused", 1);
+            journal(shared);
+            return answer(&mut client, 400, "the day's spending ceiling is reached: this call is not sent. A person can raise the ceiling.");
+        }
+        flying.insert(id, held);
     }
-    shared.inflight.lock().unwrap_or_else(|p| p.into_inner()).insert(id, held);
     shared.counts.add("calls", 1);
     if priced.is_none() {
         shared.counts.add("unpriced", 1);
@@ -518,6 +534,71 @@ pub fn admitted(provider: Provider, method: &str, path: &str, body: &serde_json:
         return Err(format!("{route} is not a call a model session makes: only the model's own calls go through this proxy"));
     }
     uncounted(provider, body).map_or(Ok(()), |what| Err(format!("{what} makes the provider do work this proxy does not count, and is not sent")))
+}
+
+/// The body of a call, when the proxy reads in it what the provider will: plain JSON, one
+/// object, no name given twice. Anything else could hide from `admitted` and from the ceiling
+/// what the provider would then act on, so it is refused and never taken for an empty call.
+fn readable(headers: &[(String, Vec<u8>)], body: &[u8]) -> std::result::Result<serde_json::Value, String> {
+    if headers.iter().any(|(n, v)| n == "content-encoding" && !v.trim_ascii().eq_ignore_ascii_case(b"identity")) {
+        return Err("the body is compressed or encoded, so this proxy cannot check it: send plain JSON".into());
+    }
+    match serde_json::from_slice::<Once>(body) {
+        Ok(Once(json)) if json.is_object() => Ok(json),
+        Ok(_) => Err("the body is not a JSON object, so this proxy cannot check it".into()),
+        Err(why) => Err(format!("the body is not JSON this proxy can check: {why}")),
+    }
+}
+
+/// JSON in which no object names a member twice. `serde_json` keeps the last of two and a
+/// provider may keep the first, so such a body can say one thing here and another there.
+struct Once(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Once {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        struct Reader;
+        impl<'de> serde::de::Visitor<'de> for Reader {
+            type Value = Once;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Once, E> {
+                Ok(Once(serde_json::Value::Null))
+            }
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Once, E> {
+                Ok(Once(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Once, E> {
+                Ok(Once(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Once, E> {
+                Ok(Once(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Once, E> {
+                Ok(Once(v.into()))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Once, E> {
+                Ok(Once(v.into()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Once, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Once(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Once(items.into()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Once, A::Error> {
+                let mut members = serde_json::Map::new();
+                while let Some((name, Once(member))) = map.next_entry::<String, Once>()? {
+                    if members.insert(name, member).is_some() {
+                        return Err(serde::de::Error::custom("an object names a member twice"));
+                    }
+                }
+                Ok(Once(members.into()))
+            }
+        }
+        from.deserialize_any(Reader)
+    }
 }
 
 /// What in an allowed call makes the provider do work, or spend, that its answer's usage does

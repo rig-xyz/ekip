@@ -178,9 +178,13 @@ fn plain_git(dir: &Path, args: &[&str]) -> Result<String> {
 /// The same, with an index of the node's own in place of the worktree's, when one is given.
 fn git_with(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    // A repository with a separate git folder is listed by that folder. Git runs in one only
+    // when it is named as such, if `safe.bareRepository` is `explicit`.
+    if !dir.join(".git").exists() && dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        command.args(["--git-dir", "."]);
+    }
     command
-        .arg("-C")
-        .arg(dir)
         .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "user.name=ekip", "-c", "user.email=ekip@localhost"])
         .args(args)
         .env_remove("GIT_DIR")
@@ -631,6 +635,17 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_is_named_only_while_it_has_a_worktree_or_a_known_base() {
+        let mut record = Record { repo: PathBuf::from("/r"), branch: "ekip/a-0001".into(), base: None, path: None, used: 0, kept: vec![], saved: None };
+        assert_eq!(record.branch_now(), None, "a branch removed with its worktree is not there to name");
+        record.base = Some("abc".into());
+        assert_eq!(record.branch_now(), Some("ekip/a-0001"));
+        record.base = None;
+        record.path = Some(PathBuf::from("/w"));
+        assert_eq!(record.branch_now(), Some("ekip/a-0001"));
+    }
+
+    #[test]
     fn save_temp_paths_are_unique_within_a_process() {
         let dir = Path::new("/tmp/ekip-worktree-tmp-test");
         let a = save_temp_path(dir);
@@ -667,6 +682,32 @@ mod tests {
         assert!(!has_cargo(&dir), "an untracked one does not count");
         plain_git(&dir, &["add", "sub/Cargo.toml"]).unwrap();
         assert!(has_cargo(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_way_git_says_a_lock_is_held_is_told_alone() {
+        for said in ["x.lock: file exists", "unable to create x.lock", "x.lock unable to lock", "x.lock is locked"] {
+            assert!(locked(said), "{said}");
+        }
+        assert!(!locked("a file exists"), "a refusal that names no lock file is not a held lock");
+        assert!(!locked("x.lock is fine"));
+        assert!(locked("worktree is locked"));
+        assert!(!locked("the branch is locked"), "locked, but not a worktree");
+        assert!(!locked("a worktree is here"));
+    }
+
+    #[test]
+    fn the_repository_of_a_folder_is_its_top_unless_that_checkout_ignores_the_folder() {
+        let dir = repo("repo-of");
+        let top = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(repo_of(&dir), Some(top.clone()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        assert_eq!(repo_of(&dir.join("sub")), Some(top.clone()), "a folder the checkout does not ignore");
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "kept/\n").unwrap();
+        assert_eq!(repo_of(&dir.join("kept")), None, "an ignored folder is not in the checkout");
+        assert_eq!(repo_of(&dir.join("nowhere")), None, "a folder that is not there");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

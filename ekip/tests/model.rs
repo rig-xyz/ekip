@@ -421,3 +421,42 @@ fn s4_f3_a_session_that_ends_while_a_call_is_at_the_provider_is_charged_for_it()
     assert_eq!((m["cost"], m.get("unsettled")), (350, None), "{m:?}");
     let _ = caller.join();
 }
+
+/// A body the proxy cannot read as JSON is a body it cannot vet for work it does not count:
+/// a request that names a content-encoding, or is not JSON at all, would pass every check of
+/// `admitted` with its tools unseen, and go to the provider with the credential on it.
+#[test]
+fn a_body_the_proxy_cannot_read_is_not_sent_to_the_provider() {
+    let p = provider(STREAM);
+    let l = lease(p.port, &Arc::new(Ledger::default()));
+    for (extra, body) in [("content-encoding: gzip\r\n", "\u{1f}\u{8b}opaque"), ("", "not json at all"), ("", r#"["tools"]"#)] {
+        let request = format!("POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\n{}{extra}content-length: {}\r\n\r\n{body}", bearer(STAND_IN), body.len());
+        let answer = ask_raw(l.port(), request.as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 403"), "{extra}{body}: {answer}");
+    }
+    assert!(p.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_call_still_being_read_when_the_session_ends_is_not_sent_afterwards() {
+    // The trace the model in ekip/models/model_proxy_session.qnt finds: a call is accepted
+    // (Reading), the session finishes (Closing, Closed), and only then the call reserves and
+    // goes to the provider with the credential. Finishing closes the session to new calls.
+    let p = provider(STREAM);
+    let ledger = Arc::new(Ledger::default());
+    let l = lease(p.port, &ledger);
+    let mut s = TcpStream::connect(("127.0.0.1", l.port())).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let head = format!("POST /v1/messages?beta=true HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\nauthorization: Bearer {STAND_IN}\r\ncontent-length: {}\r\n\r\n", BODY.len());
+    s.write_all(head.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let m = l.finish(Duration::from_millis(50));
+    assert_eq!(ledger.close("w"), m.get("cost").copied().unwrap_or(0));
+    // the body arrives after the end
+    s.write_all(BODY.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(p.sent.lock().unwrap().is_empty(), "a call that began before the end was sent after it");
+    assert_eq!(ledger.spent(), (0, 0), "and the day counts nothing for the closed session");
+}

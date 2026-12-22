@@ -255,3 +255,93 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn tier() -> impl Strategy<Value = Tier> {
+        prop_oneof![Just(Tier::Free), Just(Tier::Delay), Just(Tier::Approval)]
+    }
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            tier().prop_map(|tier| Step::Promote { tier, by: "p".into(), record: "r".into() }),
+            Just(Step::Back { by: "p".into(), record: "u".into() }),
+        ]
+    }
+    fn kind(tier: Tier, inverse: bool) -> Kind {
+        Kind { name: "k".into(), tier, inverse }
+    }
+
+    proptest! {
+        // A kind with no inverse is held for a person whatever its history.
+        #[test]
+        fn no_inverse_is_always_approval(declared in tier(), steps in prop::collection::vec(step(), 0..12)) {
+            prop_assert_eq!(fold(declared, false, &steps).tier, Tier::Approval);
+        }
+
+        // Only a person's promote loosens: with nothing but moves back, a kind stays as declared.
+        #[test]
+        fn moves_back_alone_never_leave_the_declared_tier(declared in tier(), n in 0usize..8) {
+            let steps = vec![Step::Back { by: "p".into(), record: "u".into() }; n];
+            prop_assert_eq!(fold(declared, true, &steps).tier, declared);
+        }
+
+        // The last promote sets the tier; each later move back goes one tier stricter, capped at the declared one.
+        #[test]
+        fn the_fold_agrees_with_a_step_by_step_account(declared in tier(), steps in prop::collection::vec(step(), 0..12)) {
+            let mut tier_now = declared;
+            for s in &steps {
+                match s {
+                    Step::Promote { tier, .. } => tier_now = *tier,
+                    Step::Back { .. } => if tier_now < declared { tier_now = tier_now.up() },
+                }
+            }
+            prop_assert_eq!(fold(declared, true, &steps).tier, tier_now);
+        }
+
+        // The hold never falls below the kind's own, a taint that was not cleared costs a tier,
+        // and a kind with no inverse is never anything but approval.
+        #[test]
+        fn decide_never_loosens_and_taint_never_helps(t in tier(), inverse: bool, tainted: bool, cleared: bool) {
+            let k = kind(t, inverse);
+            let got = decide(Facts { kind: &k, tainted, cleared });
+            let base = if inverse { t } else { Tier::Approval };
+            prop_assert!(got >= base);
+            prop_assert!(got <= base.up());
+            if !inverse { prop_assert_eq!(got, Tier::Approval); }
+            prop_assert_eq!(got > base, tainted && !cleared && base != Tier::Approval);
+            // an untainted or cleared action is held as its kind is
+            if !tainted || cleared { prop_assert_eq!(got, base); }
+        }
+
+        // `up` and `down` are one step and stay inside the three tiers; parse reads back what as_str wrote.
+        #[test]
+        fn tiers_step_and_round_trip(t in tier()) {
+            prop_assert!(t.up() >= t && t.down() <= t);
+            prop_assert_eq!(Tier::parse(t.as_str()), Some(t));
+        }
+
+        // An action is one `do:` tag of a declared kind; any other count is none or an error, never a guess.
+        #[test]
+        fn an_action_is_exactly_one_declared_do_tag(
+            names in prop::collection::btree_set("[a-z]{1,4}", 1..4),
+            tags in prop::collection::vec(prop_oneof!["[a-z:]{0,6}", "do:[a-z]{0,4}"], 0..5),
+        ) {
+            let kinds: Vec<Kind> = names.iter().map(|n| Kind { name: n.clone(), tier: Tier::Free, inverse: true }).collect();
+            let dos: Vec<&String> = tags.iter().filter(|t| t.starts_with(DO)).collect();
+            match action_kind(&tags, &kinds) {
+                Ok(None) => prop_assert!(dos.is_empty()),
+                Ok(Some(k)) => {
+                    prop_assert_eq!(dos.len(), 1);
+                    prop_assert_eq!(format!("do:{}", k.name), dos[0].clone());
+                }
+                Err(_) => {
+                    let declared = dos.len() == 1 && kinds.iter().any(|k| dos[0] == &format!("do:{}", k.name));
+                    prop_assert!(dos.len() > 1 || (dos.len() == 1 && !declared));
+                }
+            }
+        }
+    }
+}

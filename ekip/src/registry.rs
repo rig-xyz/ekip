@@ -360,8 +360,23 @@ fn install_binary(agent: &RegistryAgent, target: &BinaryTarget, dest: &Path) -> 
     })
 }
 
+/// An npm package spec that names an exact version: `name@1.2.3`, or `@scope/name@1.2.3`.
+/// Not a bare name, a scope with no version, a tag such as `latest`, or a range.
+fn pinned(package: &str) -> bool {
+    if package.starts_with('-') || package.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((name, version)) = package.rsplit_once('@').filter(|(name, _)| !name.is_empty()) else { return false };
+    if name.contains('@') && !name.starts_with('@') || name.matches('@').count() > 1 {
+        return false;
+    }
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) && version_ok(version)
+}
+
 fn install_npx(agent: &RegistryAgent, npx: &PackageDist, dest: &Path) -> Result<Installed> {
-    if !npx.package.contains('@') || npx.package.starts_with('-') || npx.package.chars().any(char::is_whitespace) {
+    if !pinned(&npx.package) {
         return bad(format!("npx package \"{}\" must pin an exact version", npx.package));
     }
     let npm = on_path("npm")?;
@@ -432,5 +447,82 @@ pub fn spec_for(item: &Installed, bridge: Option<PathBuf>) -> Spec {
         bridge,
         caps: Limits::of_a_harness(),
         ..Spec::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_npx_package_must_name_an_exact_version() {
+        for good in ["pkg@1.2.3", "@scope/pkg@1.2.3", "pkg@0.10.0-beta.1", "@scope/pkg@2.0.0+build5"] {
+            assert!(pinned(good), "{good} is pinned");
+        }
+        for bad in ["pkg", "@scope/pkg", "pkg@latest", "pkg@^1.2.3", "pkg@~1.2.3", "pkg@>=1", "pkg@1", "pkg@1.2", "pkg@", "@scope/pkg@", "pkg@1.x", "pkg@*", "-g@1.2.3", "pkg @1.2.3", "pkg@1.2.3 other", "pkg@git+https://example.com/x.git", "pkg@file:../x", "pkg@npm:other@1.2.3"] {
+            assert!(!pinned(bad), "{bad} is not pinned");
+        }
+    }
+
+    #[test]
+    fn a_path_from_an_archive_cannot_leave_the_install_folder() {
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/..", "..", "./", "//x"] {
+            assert!(safe_rel(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert_eq!(safe_rel("./bin/agent").unwrap(), PathBuf::from("bin/agent"));
+        assert_eq!(safe_rel("agent").unwrap(), PathBuf::from("agent"));
+    }
+
+    #[test]
+    fn a_registry_or_archive_url_is_https_or_loopback_without_credentials() {
+        for good in ["https://cdn.example.com/a.json", "http://127.0.0.1:8080/r.json", "http://localhost:1/r", "http://[::1]:9/r"] {
+            assert!(url_ok(good), "{good}");
+        }
+        for bad in ["", "http://example.com/r", "ftp://example.com/r", "https://user:pw@example.com/r", "https://user@example.com/r", "https:///path", "https://example.com/a b", "http://127.0.0.1.evil.com/r", "http://localhost.evil.com:80/r", "https://", "file:///etc/passwd"] {
+            assert!(!url_ok(bad), "{bad:?} must be refused");
+        }
+        assert!(!url_ok(&format!("https://example.com/{}", "a".repeat(2100))));
+    }
+
+    #[test]
+    fn an_id_or_version_that_names_a_folder_cannot_climb() {
+        for bad in ["", ".x", "../x", "a/b", "a..b", "A", "-x", "a b"] {
+            assert!(!id_ok(bad), "{bad:?}");
+        }
+        for bad in ["", ".1", "..", "1/2", "1..2", "-1", "1 2"] {
+            assert!(!version_ok(bad), "{bad:?}");
+        }
+        assert!(id_ok("claude-acp") && version_ok("1.2.3-rc.1+b5"));
+    }
+
+    #[test]
+    fn spec_for_carries_what_the_install_needs() {
+        let item = Installed {
+            id: "a".into(),
+            name: "A".into(),
+            version: "1".into(),
+            distribution: "npx".into(),
+            executable: PathBuf::from("/t/a/bin/a"),
+            args: vec!["--x".into()],
+            env: BTreeMap::from([("K".to_string(), "V".to_string())]),
+            root: PathBuf::from("/t/a"),
+            node: Some(PathBuf::from("/t/node/bin/node")),
+        };
+        let spec = spec_for(&item, Some(PathBuf::from("/b")));
+        assert_eq!(spec.acp, ["/t/node/bin/node", "/t/a/bin/a", "--x"]);
+        assert_eq!(spec.env.get("K").map(String::as_str), Some("V"));
+        assert_eq!(spec.env.get("SSL_CERT_FILE").map(String::as_str), Some("/etc/ssl/cert.pem"));
+        assert!(spec.env["PATH"].starts_with("/t/node/bin:"));
+        assert_eq!(spec.read, [PathBuf::from("/t/a"), PathBuf::from("/t/node/bin/node")]);
+        assert_eq!(spec.bridge, Some(PathBuf::from("/b")));
+        assert_eq!(spec.caps, crate::body::Limits::of_a_harness());
+        // without node the executable is run itself, and the cert file of the install is kept
+        let mut plain = item.clone();
+        plain.node = None;
+        plain.env.insert("SSL_CERT_FILE".into(), "/mine".into());
+        let spec = spec_for(&plain, None);
+        assert_eq!(spec.acp, ["/t/a/bin/a", "--x"]);
+        assert_eq!(spec.env["SSL_CERT_FILE"], "/mine");
+        assert_eq!(spec.bridge, None);
     }
 }

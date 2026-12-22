@@ -98,6 +98,16 @@ fn open_guest_post_quota_is_still_enforced() {
 }
 
 #[test]
+fn post_at_blob_size_limit_is_allowed_and_one_byte_over_is_refused() {
+    let (root, _k, mut bridge, token) = bridge_with_guest("blob-boundary", ShareMode::Open, 3);
+    let limit = 512 * 1024;
+    bridge.mcp_post(&token, &"x".repeat(limit)).unwrap();
+    let err = bridge.mcp_post(&token, &"x".repeat(limit + 1)).unwrap_err().to_string();
+    assert!(err.contains("payload too large"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_patch_note_counts_once_against_the_post_quota() {
     let (root, k, mut bridge, token) = bridge_with_guest("patchnote", ShareMode::Teammate, 2);
     bridge.mcp_submit_patch(&token, "diff --git a/x b/x\n+x\n", Some("see this")).unwrap();

@@ -712,9 +712,7 @@ impl HostBridge {
     }
 
     fn host_claim_verdict(&self, host: &Kernel, host_claim_id: &str) -> Result<Option<(bool, Option<String>)>> {
-        if let Some(j) = host.judgement(host_claim_id)? {
-            return Ok(Some(j));
-        }
+        // A person's admit comes after the node's refusal and outranks it.
         // F2: O(1) direct lookup by event ID so person-admit fallback works past 500 claims.
         let reader = host.session_as(&self.person)?;
         if let Ok(crate::Item::Event(found)) = reader.fetch(host_claim_id) {
@@ -722,7 +720,7 @@ impl HostBridge {
                 return Ok(Some((true, None)));
             }
         }
-        Ok(None)
+        host.judgement(host_claim_id)
     }
 
     pub fn create_invite(&mut self, spec: InviteSpec) -> Result<CreatedInvite> {
@@ -796,6 +794,9 @@ impl HostBridge {
             Some(pk) => {
                 if !is_hash(pk) {
                     return bad("client pubkey must be a 64-hex Ed25519 public key");
+                }
+                if pk == self.state.room_host_key {
+                    return bad("client pubkey cannot be the room host's public key");
                 }
                 if self.state.guests.values().any(|g| g.pubkey == pk) {
                     return bad("client pubkey is already used by another guest");
@@ -946,8 +947,27 @@ fn is_invite_or_guest_id(target: &str) -> bool {
         Ok(())
     }
 
+    /// Give back the quota slot `check_and_record_quota` took, when the write it paid for failed.
+    fn refund_quota(&mut self, guest_id: &str, is_patch: bool) {
+        if let Some(guest) = self.state.guests.get_mut(guest_id) {
+            let times = if is_patch { &mut guest.patch_times } else { &mut guest.post_times };
+            times.pop();
+        }
+    }
+
     /// Synchronize once in both directions between the host swarm and the Format-3 shared room.
+    ///
+    /// A pass that fails midway still saves what it delivered (the dedup maps), so a restart does
+    /// not deliver the same event twice.
     pub fn sync_once(&mut self) -> Result<SyncReport> {
+        let result = self.sync_pass();
+        if result.is_err() {
+            let _ = self.save();
+        }
+        result
+    }
+
+    fn sync_pass(&mut self) -> Result<SyncReport> {
         self.reload_revocations()?;
         let host = self.open_host()?;
         let room = self.open_room()?;
@@ -1111,14 +1131,30 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                 continue;
             }
             // M2: strip all `@<key>` mention tags; emit through `Op::Adapter` so host stamps `outside + tainted`.
-            let tags = vec![
-                "guest-patch".to_string(),
-                format!("from:{}", safe_guest_name(&guest.name, &reserved_names)),
-                format!("room:{}", &found.event.id[..12]),
-            ];
-            let host_ev = match std::str::from_utf8(&bytes) {
-                Ok(text) => bridge_sess.emit(&host_patches_id, text, &[], &tags, None, None)?,
-                Err(_) => bridge_sess.emit(&host_patches_id, bytes, &[], &tags, None, None)?,
+            // A mechanical gate on #patches sees the body alone and refuses a claim that carries
+            // tags besides mentions, so on a gated space the provenance tags are left off: the
+            // bridge's own map still ties the host claim to the room patch.
+            let patches_gated = host.gates()?.iter().any(|g| g.space == host_patches_id);
+            let tags = if patches_gated {
+                Vec::new()
+            } else {
+                vec![
+                    "guest-patch".to_string(),
+                    format!("from:{}", safe_guest_name(&guest.name, &reserved_names)),
+                    format!("room:{}", &found.event.id[..12]),
+                ]
+            };
+            let emitted = match std::str::from_utf8(&bytes) {
+                Ok(text) => bridge_sess.emit(&host_patches_id, text, &[], &tags, None, None),
+                Err(_) => bridge_sess.emit(&host_patches_id, bytes, &[], &tags, None, None),
+            };
+            let host_ev = match emitted {
+                Ok(ev) => ev,
+                Err(e) => {
+                    // The write failed: the patch was not bridged, so it must not cost a slot.
+                    self.refund_quota(&guest.id, true);
+                    return Err(e);
+                }
             };
             self.state.room_to_host.insert(found.event.id.clone(), host_ev.id.clone());
             self.state.guest_patches.insert(found.event.id.clone(), host_ev.id);
@@ -1184,7 +1220,15 @@ fn is_invite_or_guest_id(target: &str) -> bool {
                 format!("from:{}", safe_guest_name(&guest.name, &reserved_names)),
                 format!("room:{}", &found.event.id[..12]),
             ];
-            let host_ev = bridge_sess.emit(&host_space_id, text.as_str(), &[], &tags, None, None)?;
+            let host_ev = match bridge_sess.emit(&host_space_id, text.as_str(), &[], &tags, None, None) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    if guest.server_key_name.is_none() {
+                        self.refund_quota(&guest.id, false);
+                    }
+                    return Err(e);
+                }
+            };
             self.state.room_to_host.insert(found.event.id, host_ev.id);
             report.room_to_host += 1;
         }
@@ -1417,7 +1461,7 @@ fn is_invite_or_guest_id(target: &str) -> bool {
 
     pub fn sync_push_log(&mut self, token: &str, writer: &str, data: &[u8]) -> Result<SyncReport> {
         let guest = self.authenticate(token)?;
-        if writer != guest.pubkey {
+        if writer != guest.pubkey || writer == self.state.room_host_key {
             return bad("guests may only push their own writer log");
         }
         if data.len() > MAX_HTTP_LOG_BYTES {
@@ -2600,7 +2644,12 @@ impl GuestBridge {
         let mut wrote_any = false;
         let mut missing_local_blob = false;
         for found in local_patches {
-            if found.event.by == guest_adapter_pub || self.state.local_to_room.contains(&found.event.id) {
+            // F1: only events a person wrote leave the guest through the mirror — never an agent's
+            // internal (clean or tainted) post, nor bridged outside events.
+            if found.event.by == guest_adapter_pub
+                || found.origin != Origin::Person
+                || self.state.local_to_room.contains(&found.event.id)
+            {
                 continue;
             }
             let bytes = match &found.event.body {

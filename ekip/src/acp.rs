@@ -1356,6 +1356,19 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_only_looks_like_the_kernels_is_not_the_kernels() {
+        let allowed = ["Bash".to_string()];
+        let named = |tool: &str| json!({ "toolCall": { "name": tool } });
+        for lookalike in ["mcp__ekipx__emit", "mcp__ekip_emit", "mcp_ekip__emit", "MCP__ekip__emit", "xmcp__ekip__emit", " mcp__ekip__emit", "mcp__other__emit", ""] {
+            assert!(!permitted(&allowed, &named(lookalike)), "{lookalike:?} was allowed");
+        }
+        assert!(permitted(&allowed, &named("mcp__ekip__emit")));
+        // a name that is not text names nothing
+        assert!(!permitted(&allowed, &json!({ "toolCall": { "name": 7, "_meta": { "claudeCode": { "toolName": ["Bash"] } } } })));
+        assert!(!permitted(&allowed, &json!({})));
+    }
+
+    #[test]
     fn r2_f2_a_tool_announced_once_stays_announced() {
         let mut seen = Seen::default();
         let allowed = ["Bash".to_string()];
@@ -1437,5 +1450,465 @@ mod tests {
             resolve_model_and_effort(&opened, Some("unknown-model-high"), None),
             (Some("unknown-model-high".into()), None)
         );
+    }
+
+    #[test]
+    fn a_failure_says_what_it_is_and_only_authentication_required_is_signed_out() {
+        let rpc = |code| Failure::Rpc { code, message: "m".into() };
+        assert!(rpc(-32000).signed_out());
+        assert!(!rpc(-32001).signed_out());
+        assert!(!Failure::Closed.signed_out());
+        assert_eq!(rpc(-32000).to_string(), "the harness is not signed in (m)");
+        assert_eq!(rpc(7).to_string(), "the harness answered with error 7: m");
+        assert_eq!(Failure::Timeout.to_string(), "the harness did not answer in time");
+        assert_eq!(Failure::Closed.to_string(), "the harness ended");
+        assert_eq!(Failure::Stopped("stopped").to_string(), "stopped");
+        assert!(Failure::Outside.to_string().contains("does not allow"));
+    }
+
+    #[test]
+    fn a_number_a_harness_reports_is_held_at_what_a_record_can_hold() {
+        assert_eq!(held(5), 5);
+        assert_eq!(held(u64::MAX), MAX_SAFE);
+    }
+
+    #[test]
+    fn a_tool_call_without_a_status_is_a_tool_and_an_update_without_one_changes_nothing() {
+        use crate::body::Phase;
+        let mut s = Seen::default();
+        s.update(&json!({ "sessionUpdate": "tool_call", "title": "x" }));
+        assert_eq!(s.phase, Some(Phase::Tool));
+        s.update(&json!({ "sessionUpdate": "tool_call_update", "status": "completed" }));
+        assert_eq!(s.phase, Some(Phase::ToolDone));
+        s.update(&json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t" }));
+        assert_eq!(s.phase, Some(Phase::ToolDone), "an update with no status keeps the phase");
+        s.update(&json!({ "sessionUpdate": "tool_call_update", "status": "in_progress" }));
+        assert_eq!(s.phase, Some(Phase::Tool));
+        s.update(&json!({ "sessionUpdate": "tool_call_update", "status": "something-new" }));
+        assert_eq!(s.phase, Some(Phase::Tool), "an unknown status of an update keeps the phase");
+        let mut s = Seen::default();
+        s.update(&json!({ "sessionUpdate": "plan", "status": "pending" }));
+        assert_eq!(s.phase, None, "only a tool's status says anything of the phase");
+    }
+
+    #[test]
+    fn what_the_model_said_is_cut_at_the_limit_and_one_text_is_one_entry_up_to_it() {
+        let say = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "messageId": "m", "content": { "type": "text", "text": text } });
+        let mut s = Seen::default();
+        let almost = "a".repeat(TEXT_MAX - 1);
+        s.update(&say(&almost));
+        s.update(&say("bcd"));
+        assert!(s.said.len() > TEXT_MAX - 1);
+        assert!(s.said.starts_with(&almost) && s.said[TEXT_MAX - 1..].starts_with('b'));
+        // `said` is full at TEXT_MAX: nothing more is added to it
+        let mut s = Seen::default();
+        s.update(&say(&"a".repeat(TEXT_MAX)));
+        let before = s.said.clone();
+        s.update(&say("more"));
+        assert_eq!(s.said, before);
+        // the entry in the trace holds its room: one text of exactly TEXT_MAX is full too
+        assert_eq!(s.updates.len(), 1);
+        assert_eq!(s.updates[0]["content"]["text"].as_str().unwrap().len(), TEXT_MAX);
+        // a piece is added to the entry while the whole trace has room, and by what is left
+        let mut s = Seen::default();
+        s.update(&say("ab"));
+        s.bytes = TRACE_MAX - 1;
+        s.update(&say("cdef"));
+        let joined = s.updates[0]["content"]["text"].as_str().unwrap().to_string();
+        assert!(joined.starts_with("abc[3 bytes more]"), "{joined}");
+        let bytes = s.bytes;
+        s.update(&say("zz"));
+        assert_eq!((s.updates[0]["content"]["text"].as_str().unwrap(), s.bytes), (joined.as_str(), bytes), "a full trace takes no more");
+    }
+
+    #[test]
+    fn the_trace_keeps_an_entry_that_fits_exactly_and_counts_what_it_drops() {
+        let mut s = Seen::default();
+        let entry = json!("x");
+        let size = entry.to_string().len();
+        s.bytes = TRACE_MAX - size;
+        s.keep(entry.clone());
+        assert_eq!((s.updates.len(), s.dropped, s.bytes), (1, 0, TRACE_MAX));
+        s.keep(entry.clone());
+        assert_eq!((s.updates.len(), s.dropped, s.bytes), (1, 1, TRACE_MAX));
+        let mut s = Seen::default();
+        s.asked(entry.clone());
+        assert_eq!((s.permissions.len(), s.asked_dropped, s.bytes), (1, 0, size));
+        s.bytes = TRACE_MAX - size;
+        s.asked(entry.clone());
+        assert_eq!((s.permissions.len(), s.asked_dropped, s.bytes), (2, 0, TRACE_MAX));
+        s.asked(entry);
+        assert_eq!((s.permissions.len(), s.asked_dropped, s.bytes), (2, 1, TRACE_MAX));
+    }
+
+    #[test]
+    fn what_was_seen_and_what_was_reported_say_what_was_kept() {
+        let mut s = Seen::default();
+        s.asked(json!({ "answered": "allow_once" }));
+        assert_eq!(s.observed(), json!({ "permissions": [{ "answered": "allow_once" }] }));
+        s.asked_dropped = 2;
+        assert_eq!(s.observed()["permissions_dropped"], 2);
+        s.update(&json!({ "sessionUpdate": "plan" }));
+        assert!(s.reported(None).get("dropped").is_none());
+        assert!(s.reported(None).get("stop").is_none());
+        s.dropped = 1;
+        s.model = Some("m1".into());
+        let reported = s.reported(Some("end_turn"));
+        assert_eq!((reported["dropped"].clone(), reported["stop"].clone(), reported["model"].clone()), (json!(1), json!("end_turn"), json!("m1")));
+        assert_eq!(reported["updates"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn permission_for_a_tool_is_given_for_the_kernels_and_the_entrys_and_for_nothing_unnamed() {
+        let call = |name: &str| json!({ "toolCall": { "name": name } });
+        let meta = |name: &str| json!({ "toolCall": { "_meta": { "claudeCode": { "toolName": name } } } });
+        let allowed = vec!["Read".to_string()];
+        assert!(permitted(&[], &json!({})), "an entry that lists none allows all");
+        assert!(permitted(&allowed, &call("Read")));
+        assert!(permitted(&allowed, &call("mcp__ekip__emit")));
+        assert!(!permitted(&allowed, &call("Bash")));
+        assert!(!permitted(&allowed, &json!({})), "a request that names no tool is not allowed");
+        assert!(permitted(&allowed, &meta("Read")));
+        assert!(!permitted(&allowed, &meta("Bash")));
+        let both = json!({ "toolCall": { "name": "Read", "_meta": { "claudeCode": { "toolName": "Bash" } } } });
+        assert!(!permitted(&allowed, &both), "every name the request gives must be allowed");
+    }
+
+    #[test]
+    fn a_session_ended_for_outside_tools_is_told_which() {
+        let words = outside_words(&["Bash".to_string(), "Write".to_string()]);
+        assert!(words.contains("Bash, Write") && words.contains("--check") && words.contains("--tool"), "{words}");
+    }
+
+    #[test]
+    fn the_model_and_the_options_are_found_by_category_or_by_id() {
+        let by_category = json!({ "configOptions": [{ "id": "x", "category": "model", "currentValue": "m1" }] });
+        let by_id = json!({ "configOptions": [{ "id": "model", "currentValue": "m2" }] });
+        let neither = json!({ "configOptions": [{ "id": "mode", "category": "mode", "currentValue": "m3" }] });
+        let legacy = json!({ "models": { "currentModelId": "m4" } });
+        assert_eq!(model_of(&by_category).as_deref(), Some("m1"));
+        assert_eq!(model_of(&by_id).as_deref(), Some("m2"));
+        assert_eq!(model_of(&neither), None);
+        assert_eq!(model_of(&legacy).as_deref(), Some("m4"));
+        assert_eq!(model_of(&json!({})), None);
+        assert!(model_option(&by_category).is_some() && model_option(&by_id).is_some());
+        assert!(model_option(&neither).is_none() && model_option(&legacy).is_none());
+        let named = |key: &str, value: &str| json!({ "configOptions": [{ key: value, "currentValue": "v" }] });
+        for (key, value) in [("category", "thought_level"), ("id", "thought_level"), ("id", "reasoning_effort"), ("id", "effort")] {
+            assert!(effort_option(&named(key, value)).is_some(), "{key} {value}");
+        }
+        assert!(effort_option(&named("id", "model")).is_none());
+        assert!(effort_option(&named("category", "model")).is_none());
+        assert!(effort_option(&json!({})).is_none());
+    }
+
+    #[test]
+    fn a_model_is_resolved_against_what_the_harness_offers_by_every_way_it_offers_it() {
+        let wanted = |opened: &Value, model: &str| resolve_model_and_effort(opened, Some(model), None);
+        // a combined name whose parts are offered the older way, by `models` and a bare effort option
+        let legacy = json!({
+            "models": { "currentModelId": "base", "availableModels": [{ "modelId": "other" }] },
+            "configOptions": [{ "id": "effort", "currentValue": "high", "options": [{ "value": "low" }] }]
+        });
+        assert_eq!(wanted(&legacy, "base"), (Some("base".into()), None));
+        assert_eq!(wanted(&legacy, "other"), (Some("other".into()), None), "offered in availableModels");
+        assert_eq!(wanted(&legacy, "base-low"), (Some("base".into()), Some("low".into())));
+        assert_eq!(wanted(&legacy, "base-high"), (Some("base".into()), Some("high".into())), "the current effort counts as offered");
+        assert_eq!(wanted(&legacy, "other-low"), (Some("other".into()), Some("low".into())));
+        assert_eq!(wanted(&legacy, "nope-low"), (Some("nope-low".into()), None));
+        assert_eq!(wanted(&legacy, "base-nope"), (Some("base-nope".into()), None));
+        // the model option's current value counts as offered, by category or by id
+        for option in [json!({ "id": "model" }), json!({ "id": "x", "category": "model" })] {
+            let mut option = option;
+            option["currentValue"] = json!("cur");
+            let opened = json!({ "configOptions": [option] });
+            assert_eq!(wanted(&opened, "cur"), (Some("cur".into()), None));
+        }
+        // no model wanted: the effort alone passes through
+        assert_eq!(resolve_model_and_effort(&legacy, None, Some("low")), (None, Some("low".into())));
+        // a model that is not the wanted one is not taken for it
+        let two = json!({ "configOptions": [{ "id": "mode", "category": "mode", "currentValue": "cur" }] });
+        assert_eq!(wanted(&two, "cur-x"), (Some("cur-x".into()), None));
+    }
+
+    /// A session's shared state around a stand-in harness: a shell that answers every request
+    /// it is sent with an empty result, and says nothing else.
+    fn stand_in(spec: Spec) -> (Shared, Child) {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", r#"i=0; while read line; do i=$((i+1)); echo "{\"jsonrpc\":\"2.0\",\"id\":$i,\"result\":{}}"; done"#])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let wire = Wire { stdin: Mutex::new(child.stdin.take()), next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) };
+        let shared = Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::new(Vec::new()), started: Instant::now(), active: Mutex::new(Instant::now()), spec };
+        (shared, child)
+    }
+
+    #[test]
+    fn the_largest_share_of_a_cap_is_what_a_session_has_spent() {
+        let caps = |turns, tokens| Spec { caps: crate::body::Limits { turns, tokens, ..Default::default() }, ..Default::default() };
+        let with = |spec: Spec, turns: u64, sum: u64| {
+            let (shared, mut child) = stand_in(spec);
+            {
+                let mut seen = lock(&shared.seen);
+                seen.turns = turns;
+                seen.usage.insert("context_sum".into(), sum);
+            }
+            let _ = child.kill();
+            shared
+        };
+        // turns 1 of 10 is a tenth, tokens 90 of 100 is nine tenths
+        assert_eq!(with(caps(Some(10), Some(100)), 1, 90).spent(), Some((90, 100)));
+        // turns 9 of 10, tokens 10 of 100
+        assert_eq!(with(caps(Some(10), Some(100)), 9, 10).spent(), Some((9, 10)));
+        // a cap of nothing, or no cap, is not held against
+        assert_eq!(with(caps(Some(0), None), 5, 5).spent(), None);
+        assert_eq!(with(caps(None, Some(100)), 5, 5).spent(), Some((5, 100)));
+        assert_eq!(with(caps(None, None), 5, 5).spent(), None);
+        // big numbers do not overflow the comparison
+        assert_eq!(with(caps(Some(u64::MAX), Some(u64::MAX)), 1, u64::MAX / 2).spent(), Some((u64::MAX / 2, u64::MAX)));
+        // a cap is spent when it is reached, not before
+        assert!(!with(caps(Some(10), None), 9, 0).over());
+        assert!(with(caps(Some(10), None), 10, 0).over());
+        assert!(!with(caps(None, None), 99, 99).over());
+    }
+
+    #[test]
+    fn a_requested_effort_is_asked_for_only_when_the_harness_offers_it_and_it_is_not_the_current() {
+        let opened = |current: &str| json!({ "configOptions": [{ "id": "thought_level", "category": "thought_level", "currentValue": current, "options": [{ "value": "low" }, { "value": "high" }] }] });
+        let (shared, mut child) = stand_in(Spec::default());
+        let shared = Arc::new(shared);
+        let (reading, stdout) = (shared.clone(), child.stdout.take().unwrap());
+        std::thread::spawn(move || read(&reading, stdout));
+        let limit = Duration::from_secs(5);
+        let session = json!("s");
+        assert!(set_effort(&shared, &session, &opened("low"), "high", limit).unwrap(), "offered and not current: asked, and answered");
+        assert!(!set_effort(&shared, &session, &opened("high"), "high", limit).unwrap(), "already the current one");
+        assert!(!set_effort(&shared, &session, &opened("low"), "max", limit).unwrap(), "not offered");
+        assert!(!set_effort(&shared, &session, &json!({}), "high", limit).unwrap(), "no such option");
+        let _ = child.kill();
+    }
+
+    #[test]
+    fn only_a_closed_entry_of_antigravity_is_told_how_to_sign_in() {
+        let spec = |harness, habitat| Spec { harness, habitat, ..Default::default() };
+        assert_eq!(sign_in(&spec(Some(Harness::Agy), None)), Some("gemini-api-key"));
+        assert_eq!(sign_in(&spec(Some(Harness::Agy), Some(Profile::Sealed))), Some("gemini-api-key"));
+        assert_eq!(sign_in(&spec(Some(Harness::Agy), Some(Profile::Open))), None);
+        assert_eq!(sign_in(&spec(Some(Harness::Claude), None)), None);
+        assert_eq!(sign_in(&spec(Some(Harness::Codex), None)), None);
+        assert_eq!(sign_in(&spec(None, None)), None);
+    }
+
+    #[test]
+    fn the_harness_announcing_its_tools_is_read_only_at_the_start_of_a_turn_and_held_to_its_entry() {
+        let init = |kind: &str, subtype: &str| json!({ "method": "_claude/sdkMessage", "params": { "message": { "type": kind, "subtype": subtype, "tools": ["Bash"], "model": "m" } } }).to_string();
+        let run = |spec: Spec, lines: Vec<String>| {
+            let (shared, mut child) = stand_in(spec);
+            read(&shared, lines.join("\n").as_bytes());
+            let _ = child.kill();
+            shared
+        };
+        let entry = || Spec { tools: vec!["Read".into()], ..Default::default() };
+        let seen = run(entry(), vec![init("system", "init")]);
+        assert_eq!(lock(&seen.seen).outside, vec!["Bash".to_string()]);
+        assert!(lock(&seen.seen).announced.is_some());
+        for (kind, subtype) in [("system", "other"), ("other", "init"), ("other", "other")] {
+            let seen = run(entry(), vec![init(kind, subtype)]);
+            assert!(lock(&seen.seen).announced.is_none(), "{kind} {subtype}");
+        }
+        // an open session is held against nothing
+        let open = Spec { habitat: Some(Profile::Open), ..entry() };
+        let seen = run(open, vec![init("system", "init")]);
+        assert!(lock(&seen.seen).outside.is_empty() && lock(&seen.seen).announced.is_some());
+    }
+
+    #[test]
+    fn a_permission_is_allowed_once_for_an_allowed_tool_and_cancelled_for_any_other() {
+        let ask = |tool: &str, options: Value| json!({ "jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": { "toolCall": { "name": tool }, "options": options } }).to_string();
+        let once = || json!([{ "kind": "allow_always", "optionId": "a" }, { "kind": "allow_once", "optionId": "o" }]);
+        let run = |spec: Spec, line: String| {
+            let (shared, mut child) = stand_in(spec);
+            read(&shared, line.as_bytes());
+            let _ = child.kill();
+            let seen = lock(&shared.seen);
+            seen.permissions[0].clone()
+        };
+        let entry = || Spec { tools: vec!["Read".into()], ..Default::default() };
+        let allowed = run(entry(), ask("Read", once()));
+        assert_eq!(allowed["answered"], "allow_once");
+        assert!(allowed.get("why").is_none());
+        let refused = run(entry(), ask("Bash", once()));
+        assert_eq!((refused["answered"].clone(), refused["why"].clone()), (json!("cancelled"), json!("not a tool this body's entry allows")));
+        // nothing to allow once: cancelled, though the tool is allowed
+        let none = run(entry(), ask("Read", json!([{ "kind": "allow_always", "optionId": "a" }])));
+        assert_eq!(none["answered"], "cancelled");
+        assert!(none.get("why").is_none());
+        // an open session is allowed every tool
+        let open = Spec { habitat: Some(Profile::Open), ..entry() };
+        assert_eq!(run(open, ask("Bash", once()))["answered"], "allow_once");
+    }
+
+    /// Order and faults: any sequence of harness updates, repeated or in any order, against a
+    /// small reference model of what a session has seen.
+    mod sequences {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Message(u8, String),
+            Thought(u8, String),
+            ToolCall(&'static str),
+            ToolUpdate(&'static str),
+            Usage(u64, u64),
+            Ask(String),
+            Announce(Vec<&'static str>),
+        }
+
+        fn status() -> impl Strategy<Value = &'static str> {
+            prop_oneof![Just("pending"), Just("in_progress"), Just("completed"), Just("failed")]
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            let text = prop_oneof![".{0,8}", ".{3000,6000}", "[\"\\n]{1,200}"];
+            prop_oneof![
+                (0u8..3, text.clone()).prop_map(|(i, t)| Op::Message(i, t)),
+                (0u8..3, text.clone()).prop_map(|(i, t)| Op::Thought(i, t)),
+                status().prop_map(Op::ToolCall),
+                status().prop_map(Op::ToolUpdate),
+                (0u64..u64::MAX, 0u64..1_000_000).prop_map(|(u, z)| Op::Usage(u, z)),
+                text.prop_map(Op::Ask),
+                proptest::sample::subsequence(vec!["Bash", "Read", "Edit", "mcp__ekip__emit"], 0..4).prop_map(Op::Announce),
+            ]
+        }
+
+        fn apply(seen: &mut Seen, op: &Op) {
+            match op {
+                Op::Message(i, t) => seen.update(&json!({"sessionUpdate":"agent_message_chunk","messageId":i,"content":{"type":"text","text":t}})),
+                Op::Thought(i, t) => seen.update(&json!({"sessionUpdate":"agent_thought_chunk","messageId":i,"content":{"type":"text","text":t}})),
+                Op::ToolCall(s) => seen.update(&json!({"sessionUpdate":"tool_call","title":"t","status":s})),
+                Op::ToolUpdate(s) => seen.update(&json!({"sessionUpdate":"tool_call_update","status":s})),
+                Op::Usage(u, z) => seen.update(&json!({"sessionUpdate":"usage_update","used":u,"size":z})),
+                Op::Ask(t) => seen.asked(clip(json!({"tool": t}))),
+                Op::Announce(tools) => seen.announce(&json!({"tools": tools}), &["Read".to_string()]),
+            }
+        }
+
+        /// What the session should have counted, said as plainly as possible.
+        #[derive(Default)]
+        struct Model {
+            tool_calls: u64,
+            context_end: Option<u64>,
+            context_sum: u64,
+            turns: u64,
+            between: bool,
+            outside: Vec<&'static str>,
+        }
+
+        impl Model {
+            fn step(&mut self, op: &Op) {
+                let begins = |m: &mut Model| {
+                    if m.between || m.turns == 0 {
+                        m.turns += 1;
+                        m.between = false;
+                    }
+                };
+                match op {
+                    Op::Message(..) | Op::Thought(..) => begins(self),
+                    Op::ToolCall(s) => {
+                        begins(self);
+                        self.tool_calls += 1;
+                        self.between = matches!(*s, "completed" | "failed");
+                    }
+                    Op::ToolUpdate(s) => self.between |= matches!(*s, "completed" | "failed"),
+                    Op::Usage(u, _) => {
+                        self.context_end = Some((*u).min(crate::event::MAX_SAFE));
+                        self.context_sum = (self.context_sum.saturating_add(*u)).min(crate::event::MAX_SAFE);
+                    }
+                    Op::Ask(_) => {}
+                    Op::Announce(tools) => {
+                        for t in tools.iter().filter(|t| **t != "Read" && !t.starts_with("mcp__ekip__")) {
+                            if !self.outside.contains(t) {
+                                self.outside.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn a_session_matches_its_model_after_every_step(ops in proptest::collection::vec(op(), 0..60), twice in proptest::bool::ANY) {
+                // with `twice`, every message is delivered again right after itself
+                let ops: Vec<Op> = if twice { ops.iter().flat_map(|o| [o.clone(), o.clone()]).collect() } else { ops };
+                let mut seen = Seen::default();
+                let mut model = Model::default();
+                for op in &ops {
+                    apply(&mut seen, op);
+                    model.step(op);
+                    prop_assert_eq!(seen.tool_calls, model.tool_calls);
+                    prop_assert_eq!(seen.turns, model.turns);
+                    prop_assert_eq!(seen.usage.get("context_end").copied(), model.context_end);
+                    prop_assert_eq!(seen.usage.get("context_sum").copied().unwrap_or(0), model.context_sum);
+                    prop_assert_eq!(&seen.outside[..], &model.outside.iter().map(|t| t.to_string()).collect::<Vec<_>>()[..]);
+                    prop_assert!(seen.bytes <= TRACE_MAX, "bytes {} over the limit", seen.bytes);
+                    // what is reported stays inside what a record can hold, escapes included
+                    let kept: usize = seen.updates.iter().chain(seen.permissions.iter()).map(|e| e.to_string().len()).sum();
+                    prop_assert!(kept <= TRACE_MAX + 2 * TEXT_MAX, "serialized trace {} over {}", kept, TRACE_MAX);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_does_not_wait_for_the_two_second_exit_grace_on_a_child_ignoring_eof() {
+        let dir = std::env::temp_dir().join(format!("ekip-acp-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let habitat = crate::body::Folder::new("stop-test", dir.clone()).unwrap();
+        let digest = json!({
+            "agent": "a".repeat(64),
+            "journal": "b".repeat(64),
+            "tainted": false,
+            "why": [],
+            "spaces": [],
+            "seed": { "id": "c".repeat(64), "in": "b".repeat(64), "by": "d".repeat(64), "at": [0, 0], "origin": "person", "tainted": false, "tags": [], "refs": [], "body": "" },
+            "pinned": [],
+            "items": [],
+            "data": [],
+            "journal_tail": [],
+            "left_out": 0,
+            "mentions_left_out": 0,
+            "cursor": ""
+        })
+        .to_string();
+        // Close stdout immediately so drive() fails initialize, then wait for the driver to close
+        // stdin, mark that we are in the post-drive 2s exit wait, and stay alive ignoring EOF.
+        let spec = Spec {
+            acp: vec!["/bin/sh".into(), "-c".into(), "exec 1>&-; /bin/cat >/dev/null; : > stdin-closed; /bin/sleep 10".into()],
+            ..Spec::default()
+        };
+        let extra = BTreeMap::new();
+        let opening = Opening { agent: "a", wake: "w", digest: &digest, mcp_url: "http://127.0.0.1:1/mcp", token: "tok", env: &extra, untaken: &[] };
+        let mut running = AcpBody::new(&spec).open(&opening, &habitat).unwrap();
+        let marker = dir.join("stdin-closed");
+        let waited = Instant::now();
+        while !marker.exists() {
+            assert!(waited.elapsed() < Duration::from_secs(5), "child never saw stdin close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Let the driver thread enter its 2s wait loop.
+        std::thread::sleep(Duration::from_millis(50));
+        let stopping = Instant::now();
+        running.stop();
+        let elapsed = stopping.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(elapsed < Duration::from_millis(500), "stop() blocked for {elapsed:?} waiting on the post-drive child lock");
     }
 }

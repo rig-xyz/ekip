@@ -320,3 +320,59 @@ fn an_undone_agents_token_cannot_subscribe_or_set_lens_before_the_next_tick() {
     assert!(w.wakes().iter().all(|wake| wake.agent != bea.id || wake.closed.is_some()));
     assert_eq!(w.node.k.lens_of(&bea.key).unwrap(), before_lens);
 }
+
+#[test]
+fn history_page_and_zero_limit_query_enforce_grants_undo_reset_and_taint() {
+    let w = world("undo-history-page");
+    let board = w.board.clone();
+    let other_space = w.ada().create_space("other", kernel::Rule::Open, None).unwrap();
+
+    // Emit a clean event, an outside (tainted) event, and a second clean event on board.
+    let e1 = w.ada().emit(&board, "clean-1", &[], &[], None, None).unwrap().id;
+    let adapter = Identity::generate();
+    w.ada().name_adapter(&adapter.id()).unwrap();
+    w.ada().grant(&adapter.id(), What::Write, Some(&board), false).unwrap();
+    let e2 = w.node.k.session(adapter).emit(&board, "outside-2", &[], &[], None, None).unwrap().id;
+    let e3 = w.ada().emit(&board, "clean-3", &[], &[], None, None).unwrap().id;
+
+    let reader_id = Identity::generate();
+    w.ada().grant(&reader_id.id(), What::Read, Some(&board), false).unwrap();
+    let outsider_id = Identity::generate();
+
+    // Unauthorized caller is refused by both zero-limit query and history_page (even with limit 0).
+    let outsider = w.node.k.session(outsider_id);
+    assert_eq!(refused(outsider.query(&within(&board), &Cursor::default(), 0)), Refusal::NoReadGrant);
+    assert_eq!(refused(outsider.history_page(&board, &kernel::kernel::HistoryPosition::default(), 0).map(|_| ())), Refusal::NoReadGrant);
+    assert_eq!(refused(outsider.history_page(&board, &kernel::kernel::HistoryPosition::default(), 10).map(|_| ())), Refusal::NoReadGrant);
+
+    // Authorized caller with limit 0 checks grants without advancing the cursor.
+    let reader = w.node.k.session(reader_id.clone());
+    assert_eq!(refused(reader.query(&within(&other_space), &Cursor::default(), 0)), Refusal::NoReadGrant);
+    let (empty, same_cur) = reader.query(&within(&board), &Cursor::default(), 0).unwrap();
+    assert!(empty.is_empty() && same_cur == Cursor::default(), "limit 0 must consume no history");
+    let (all_three, _) = reader.query(&within(&board), &same_cur, 10).unwrap();
+    assert_eq!(ids(&all_three), vec![e1.clone(), e2.clone(), e3.clone()]);
+
+    // Fresh session for history_page: verify paging, taint propagation, undo reset, and hidden undone body.
+    let paged = w.node.k.session(reader_id);
+    assert!(!paged.tainted());
+    let p1 = paged.history_page(&board, &kernel::kernel::HistoryPosition::default(), 1).unwrap();
+    assert_eq!((ids(&p1.events), p1.scanned, p1.more, p1.reset), (vec![e1.clone()], 1, true, false));
+    assert!(!paged.tainted(), "reading a clean page must leave the session untainted");
+
+    let p2 = paged.history_page(&board, &p1.position, 1).unwrap();
+    assert_eq!((ids(&p2.events), p2.scanned, p2.more, p2.reset), (vec![e2.clone()], 1, true, false));
+    assert!(paged.tainted(), "reading an outside event via history_page must taint the session");
+
+    // Undoing e1 invalidates the cached position on the next history_page call,
+    // counts the withdrawn row in `scanned`, and omits e1 from `events`.
+    w.ada().undo(&e1).unwrap();
+    let p3 = paged.history_page(&board, &p2.position, 10).unwrap();
+    assert!(p3.reset, "an undo must trigger a reset of the cached history position");
+    assert_eq!(p3.scanned, 3, "withdrawn rows still count toward the scan bound");
+    assert_eq!(ids(&p3.events), vec![e2, e3], "undone event must not be returned");
+    assert!(!p3.more);
+
+    // Grant check still fires when limit is 0 on an unreadable space.
+    assert_eq!(refused(paged.history_page(&other_space, &kernel::kernel::HistoryPosition::default(), 0).map(|_| ())), Refusal::NoReadGrant);
+}

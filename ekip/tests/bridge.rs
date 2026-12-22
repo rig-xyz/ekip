@@ -384,3 +384,114 @@ fn s3a_f5_the_bridge_refuses_an_address_with_a_space_or_control_character_or_a_n
         assert!(err.contains("is not an"), "{url:?}: {err}");
     }
 }
+
+#[test]
+fn the_bridge_strips_non_plain_headers_and_refuses_oversized_messages() {
+    use std::io::Read as _;
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_server = captured.clone();
+
+    // Serve 4 requests:
+    // 1. hostile CRLF header-injection attempt (normal JSON reply)
+    // 2. non-tools/call request carrying a plain params.name (must NOT send Mcp-Name)
+    // 3. normal follow-up request after an oversized stdin line was rejected locally
+    // 4. oversized HTTP response (> 8 MiB MESSAGE_MAX)
+    let server = std::thread::spawn(move || {
+        for idx in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..split]);
+                    let len: usize = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= split + 4 + len {
+                        captured_server.lock().unwrap().push(head.into_owned());
+                        break;
+                    }
+                }
+            }
+            if idx == 3 {
+                let huge = "x".repeat((8 << 20) + 128);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge}", huge.len());
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let body = json!({ "jsonrpc": "2.0", "id": idx + 1, "result": { "ok": true } }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let mut bridge = Bridged::plain(&format!("http://{addr}/mcp"), "test-token-123");
+
+    // 1. Hostile CRLF / whitespace values in method, params.name, and protocolVersion must not appear in headers.
+    let r1 = bridge.ask(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call\r\nX-Injected-Method: evil",
+        "params": {
+            "name": "emit\r\nX-Injected-Name: evil",
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28\r\nAuthorization: Bearer stolen" }
+        }
+    }));
+    assert_eq!(r1["result"]["ok"], true);
+
+    // 2. Non-tools/call request with a plain params.name must not emit Mcp-Name.
+    let r2 = bridge.ask(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": { "name": "emit" }
+    }));
+    assert_eq!(r2["result"]["ok"], true);
+
+    // 3. Oversized stdin line (> 8 MiB MESSAGE_MAX) is rejected with -32600 without contacting the server,
+    // and framing stays intact for the next valid request.
+    let mut big = String::with_capacity((8 << 20) + 128);
+    big.push_str(r#"{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{"pad":""#);
+    big.extend(std::iter::repeat_n('a', (8 << 20) + 32));
+    big.push_str(r#""}}"#);
+    bridge.send(&big);
+    let mut err_line = String::new();
+    bridge.from.read_line(&mut err_line).unwrap();
+    let err_val: Value = serde_json::from_str(&err_line).unwrap();
+    assert_eq!((err_val["id"].clone(), err_val["error"]["code"].clone()), (Value::Null, json!(-32600)), "{err_val}");
+    assert!(err_val["error"]["message"].as_str().unwrap().contains("longer than this bridge passes on"), "{err_val}");
+
+    // Follow-up normal request reaches the server as request #3 (proving oversized line was not forwarded).
+    let r3 = bridge.ask(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+    assert_eq!(r3["result"]["ok"], true);
+
+    // 4. Oversized HTTP response (> 8 MiB) is refused with -32000.
+    let r4 = bridge.ask(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
+    assert_eq!((r4["id"].clone(), r4["error"]["code"].clone()), (json!(4), json!(-32000)), "{r4}");
+    assert!(r4["error"]["message"].as_str().unwrap().contains("longer than a message may be"), "{r4}");
+
+    let (left, errors, code) = bridge.rest();
+    assert_eq!((left.as_str(), code), ("", Some(0)), "{errors}");
+    server.join().unwrap();
+
+    let heads = captured.lock().unwrap();
+    assert_eq!(heads.len(), 4, "oversized stdin message must not have been forwarded to the server");
+    let h1 = &heads[0];
+    assert!(!h1.contains("X-Injected-Method") && !h1.contains("X-Injected-Name") && !h1.contains("Bearer stolen"), "injected headers leaked: {h1}");
+    assert!(!h1.contains("Mcp-Method:") && !h1.contains("Mcp-Name:") && !h1.contains("MCP-Protocol-Version:"), "non-plain values must be omitted from headers: {h1}");
+    let h2 = &heads[1];
+    assert!(h2.contains("Mcp-Method: tools/list\r\n") && !h2.contains("Mcp-Name:"), "Mcp-Name must only be sent for tools/call: {h2}");
+}
