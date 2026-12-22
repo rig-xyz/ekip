@@ -178,6 +178,9 @@ impl Follower {
 /// The bytes an action asks for: its body, from the line or from the blob store; and its refs.
 fn body_of(session: &Session, act: &str) -> Result<(Vec<u8>, Vec<String>)> {
     let Item::Event(found) = session.fetch(act)? else { return bad("an action is an event") };
+    if found.undone.is_some() {
+        return bad("the action was undone after it was released: it is not sent");
+    }
     let refs = found.event.refs;
     match found.event.body {
         Body::Text(text) => Ok((text.into_bytes(), refs)),
