@@ -13,6 +13,8 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+- A model call that was still being read when its session ended is now turned away, and not sent to the provider after the end.
+
 ## [0.2.1] - 2026-12-21
 
 **A changed limit.** `--max-agents` now counts only agents that can still wake (waiting, running or armed). A swarm may therefore create more agents over time than the number you gave; `--max-sessions` and the daily budget still bound what runs and what is spent. Nothing else needs a change on your side. The node writes format 3 and reads formats 2 and 3.
