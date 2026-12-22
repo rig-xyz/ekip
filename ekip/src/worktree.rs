@@ -178,9 +178,13 @@ fn plain_git(dir: &Path, args: &[&str]) -> Result<String> {
 /// The same, with an index of the node's own in place of the worktree's, when one is given.
 fn git_with(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    // A repository with a separate git folder is listed by that folder. Git runs in one only
+    // when it is named as such, if `safe.bareRepository` is `explicit`.
+    if !dir.join(".git").exists() && dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        command.args(["--git-dir", "."]);
+    }
     command
-        .arg("-C")
-        .arg(dir)
         .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "user.name=ekip", "-c", "user.email=ekip@localhost"])
         .args(args)
         .env_remove("GIT_DIR")
