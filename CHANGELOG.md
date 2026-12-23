@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-23
+
+Format: 3 (opens 2, 3).
+
 ### Added
 
 - The [quality playbook](examples/playbook/README.md) starts a team that maps a repository, picks what to check and has each change reviewed by a fresh agent. It can move unstarted work to another model, off by default.
