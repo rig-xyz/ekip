@@ -19,7 +19,6 @@ Format: 3 (opens 2, 3).
 
 ### Added
 
-- The [quality playbook](examples/playbook/README.md) starts a team that maps a repository, picks what to check and has each change reviewed by a fresh agent. It can move unstarted work to another model, off by default.
 - In `#main`, say “Pause recovery” or “For recovery, prefer Codex over Claude and use two workers”. Ekip applies recognized instructions locally as one edit. The CLI accepts the same instructions with `ekip recovery --in work --say`.
 - Any starter can [steer recovery live](docs/recovery.md#steer-a-running-swarm). Coordinators keep their own defaults across restarts. A person's `/recovery` overrides win field by field. New assignments check pauses, attempt limits and cooldowns before committing.
 - [Worker recovery](docs/recovery.md) exposes structured wake outcomes in inspect and Pulse. A scheduler can hand off an unused assignment after a confirmed upstream outage, preserving the checkpoint and rejecting duplicate or stale transfers. Explicit refusals stop reassignment.
