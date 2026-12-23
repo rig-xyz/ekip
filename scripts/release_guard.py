@@ -12,6 +12,7 @@ PRIVATE = re.compile(rb'(?i)/Users/[a-z0-9_.-]+/|/home/(?!runner/)[a-z0-9_.-]+/|
 TOKEN = re.compile(rb'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|https?://[^/\s:]+:[^/\s@]+@')
 EMAIL = re.compile(rb'[a-zA-Z0-9_.+%-]{1,80}@[a-zA-Z0-9.-]{1,100}\.[a-zA-Z]{2,}')
 NOREPLY = re.compile(rb'(?i)(?:[\w.+-]+@users\.noreply\.github\.com|noreply@github\.com)')
+URL_REST = re.compile(rb'[^\s"\'<>]*')
 # Exact synthetic fixtures in the Rust credential-handling tests.
 FIXTURES = {
     '1f67af9b30228324abbfab02e9374cd5472cfed3a917d5349bf2ee459ddf7912',
@@ -21,6 +22,28 @@ FIXTURES = {
     '3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d',
     '34e2ea4f6c136c000194d740d9b177a28911df80123dea532b0aecd6269916e8',
     '691e78d546b0c9f7305dbc7e9f85ddb24aaaba7e6cceada7db611b5fe20e63da',
+}
+# Audited synthetic fixtures bound to their exact repository path.
+# URL matches are hashed over the full URL including host and path.
+TOKEN_FIXTURES = {
+    b'ekip/src/registry.rs': {
+        'cffc14712252478f1f977a0a401c89fdd57e8edbe6c961adde13cae867d08124',
+    },
+    b'ekip/tests/model_permissions.rs': {
+        '19e83bf1626a170690e20a1583ec7ae5309992cf04854a9c40e601638621d075',
+        'db5991f50450aa6cdca6f69f0aaaabe634fb0c3283d59d1f815944d1cb21d6f2',
+    },
+    b'ekip/tests/node_loop_rules.rs': {
+        'dadb2e0b43eb16dbeff007962ed38af32049c3b04e7f59370dd01bd5f890b879',
+    },
+}
+EMAIL_FIXTURES = {
+    b'examples/playbook/test_playbook.py': {
+        '388c735eec8225c4ad7a507944dd0a975296baea383198aa87177f29af2c6f69',
+    },
+    b'examples/playbook/test_wake_recovery.py': {
+        '388c735eec8225c4ad7a507944dd0a975296baea383198aa87177f29af2c6f69',
+    },
 }
 TARGETS = [a + '-' + os for a in ('aarch64', 'x86_64') for os in ('apple-darwin', 'unknown-linux-musl')]
 
@@ -34,17 +57,29 @@ def check(ok, why):
         raise ValueError(why)
 
 
-def inspect(data, where, attribution=False, executable=False, fixture=False):
+def matched_token(data, match):
+    value = match[0]
+    if value.startswith((b'http://', b'https://')):
+        return data[match.start():URL_REST.match(data, match.end()).end()]
+    return value
+
+
+def inspect(data, where, attribution=False, executable=False, fixture=False, path=None):
     check(not PRIVATE.search(data.replace(b'/Users/' + b'Applications/', b'') if executable else data), where + ' local path')
+    allowed_tokens = TOKEN_FIXTURES.get(path, ())
     for match in TOKEN.finditer(data):
-        check(fixture and hashlib.sha256(match[0]).hexdigest() in FIXTURES,
+        digest = hashlib.sha256(matched_token(data, match)).hexdigest()
+        check(digest in allowed_tokens or (fixture and digest in FIXTURES),
               where + ' possible credential')
     if not executable:
         check(b'\0' not in data, where + ' binary content')
         if not attribution:
+            allowed_emails = EMAIL_FIXTURES.get(path, ())
             for addr in EMAIL.findall(data.lower()):
                 check(NOREPLY.fullmatch(addr) or addr.endswith((b'@example.com', b'.example'))
-                      or addr == b'git@github.com', where + ' email')
+                      or addr == b'git@github.com'
+                      or hashlib.sha256(addr).hexdigest() in allowed_emails,
+                      where + ' email')
 
 
 def history(refs):
@@ -74,9 +109,9 @@ def history(refs):
             inspect(name, where)
             notice = name == b'THIRD-PARTY-NOTICES.txt'
             fixture = name.startswith(b'ekip/tests/') and name.endswith(b'.rs')
-            if (key, notice, fixture) not in blobs:
-                inspect(git('cat-file', 'blob', key.decode()), where, notice, fixture=fixture)
-                blobs.add((key, notice, fixture))
+            if (key, name) not in blobs:
+                inspect(git('cat-file', 'blob', key.decode()), where, notice, fixture=fixture, path=name)
+                blobs.add((key, name))
     print(f'Checked {len(commits)} commits and {len(blobs)} file revisions')
 
 
