@@ -13,7 +13,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
-## [0.2.2] - 2026-12-23
+## [0.2.2] - 2026-12-24
 
 Format: 3 (opens 2, 3).
 
@@ -42,6 +42,12 @@ Format: 3 (opens 2, 3).
 - A share room no longer loses a guest patch to a failed write on the host, and no longer delivers a task or patch twice after a pass that failed midway.
 - A worktree left by a node that stopped is cleaned up in a repository with a separate git folder when `safe.bareRepository` is `explicit`.
 - The meter no longer overflows on extreme counts, prices or times. A model with no price is never charged less than a priced one, and an answer whose usage names no count is charged what was held, not nothing.
+
+### Known issues
+
+- A model wake that fails before it does anything is still retried with no upper bound unless the model refused it. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip schedules`).
+- A starter folder that watches a folder of more than 10,000 files stops partway through `ekip up --starter <dir>`, after its spaces, items and budget are written, and stops the same way when run again. Point the watch at a smaller folder.
+- If a node stops or crashes between writing a shared room post and saving its cursor, that post can be delivered twice when the bridge starts again.
 
 ## [0.2.1] - 2026-12-21
 
