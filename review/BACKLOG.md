@@ -119,7 +119,7 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 
 ## Seen in factory run 2, 9 December
 
-- `ekip undo` leaves a dollar ceiling in place when there was none before the change, and undoing an older ceiling or budget change overwrites a newer one. The first half needs a record that means "no ceiling", which is a format change. From the run's own audit and a worker's note; not re-checked from outside.
+- `ekip undo` leaves a dollar ceiling in place when there was none before the change. It needs a record that means "no ceiling", which is a format change. From the run's own audit and a worker's note; not re-checked from outside.
 - A day's token figure is each session's reported total, else the context size added up at every step, else a flat 100,000. The screen and the budget use all three and mark none; `run-report.py` counts the second and third as nothing.
 - Codex sessions report far fewer tokens than Claude Code's and no cost.
 - A reader spawned with `writes: false` works in the project folder on the default branch: it cannot see the change it reviews, and a test it runs there runs inside a live swarm's folder.

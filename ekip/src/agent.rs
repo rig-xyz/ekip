@@ -890,6 +890,16 @@ impl Kernel {
         Ok(self.conn.prepare_cached("SELECT per_day FROM budgets ORDER BY seq DESC LIMIT 1")?.query_row([], |r| r.get::<_, i64>(0)).optional()?.map(|n| n as u64))
     }
 
+    /// The record that set the budget in force.
+    pub fn budget_record(&self) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached("SELECT id FROM budgets ORDER BY seq DESC LIMIT 1")?.query_row([], |r| r.get(0)).optional()?)
+    }
+
+    /// The record that set the ceiling in force.
+    pub fn ceiling_record(&self) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached("SELECT id FROM ceilings ORDER BY seq DESC LIMIT 1")?.query_row([], |r| r.get(0)).optional()?)
+    }
+
     /// Step 6c: the tokens this node's sessions used in the day that holds `now`, as their
     /// close records say (`tokens_of`).
     pub fn tokens_today(&self, now: u64) -> Result<u64> {

@@ -4706,6 +4706,16 @@ later, stopped.
 - **Turns and tokens** of a body's own caps are unchanged: the session is warned on a tool
   result at nine tenths and the body ends it at the cap.
 
+### Undo of a budget or a ceiling (0.2.3)
+
+The `config` adapter keeps, in `<state>/config-backups/<action>.budget` and `.ceiling`, the value
+before the change, the record that had set it (`was`) and the record the change wrote (`set`), as
+JSON. Undo restores the value only while `set` is still the record in force; a later record, a
+person's of the same value included, stays. An undo then corrects its neighbours' files, so that
+undoing several changes in any order never brings back a value that was itself undone. A file from
+an older build holds the value alone and is restored as that build did. These files are the node's
+own, not part of the format. The same check is not made for `bodies.json` and `limits.json`.
+
 ### Declarative starter folders (`starter.rs`)
 
 `ekip up --starter <dir>` reads `<dir>/starter.json` (with `deny_unknown_fields`) alongside local

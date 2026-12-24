@@ -17,7 +17,7 @@ use kernel::agent::{effort_ok, model_ok, name_ok, Give};
 use kernel::body::{self, Spec};
 use kernel::registry;
 use kernel::{Kernel, What};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -427,6 +427,70 @@ impl ConfigApplier {
     }
 }
 
+const BUDGET: &str = "budget";
+const CEILING: &str = "ceiling";
+
+/// What undo needs of one change of the budget or the ceiling, in `config-backups/<act>.<what>`.
+#[derive(Clone, Serialize, Deserialize)]
+struct Kept {
+    /// The value before the change.
+    old: serde_json::Value,
+    /// The record that had set it.
+    was: Option<String>,
+    /// The record the change wrote. None in a file an older build kept: the value alone, which
+    /// undo restores without knowing of a later change, as that build did.
+    set: Option<String>,
+}
+
+impl Kept {
+    fn load(path: &Path) -> std::result::Result<Kept, String> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        if v.get("set").is_none() {
+            return Ok(Kept { old: v, was: None, set: None });
+        }
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    fn save(&self, bdir: &Path, act: &str, what: &str) -> std::result::Result<(), String> {
+        std::fs::create_dir_all(bdir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        kernel::inside::write(bdir, &format!("{act}.{what}"), &json).map_err(|e| e.to_string())
+    }
+}
+
+/// Undo one change of the budget or the ceiling. `now` is the record in force, and `restore`
+/// writes a value back and returns its record. A change that is no longer the one in force
+/// leaves what is. Either way the changes around it are told, so that undoing them in any order
+/// never brings back a value that was itself undone.
+fn take_back(bdir: &Path, act: &str, what: &str, now: Option<String>, restore: impl FnOnce(&serde_json::Value) -> std::result::Result<String, String>) -> std::result::Result<(), String> {
+    let name = format!("{act}.{what}");
+    if !bdir.join(&name).is_file() {
+        return Ok(());
+    }
+    let mine = Kept::load(&bdir.join(&name))?;
+    let restored = if mine.set.is_none() || mine.set == now { Some(restore(&mine.old)?) } else { None };
+    for entry in std::fs::read_dir(bdir).map_err(|e| e.to_string())?.flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        let Some(other) = file.strip_suffix(&format!(".{what}")).filter(|other| *other != act) else { continue };
+        let mut kept = Kept::load(&entry.path())?;
+        if kept.set.is_none() {
+            continue;
+        }
+        if restored.is_some() && kept.set == mine.was {
+            // the change before this one is in force again, by the record just written
+            kept.set = restored.clone();
+        } else if restored.is_none() && kept.was == mine.set {
+            // the change after this one goes back to what was there before both
+            (kept.old, kept.was) = (mine.old.clone(), mine.was.clone());
+        } else {
+            continue;
+        }
+        kept.save(bdir, other, what)?;
+    }
+    let _ = kernel::inside::remove(bdir, &name);
+    Ok(())
+}
+
 impl Outside for ConfigApplier {
     fn apply(&mut self, act: &str, kind: &str, body: &[u8], _refs: &[kernel::adapter::Sent]) -> std::result::Result<String, String> {
         if kind != KIND {
@@ -448,6 +512,8 @@ impl Outside for ConfigApplier {
         let mut added_bodies = Vec::new();
         let before_budget = k.budget().map_err(|e| e.to_string())?;
         let before_ceiling = k.ceiling().map_err(|e| e.to_string())?;
+        let budget_was = k.budget_record().map_err(|e| e.to_string())?;
+        let ceiling_was = k.ceiling_record().map_err(|e| e.to_string())?;
 
         // A batch applies whole or not at all: check every step first, on copies, writing
         // nothing outside; only a batch that passes every check is applied for real.
@@ -475,22 +541,17 @@ impl Outside for ConfigApplier {
             kernel::node::set_limits(&k.store, &after_limits).map_err(|e| e.to_string())?;
         }
 
-        // A budget change is a record in the log; what undo does is write the old value back.
-        // The old value is kept beside the other backups, and only when there was one.
-        if let (Some(old), Some(new)) = (before_budget, k.budget().map_err(|e| e.to_string())?) {
-            if old != new {
-                std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
-                kernel::inside::write(&bdir, &format!("{act}.budget"), old.to_string().as_bytes()).map_err(|e| e.to_string())?;
-            }
+        // A budget or a ceiling is a record in the log; what undo does is write the old value
+        // back. The old value is kept beside the other backups, and only when there was one.
+        let after_budget = k.budget_record().map_err(|e| e.to_string())?;
+        if let (Some(old), Some(set)) = (before_budget, after_budget.filter(|set| Some(set) != budget_was.as_ref())) {
+            Kept { old: old.into(), was: budget_was, set: Some(set) }.save(&bdir, act, BUDGET)?;
         }
-
         // The same for the dollar ceiling: the whole old record (amount, day start, reserve).
-        if let (Some(old), Some(new)) = (before_ceiling, k.ceiling().map_err(|e| e.to_string())?) {
-            if old != new {
-                std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
-                let json = serde_json::json!({ "per_day": old.per_day, "day_starts": old.day_starts, "reserve": old.reserve });
-                kernel::inside::write(&bdir, &format!("{act}.ceiling"), json.to_string().as_bytes()).map_err(|e| e.to_string())?;
-            }
+        let after_ceiling = k.ceiling_record().map_err(|e| e.to_string())?;
+        if let (Some(old), Some(set)) = (before_ceiling, after_ceiling.filter(|set| Some(set) != ceiling_was.as_ref())) {
+            let old = serde_json::json!({ "per_day": old.per_day, "day_starts": old.day_starts, "reserve": old.reserve });
+            Kept { old, was: ceiling_was, set: Some(set) }.save(&bdir, act, CEILING)?;
         }
 
         // Grant orchestrator spawn permission on any newly added body.
@@ -529,26 +590,19 @@ impl Outside for ConfigApplier {
             kernel::node::set_limits(&k.store, &prev).map_err(|e| e.to_string())?;
             let _ = kernel::inside::remove(&bdir, &lim_name);
         }
-        let budget_name = format!("{act}.budget");
-        let budget_path = bdir.join(&budget_name);
-        if budget_path.is_file() {
-            let text = std::fs::read_to_string(&budget_path).map_err(|e| e.to_string())?;
-            let prev: u64 = text.trim().parse().map_err(|_| "a backed-up budget that is not a number".to_string())?;
-            let who = self.person.as_deref().ok_or_else(|| "no person key on this node to restore the budget".to_string())?;
-            k.session_as(who).map_err(|e| e.to_string())?.set_budget(prev).map_err(|e| e.to_string())?;
-            let _ = kernel::inside::remove(&bdir, &budget_name);
-        }
-        let ceiling_name = format!("{act}.ceiling");
-        let ceiling_path = bdir.join(&ceiling_name);
-        if ceiling_path.is_file() {
-            let bytes = std::fs::read(&ceiling_path).map_err(|e| e.to_string())?;
-            let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let field = |n: &str| v[n].as_u64().ok_or_else(|| "a backed-up ceiling that is not a number".to_string());
+        let me = |what: &str| {
+            let who = self.person.as_deref().ok_or_else(|| format!("no person key on this node to restore the {what}"))?;
+            k.session_as(who).map_err(|e| e.to_string())
+        };
+        take_back(&bdir, act, BUDGET, k.budget_record().map_err(|e| e.to_string())?, |old| {
+            let prev = old.as_u64().ok_or_else(|| "a backed-up budget that is not a number".to_string())?;
+            Ok(me(BUDGET)?.set_budget(prev).map_err(|e| e.to_string())?.id)
+        })?;
+        take_back(&bdir, act, CEILING, k.ceiling_record().map_err(|e| e.to_string())?, |old| {
+            let field = |n: &str| old[n].as_u64().ok_or_else(|| "a backed-up ceiling that is not a number".to_string());
             let prev = kernel::meter::Ceiling { per_day: field("per_day")?, day_starts: field("day_starts")?, reserve: field("reserve")? };
-            let who = self.person.as_deref().ok_or_else(|| "no person key on this node to restore the ceiling".to_string())?;
-            k.session_as(who).map_err(|e| e.to_string())?.set_ceiling(&prev).map_err(|e| e.to_string())?;
-            let _ = kernel::inside::remove(&bdir, &ceiling_name);
-        }
+            Ok(me(CEILING)?.set_ceiling(&prev).map_err(|e| e.to_string())?.id)
+        })?;
         Ok(())
     }
 }
@@ -556,6 +610,10 @@ impl Outside for ConfigApplier {
 #[cfg(test)]
 #[path = "config_outbox_repro.rs"]
 mod repro;
+
+#[cfg(test)]
+#[path = "config_outbox_undo.rs"]
+mod undo_order;
 
 #[cfg(test)]
 mod tests {
