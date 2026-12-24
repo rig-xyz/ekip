@@ -280,9 +280,19 @@ def collect(events, repo):
             last_progress = stamp
     if not lead:
         raise ValueError("Missing orchestrator")
+    # the newest change of each id, and every defect that was confirmed: its author cannot take one
+    # away by using its id again. Each waits for its own repair
+    for c in by_event.values():
+        c["kept"] = (
+            changes[c["id"]] is not c
+            and c["stage"] == "claim"
+            and c.get("validator", {}).get("verdict") == "reproduced"
+        )
     return (
         {
-            "changes": list(changes.values()),
+            "changes": [
+                c for c in by_event.values() if c["kept"] or changes[c["id"]] is c
+            ],
             "invariants": list(rules.values()),
             "invalid": invalid,
         },
@@ -314,7 +324,7 @@ def outcome(c, heads, original, ctx):
             if head == c["revision"]
             else "moved",
         )
-    if head != c["revision"]:
+    if head != c["revision"] and not c["kept"]:
         status(c, "Recheck revision")
         return "stale"
     if c["stage"] == "repair" and (

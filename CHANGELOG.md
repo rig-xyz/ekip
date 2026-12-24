@@ -48,6 +48,7 @@ Format: 4 (opens 2, 3, 4).
 
 ### Fixed
 
+- The quality playbook's pulse keeps a confirmed defect when its author uses the defect's id again. The defect disappeared from the work to do.
 - A starter folder applied to a running swarm appears all at once. Its first agents could wake before its last agents and its watches were there.
 - A starter folder that is refused leaves nothing behind. A folder to watch that was too large was found only after the watches before it had been added, and on a new swarm after the swarm was made.
 - The hill-climbing scoreboard counts only the attempts made for its goal. A second goal in the same project was stopped at once by the best score of the first.
