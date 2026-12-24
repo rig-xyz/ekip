@@ -67,6 +67,37 @@ def climber():
         call("spawn", body="claude", seed=json.dumps({"do": "attempt", "space": climb, "score": score}), grants=both(climb))
 
 
+def builds(role):
+    # the four of the build team, by who is woken by what. The commits are what the test made
+    desk, asked = re.findall(r"\b[0-9a-f]{64}\b", seed)[0], seed.partition("asks of this team: ")[2]
+
+    def post(tag, body, *refs):
+        call("emit", space=desk, body=json.dumps(body), tags=[tag], refs=[r["id"] for r in refs])
+
+    briefs, changes, checked = find(desk, "brief"), find(desk, "change"), find(desk, "checked")
+    if role == "coordinator":
+        main, verdicts = re.search(r"\((\w{64})\)", seed)[1], find(desk, "verdict")
+        if verdicts:
+            call("emit", space=main, body=verdicts[-1]["body"], tags=["built"], refs=[verdicts[-1]["id"]])
+            return
+        if not briefs:
+            post("brief", json.loads(asked))
+        call("subscribe", filter={"in": [desk], "tags": ["verdict"]})
+    elif role == "implementer":
+        if len(changes) < len(briefs):
+            post("change", {"commit": json.loads(briefs[-1]["body"])["commit"]}, briefs[-1])
+    elif role == "verifier":
+        if not find(desk, "check"):
+            call("subscribe", filter={"in": [desk], "tags": ["change"]})
+            post("check", {"run": "the new test"}, briefs[-1])
+        changes = find(desk, "change")
+        if changes and not checked:
+            post("checked", json.loads(changes[-1]["body"]), changes[-1])
+    else:
+        passed = json.loads(checked[-1]["body"])
+        call("emit", space=desk, body="pass\n" + passed["commit"], tags=["verdict"], refs=[changes[-1]["id"], checked[-1]["id"]])
+
+
 def spaces_named():
     return dict(re.findall(r"(desk|grid|changes|map) (\w{64})", seed))
 
@@ -132,6 +163,8 @@ elif seed.startswith("You lead a hill climb"):
     climber()
 elif seed.startswith("You lead ongoing local functional QA"):
     quality()
+elif "of a team of four" in seed:
+    builds(re.match(r"You are the (\w+)", seed)[1])
 elif seed.startswith(("{", "REVIEW ")):
     page = json.loads(seed[seed.index("{"):])
     if "red" in page:

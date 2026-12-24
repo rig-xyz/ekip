@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 /// The index: `teams/` at the top of the repository, in the binary with its scripts.
 const INDEX: &str = include_str!("../../teams/index.json");
 const FILES: &[(&str, &str, &str)] = &[
+    ("build", "starter.json", include_str!("../../teams/build/starter.json")),
+    ("build", "coordinator.md", include_str!("../../teams/build/coordinator.md")),
+    ("build", "implementer.md", include_str!("../../teams/build/implementer.md")),
+    ("build", "verifier.md", include_str!("../../teams/build/verifier.md")),
+    ("build", "reviewer.md", include_str!("../../teams/build/reviewer.md")),
     ("reviewer", "starter.json", include_str!("../../teams/reviewer/starter.json")),
     ("reviewer", "builder.md", include_str!("../../teams/reviewer/builder.md")),
     ("reviewer", "reviewer.md", include_str!("../../teams/reviewer/reviewer.md")),

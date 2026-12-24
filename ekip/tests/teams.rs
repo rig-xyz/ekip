@@ -641,3 +641,36 @@ fn the_quality_team_keeps_a_confirmed_defect_and_leaves_the_orchestrator_alone()
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(next(&pulses().pop().unwrap()), "fix");
 }
+
+/// The build team: four roles on four bodies; a request goes to the coordinator, the implementer,
+/// the verifier and the reviewer in that order, and the verdict names the implementer's commit.
+#[test]
+fn the_build_team_passes_a_request_through_its_four_roles() {
+    let b = Bench::crew("build", &["orchestrator", "agy", "codex"]);
+    let _node = b.serve();
+    let commit = "4".repeat(40);
+    let said = b.ok(&["team", "add", "build", &json!({ "goal": "a flag", "commit": commit }).to_string()]);
+    assert!(!said.contains("instead"), "{said}");
+    until("the verdict is with the person", || !b.events("main", &["built"]).is_empty());
+    let roles = b.team("build")["roles"].as_array().unwrap().clone();
+    assert_eq!(roles.iter().map(|r| r["body"].as_str().unwrap()).collect::<Vec<_>>(), ["orchestrator", "claude", "agy", "codex"]);
+    let k = b.k();
+    let mut log = Vec::new();
+    for (tag, role) in [("brief", "coordinator"), ("change", "implementer"), ("checked", "verifier"), ("verdict", "reviewer")] {
+        let posts = b.events("build.desk", &[tag]);
+        assert_eq!((posts.len(), &posts[0].event.by), (1, &k.store.load_agent_key(&format!("build.{role}")).unwrap().id()), "{tag}");
+        log.push(posts[0].clone());
+    }
+    let all: Vec<String> = b.events("build.desk", &[]).into_iter().map(|f| f.event.id).collect();
+    let at: Vec<usize> = log.iter().map(|f| all.iter().position(|id| *id == f.event.id).unwrap()).collect();
+    assert!(at.is_sorted(), "{at:?}");
+    let check = b.events("build.desk", &["check"]);
+    assert_eq!(check[0].event.by, log[2].event.by, "the verifier adds the check");
+    assert!(text(&log[1]).contains(&commit) && text(&log[3]).starts_with("pass") && text(&log[3]).contains(&commit));
+    assert!(log[3].event.refs.contains(&log[1].event.id));
+
+    // with one harness ready, the four share it, and it says which role shares with which
+    let few = Bench::crew("build-few", &["orchestrator"]);
+    let said = few.ok(&["team", "add", "build"]);
+    assert!(said.contains("verifier was asked to run on agy") && said.contains("the implementer's own model: not an independent review") && said.contains("the same as implementer"), "{said}");
+}
