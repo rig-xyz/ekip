@@ -27,6 +27,7 @@ To tell a role something while it runs: `ekip wake build.coordinator "also cover
 | `quality` | A lead maps what your project promises, sends out questions about one area at a time, and has every finding repeated by an agent that did not make it. It goes on until you stop it |
 | `hillclimb` | A lead measures a number, sends out attempts to better it, keeps the score, and stops on a target, a plateau or the last attempt |
 | `fanout` | A lead cuts a job into 2 to 6 pieces that do not need each other, a helper does each at the same time, and you get one answer in `#main` when all are in |
+| `mesh` | Three specialists, for the interface, the core and the tests, with no lead: they ask each other directly, and tell you in `#main` once they agree |
 
 `quality` and `build` need a git repository. `quality` also needs Python 3, for the script that tells its lead when there is something to decide. The team works in the folder you add it in: for a separate checkout, clone one and add the team there.
 

@@ -27,6 +27,7 @@ Format: 4 (opens 2, 3, 4).
 - `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready, or is installed and signed out, runs on another, the one the fewest other roles of the team are on, and says so on screen and in `#main`.
 - Four teams come with ekip: `reviewer`, a builder and a cold reviewer on another model; `hillclimb`, the hill-climbing mode as a team; `quality`, the quality playbook as a team, with no launcher; and `build`, a coordinator, an implementer, a verifier and a reviewer, each on its own harness. [How teams work](docs/teams.md).
 - The `fanout` team: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes when all are in.
+- The `mesh` team: three specialists with no lead, who ask each other directly until they agree.
 - A model named for a role that its harness does not take is reported when the team is added, and the role runs on another. Sealed bodies are not asked.
 - `ekip teams` says when any two roles share a model, and what each role waits for in words.
 - The error for a machine with no harness says how to install one, sign in and try again.

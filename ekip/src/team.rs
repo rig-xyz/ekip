@@ -39,6 +39,11 @@ const FILES: &[(&str, &str, &str)] = &[
     ("hillclimb", "scoreboard.py", include_str!("../../teams/hillclimb/scoreboard.py")),
     ("fanout", "starter.json", include_str!("../../teams/fanout/starter.json")),
     ("fanout", "lead.md", include_str!("../../teams/fanout/lead.md")),
+    ("mesh", "starter.json", include_str!("../../teams/mesh/starter.json")),
+    ("mesh", "interface.md", include_str!("../../teams/mesh/interface.md")),
+    ("mesh", "core.md", include_str!("../../teams/mesh/core.md")),
+    ("mesh", "tests.md", include_str!("../../teams/mesh/tests.md")),
+    ("mesh", "together.md", include_str!("../../teams/mesh/together.md")),
 ];
 
 /// The tags of the post that says a person added a team, with `team:<name>`.

@@ -971,3 +971,30 @@ fn the_fanout_lead_wakes_once_when_all_its_helpers_are_in_and_answers_once() {
         .unwrap();
     assert!(after > 0, "the lead woke before the last part was in");
 }
+
+/// The mesh: three with no lead. Each question and each answer goes from the one who wrote it to
+/// the one it is for, and every two of them speak to each other.
+#[test]
+fn the_mesh_peers_address_each_other_with_nobody_between_them() {
+    let b = Bench::crew("mesh", &["codex", "agy"]);
+    let _node = b.serve();
+    let said = b.ok(&["team", "add", "mesh", "why is it slow?"]);
+    assert!(!said.contains("instead"), "{said}");
+    until("the answer", || !b.events("main", &["answer"]).is_empty());
+    b.quiet();
+    assert_eq!(b.events("main", &["answer"]).len(), 1);
+    let roles = ["interface", "core", "tests"].map(|role| (role, b.key(&format!("mesh.{role}"))));
+    let name = |key: &str| roles.iter().find(|r| r.1 == key).map(|r| r.0);
+    let spoke: std::collections::BTreeSet<(&str, &str)> = b
+        .events("mesh.room", &[])
+        .iter()
+        .filter_map(|f| Some((name(&f.event.by)?, f)))
+        .flat_map(|(from, f)| f.event.tags.iter().filter_map(|t| t.strip_prefix('@')).map(move |to| (from, name(to).expect("only peers are addressed"))).collect::<Vec<_>>())
+        .collect();
+    let every = roles.iter().flat_map(|a| roles.iter().filter(move |b| b.0 != a.0).map(move |b| (a.0, b.0))).collect();
+    assert_eq!(spoke, every, "one of them reached another only through the third");
+    assert!(b.k().agents_ever().unwrap().iter().all(|a| name(&a.by).is_none()), "none of them starts others");
+    for tag in ["question", "reply"] {
+        assert!(b.events("mesh.room", &[tag]).iter().all(|f| f.event.tags.iter().any(|t| t.starts_with('@'))), "a {tag} for nobody");
+    }
+}

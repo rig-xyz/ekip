@@ -119,6 +119,40 @@ def fanner():
     call("emit", space=main, body="all of it: " + ", ".join(sorted(p["body"] for p in parts)), tags=["synthesis"], refs=[p["id"] for p in parts])
 
 
+def peer():
+    # one of three with no lead: what one cannot tell it asks the one who can, and nobody else
+    role, me = re.match(r"You are `(\w+)`", seed)[1], digest["agent"]
+    room, main, page = re.search(r"in (\w{64}), and ask", seed)[1], re.search(r"\((\w{64})\)", seed)[1], re.search(r"`fetch` (\w{64})", seed)[1]
+    assert "Ask the one who knows" in call("fetch", hash=page)["event"]["event"]["body"]
+    peers = {a["label"].rsplit("-", 1)[1]: a["key"] for a in call("inspect", scope="agents")["agents"] if a["label"] and a["label"].startswith("mesh-")}
+
+    def post(tag, to, *refs):
+        call("emit", space=room, body=role + ": " + tag, tags=[tag] + ["@" + peers[name] for name in to], refs=[r["id"] for r in refs])
+
+    call("subscribe", filter={"in": [room], "tags": ["@" + me]})
+    if first:
+        post("view", [])
+        if role == "interface":
+            post("question", ["core"])
+    mine = [found["event"] for found in call("query", filter={"in": [room], "by": [me]}, limit=100)["events"]]
+    done = {ref for event in mine for ref in event.get("refs", [])}
+    for event in find(room, "@" + me):
+        asked_by = next(name for name, key in peers.items() if key == event["by"])
+        if event["id"] in done:
+            continue
+        if "question" in event["tags"]:
+            post("reply", {asked_by, "interface"} - {role}, event)
+            if role == "core":
+                post("question", ["tests"])
+        elif "reply" in event["tags"] and role == "interface" and asked_by == "tests":
+            post("proposal", ["core", "tests"], event)
+        elif "proposal" in event["tags"]:
+            post("agree", [asked_by], event)
+    agreed = find(room, "agree")
+    if role == "interface" and len(agreed) == 2 and not find(main, "answer"):
+        call("emit", space=main, body="the answer", tags=["answer"], refs=[a["id"] for a in agreed])
+
+
 def spaces_named():
     return dict(re.findall(r"(desk|grid|changes|map) (\w{64})", seed))
 
@@ -184,6 +218,8 @@ elif seed.startswith("You lead a hill climb"):
     climber()
 elif seed.startswith("You lead a fan-out"):
     fanner()
+elif "one of three specialists" in seed:
+    peer()
 elif seed.startswith("You lead ongoing local functional QA"):
     quality()
 elif "of a team of four" in seed:
