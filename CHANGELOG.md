@@ -51,7 +51,7 @@ Format: 3 (opens 2, 3).
 
 ### Known issues
 
-- A model wake that fails before it does anything is still retried with no upper bound unless the model refused it. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip schedules`).
+- A model wake that fails before it does anything is still retried with no upper bound unless the model refused it. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip subscribe --stop <id> --as <person>`; `ekip schedules` lists the ids).
 - A starter folder that watches a folder of more than 10,000 files stops partway through `ekip up --starter <dir>`, after its spaces, items and budget are written, and stops the same way when run again. Point the watch at a smaller folder.
 - If a node stops or crashes between writing a shared room post and saving its cursor, that post can be delivered twice when the bridge starts again.
 
@@ -103,7 +103,7 @@ Format: 3 (opens 2, 3).
 
 ### Known issues
 
-- A model wake that fails before it does anything is retried with no upper bound. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip schedules`).
+- A model wake that fails before it does anything is retried with no upper bound. An agent whose harness is signed out, or whose model name is wrong, reopens every five minutes until you sign in, fix the body or stop its schedule (`ekip subscribe --stop <id> --as <person>`; `ekip schedules` lists the ids).
 - A starter folder that watches a folder of more than 10,000 files stops partway through `ekip up --starter <dir>`, after its spaces, items and budget are written, and stops the same way when run again. Point the watch at a smaller folder.
 
 ## [0.2.0] - 2026-12-17
