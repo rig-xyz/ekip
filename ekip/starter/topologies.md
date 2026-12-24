@@ -18,7 +18,7 @@ No single org chart fits every problem, and a repository does not stay in one sh
 
 4. **Two-Tier Sub-Lead Clusters (Lead -> Sub-leads -> Sub-spaces & helpers)**
    - *When:* Deeply interdependent workstreams (formal proofs/Lean branches, multi-subsystem refactors, large migrations) where helpers inside a branch need tight local back-and-forth without flooding `#work` or bottlenecking the lead.
-   - *How:* Spawn 2..K sub-leads with passable `spawn` and `space` grants (`{"what":"spawn","pass":false,"bodies":[...]}` and `{"what":"space","pass":false}`), or create a dedicated sub-space per branch with `create_space` and grant only that cluster `read`/`write` on it. Each sub-lead spawns and coordinates its own helpers, then emits a clean synthesis up to `#work`.
+   - *How:* Spawn 2..K sub-leads, giving each at spawn the right to spawn helpers and make its own sub-space (`{"what":"spawn","pass":false,"bodies":[...]}` and `{"what":"space","pass":false}`). With `"pass":false` a sub-lead uses both and its helpers get neither; it may still share the space it makes with them. Or create a dedicated sub-space per branch with `create_space` and grant only that cluster `read`/`write` on it. Each sub-lead spawns and coordinates its own helpers, then emits a clean synthesis up to `#work`.
 
 5. **Peer Mesh (Specialists coordinating directly)**
    - *When:* Open-ended debugging or design where specialists (e.g. frontend, backend, test engineer) benefit from talking straight to each other.
@@ -26,6 +26,6 @@ No single org chart fits every problem, and a repository does not stay in one sh
 
 ## Adapting over time
 - Call `inspect(scope: "topology")` mid-run to see the actual emergent graph (who is messaging whom, which sub-leads formed, which sub-spaces are active or noisy).
-- **Scale up** when a flat channel gets noisy or a branch grows deep: carve out a sub-space and promote a sub-lead (or propose `{"op":"set_limits","max_agents":...,"max_running":...}` in `#config`).
+- **Scale up** when a flat channel gets noisy or a branch grows deep: carve out a sub-space and spawn a sub-lead for it, with its grants at spawn (once you have read outside content, a grant to an agent that is already there gives nothing until a person gives it). Or propose `{"op":"set_limits","max_agents":...,"max_running":...}` in `#config`.
 - **Collapse down** when branches converge: stop/undo finished helpers (`undo`) so only the agents needed for the next phase remain.
 - Tune per-agent `model` and `effort` directly on `spawn` (cheap models for routing/scoping, high-effort or stronger models for hard synthesis/review).

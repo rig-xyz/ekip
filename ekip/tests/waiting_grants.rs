@@ -181,3 +181,36 @@ fn a_grant_written_around_the_kernel_waits_too() {
     assert!(k.rejected().unwrap().is_empty(), "a valid record: {:?}", k.rejected());
     assert!(!writes(&w, "helper"), "nobody stamped it, and it took effect");
 }
+
+/// The two-tier recipe agents are given (`starter/topologies.md`), with the grants it names, from
+/// a lead that has read outside content: the sub-lead makes its space, spawns a helper and shares
+/// the space with it, all with no person, and can hand neither right on.
+#[test]
+fn the_two_tier_recipe_works_with_the_grants_it_names() {
+    let w = world("waiting-two-tier");
+    let recipe = include_str!("../starter/topologies.md").lines().skip_while(|l| !l.contains("Two-Tier")).find(|l| l.contains("*How:*")).unwrap();
+    let named: Vec<Give> = recipe
+        .split('`')
+        .filter(|code| code.starts_with("{\"what\""))
+        .map(|code| serde_json::from_str::<serde_json::Value>(&code.replace("[...]", "[\"stand-in\"]")).unwrap())
+        .map(|v| Give { what: serde_json::from_value(v["what"].clone()).unwrap(), space: None, pass: v["pass"].as_bool().unwrap(), bodies: v.get("bodies").map(|b| serde_json::from_value(b.clone()).unwrap()), scripts: false })
+        .collect();
+    assert_eq!(named.iter().map(|g| g.what).collect::<Vec<_>>(), [What::Spawn, What::Space]);
+    // as `ekip up` gives them to the lead (`main.rs`)
+    let lead = w.ada().spawn(Some("lead"), "", "stand-in", &[Give::new(What::Spawn, None, true)], None).unwrap();
+    w.ada().grant_spaces_passable(&lead.key, Some(16), true).unwrap();
+    let lead = w.as_agent("lead");
+    lead.taint();
+    lead.spawn(Some("sub"), "", "stand-in", &named, None).unwrap();
+    let sub = w.as_agent("sub");
+    sub.taint();
+    let branch = sub.create_space("branch", kernel::Rule::Open, None).unwrap();
+    let share = [Give::new(What::Read, Some(&branch), false), Give::new(What::Write, Some(&branch), false)];
+    let helper = sub.spawn(Some("sub-helper"), "", "stand-in", &share, None).unwrap();
+    w.as_agent("sub-helper").emit(&branch, "found it", &[], &[], None, None).unwrap();
+    sub.emit(&branch, "good", &[], &[], None, None).unwrap();
+    assert!(w.node.k.waiting_grants().unwrap().is_empty(), "nothing in the recipe waits for a person");
+    for right in &named {
+        assert!(sub.give_with(&helper.key, right).is_err(), "{:?} can be handed on", right.what);
+    }
+}
