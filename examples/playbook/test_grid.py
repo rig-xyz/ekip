@@ -144,6 +144,45 @@ class Claims(unittest.TestCase):
         log.cell("billing", "properties", "fixed", by="finder", change="pull/1")
         self.assertNotIn("properties", [p for _, p, _ in log.dealt()])
 
+    def confirmed(self) -> Log:
+        log = Log()
+        log.area("billing", ["pure"])
+        log.cell("billing", "properties", "claimed", by="finder")
+        log.cell("billing", "properties", "found", by="checker", evidence="the red test")
+        return log
+
+    def properties(self, log: Log) -> dict:
+        return [c for c in log.state()["cells"] if c["path"] == "properties"][0]
+
+    def test_a_later_run_does_not_drop_a_confirmed_defect_nobody_fixed(self) -> None:
+        for result in ("holds", "nothing", "blocked", "skip"):
+            log = self.confirmed()
+            log.cell("billing", "properties", "started", by="second")
+            log.cell("billing", "properties", result, by="second")
+            cell = self.properties(log)
+            self.assertEqual((cell["state"], cell["why"], cell["evidence"], cell["passed_over"]), ("found", "fix", "the red test", 1), result)
+            self.assertIn(("billing", "properties", "fix"), log.dealt(), result)
+            log.cell("billing", "properties", "fixed", by="fixer", change="pull/1")
+            self.assertEqual(self.properties(log)["state"], "fixed", result)
+            log.cell("billing", "properties", "holds", by="second")
+            self.assertEqual(self.properties(log)["state"], "holds", "once fixed, a later run settles the cell")
+
+    def test_a_confirmed_defect_is_withdrawn_by_anyone_but_its_finder(self) -> None:
+        log = self.confirmed()
+        log.cell("billing", "properties", "refuted", by="finder")
+        self.assertIn(("billing", "properties", "fix"), log.dealt())
+        log.cell("billing", "properties", "refuted", by="checker")
+        self.assertEqual(self.properties(log)["state"], "refuted")
+        self.assertNotIn("properties", [p for _, p, _ in log.dealt()])
+
+    def test_a_second_claim_that_is_refuted_leaves_the_confirmed_defect(self) -> None:
+        log = self.confirmed()
+        log.cell("billing", "properties", "claimed", by="second")
+        self.assertIn(("billing", "properties", "replay"), log.dealt())
+        log.cell("billing", "properties", "refuted", by="checker")
+        cell = self.properties(log)
+        self.assertEqual((cell["state"], cell["why"], cell["evidence"]), ("found", "fix", "the red test"))
+
     def test_a_refuted_claim_is_done(self) -> None:
         log = Log()
         log.area("billing", ["pure"])

@@ -179,7 +179,7 @@ def reduce_grid(rows: list[dict[str, Any]], now_ms: int, started_ms: int = DEFAU
             }
         elif kind == "cell" and isinstance(d.get("area"), str) and isinstance(d.get("path"), str):
             key = (d["area"], d["path"])
-            c = cells.setdefault(key, {"claim": None, "settled": None, "taken": None, "self_checked": 0})
+            c = cells.setdefault(key, {"claim": None, "confirmed": None, "settled": None, "taken": None, "self_checked": 0})
             rec = {
                 "result": str(d.get("result") or ""),
                 "at": ev["at"],
@@ -195,22 +195,30 @@ def reduce_grid(rows: list[dict[str, Any]], now_ms: int, started_ms: int = DEFAU
             elif r == "claimed":
                 c["claim"], c["settled"], c["taken"] = rec, None, None
             elif r in VERDICTS:
-                # Nobody settles their own claim: a verdict counts only from another writer.
-                if c["claim"] is None:
+                # Nobody settles their own claim: a verdict counts only from another writer. With
+                # no claim waiting, "refuted" withdraws a confirmed defect, by the same rule.
+                finder = c["claim"]["by"] if c["claim"] else (c["confirmed"] or {}).get("claimed_by")
+                if finder is None or (c["claim"] is None and r == "found"):
                     continue
-                if rec["by"] == c["claim"]["by"]:
+                if rec["by"] == finder:
                     c["self_checked"] += 1
                     continue
-                c["settled"], c["claim"], c["taken"] = rec, None, None
+                if r == "found":
+                    c["confirmed"] = {**rec, "claimed_by": finder}
+                elif c["claim"] is None:
+                    c["confirmed"] = None
+                # a second claim that is refuted leaves a defect confirmed before it as it was
+                c["settled"], c["claim"], c["taken"] = c["confirmed"] or rec, None, None
             elif r in SETTLING:
-                if c["claim"] is not None:
-                    # A claim is closed only by another writer's verdict. Any other result while
-                    # it waits, a fix or a second run of the path that found nothing, leaves it
-                    # waiting: otherwise a later "holds" would silently drop a claimed defect.
+                if c["claim"] is not None or (c["confirmed"] is not None and r != "fixed"):
+                    # A claim is closed only by another writer's verdict, and a confirmed defect
+                    # only by a fix or by being withdrawn. Any other result, such as a second run
+                    # of the path that found nothing, leaves it: otherwise a later "holds" would
+                    # silently drop a defect.
                     c["passed_over"] = c.get("passed_over", 0) + 1
                     c["taken"] = None
                     continue
-                c["settled"], c["claim"], c["taken"] = rec, None, None
+                c["settled"], c["confirmed"], c["taken"] = rec, None, None
         elif kind == "next":
             last_next = d
 

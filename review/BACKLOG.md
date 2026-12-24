@@ -140,7 +140,6 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 - `cargo mutants` gets no passing baseline here: its copy of the tree misses `connectors/gh_pr.py`.
 - Finished agents that are still armed hold slots under `--max-agents`: the lead could not start fixes until they were undone.
 - The quality playbook's launcher sets up no backup workers, so a provider outage still stops its work. `examples/playbook/RECOVERY.md` lists what is missing.
-- In the playbook's grid, a confirmed defect that nobody fixed yet is still dropped when a later run of the same path says "holds".
 
 ## Seen while fixing the order of a rebuilt index, 24 December
 
