@@ -105,6 +105,20 @@ def builds(role):
         call("emit", space=desk, body="pass\n" + passed["commit"], tags=["verdict"], refs=[changes[-1]["id"], checked[-1]["id"]])
 
 
+def fanner():
+    # the lead of a fan-out: three helpers, one wake when all are in, and an answer at every wake,
+    # so that a wake too many would show
+    desk = re.search(r"Your space is (\w+)", seed)[1]
+    main = re.search(r"\((\w{64})\)", seed)[1]
+    if first:
+        call("subscribe", filter={"in": [desk], "tags": ["part"]}, count=3, timer=3600000)
+        for piece in range(3):
+            call("spawn", body="claude", seed=json.dumps({"do": "part", "space": desk, "piece": piece}), grants=both(desk))
+        return
+    parts = find(desk, "part")
+    call("emit", space=main, body="all of it: " + ", ".join(sorted(p["body"] for p in parts)), tags=["synthesis"], refs=[p["id"] for p in parts])
+
+
 def spaces_named():
     return dict(re.findall(r"(desk|grid|changes|map) (\w{64})", seed))
 
@@ -168,6 +182,8 @@ elif seed.startswith("You are the reviewer of a team of two"):
     reviewer()
 elif seed.startswith("You lead a hill climb"):
     climber()
+elif seed.startswith("You lead a fan-out"):
+    fanner()
 elif seed.startswith("You lead ongoing local functional QA"):
     quality()
 elif "of a team of four" in seed:

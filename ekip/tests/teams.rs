@@ -932,3 +932,42 @@ fn what_is_said_of_a_team_can_be_acted_on() {
     let (ok, said) = bare.run(&["up", "--make", "--as", "ada"]);
     assert!(!ok && said.contains("nothing was made") && said.contains("sign in by running `claude`") && said.contains("ekip harness install"), "{said}");
 }
+
+impl Bench {
+    /// Who a role is in the log.
+    fn key(&self, name: &str) -> String {
+        self.k().store.load_agent_key(name).unwrap().id()
+    }
+    /// Nothing is written for a while, and no session is open.
+    fn quiet(&self) {
+        until("all is quiet", || {
+            let n = self.records();
+            std::thread::sleep(Duration::from_millis(1500));
+            n == self.records() && self.k().wakes().unwrap().iter().all(|w| w.closed.is_some())
+        });
+    }
+}
+
+/// The fan-out: the lead starts three helpers, is woken once, when the last of them has reported,
+/// and posts one answer that rests on every part.
+#[test]
+fn the_fanout_lead_wakes_once_when_all_its_helpers_are_in_and_answers_once() {
+    let b = Bench::crew("fanout", &["orchestrator"]);
+    let _node = b.serve();
+    b.ok(&["team", "add", "fanout", "look at every folder"]);
+    until("the answer", || !b.events("main", &["synthesis"]).is_empty());
+    b.quiet();
+    let (parts, answer) = (b.events("fanout.desk", &["part"]), b.events("main", &["synthesis"]));
+    let k = b.k();
+    let lead = b.key("fanout.lead");
+    let helpers: Vec<_> = k.agents_ever().unwrap().into_iter().filter(|a| a.by == lead).collect();
+    assert_eq!((helpers.len(), parts.len(), answer.len(), b.wakes("fanout.lead")), (3, 3, 1, 2));
+    assert!(helpers.iter().all(|h| parts.iter().filter(|p| p.event.by == h.key).count() == 1), "each helper brings its own part");
+    assert_eq!(answer[0].event.by, lead);
+    assert!(parts.iter().all(|p| answer[0].event.refs.contains(&p.event.id)));
+    let index = rusqlite::Connection::open(k.store.index_path()).unwrap();
+    let after: i64 = index
+        .query_row("SELECT (SELECT MAX(w.seq) FROM wakes w JOIN agents a ON a.id = w.agent WHERE a.key = ?1) - (SELECT MAX(e.seq) FROM events e JOIN tags t ON t.seq = e.seq WHERE t.tag = 'part')", [&lead], |r| r.get(0))
+        .unwrap();
+    assert!(after > 0, "the lead woke before the last part was in");
+}

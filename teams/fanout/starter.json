@@ -1,0 +1,14 @@
+{
+  "name": "fanout",
+  "description": "A lead that splits a job into independent pieces, has a helper do each at the same time, and answers once, in #main, when all are in",
+  "spaces": [{ "name": "desk" }],
+  "agents": [
+    {
+      "name": "lead",
+      "lead": true,
+      "seed": "lead.md",
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    }
+  ]
+}

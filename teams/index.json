@@ -2,5 +2,6 @@
   "build": "four roles, each on its own harness: one briefs, one writes the change, one writes its checks, one reviews the exact commit",
   "reviewer": "a builder, and a cold reviewer on another model that reads each change the builder posts",
   "quality": "a lead that maps what the project promises, sends out questions, and has every finding repeated by someone else",
-  "hillclimb": "a lead that measures a number, sends out attempts to better it, keeps score and stops by itself"
+  "hillclimb": "a lead that measures a number, sends out attempts to better it, keeps score and stops by itself",
+  "fanout": "a lead that splits a job into independent pieces, has a helper do each at the same time, and answers once"
 }
