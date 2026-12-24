@@ -384,6 +384,16 @@ fn ensure_watch_adapter(k: &crate::Kernel, person: &str, name: &str, space: &str
     Ok(())
 }
 
+/// Everything that can be wrong with a folder to watch, found before anything is written.
+pub fn may_add(folder: &Path, swarm: &Path, state: &Path) -> Result<PathBuf> {
+    let real = may_watch(folder, swarm, state)?;
+    let skip = [swarm.to_path_buf(), state.to_path_buf(), crate::store::habitats_for(state)].map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    if matches!(scan(&real, &skip, FILES), Some((_, Coverage::FileLimit))) {
+        return Err(Error::Bad(format!("more than {FILES} files in {}: watch a smaller folder", real.display())));
+    }
+    Ok(real)
+}
+
 /// Watch a folder for a person who holds root: a key for its adapter, kept with the agents'
 /// keys on this node; the adapter record and a write grant on the space, in the log; and the
 /// folder in `watches.json`. Whoever should be woken subscribes to the space.
@@ -391,11 +401,7 @@ fn ensure_watch_adapter(k: &crate::Kernel, person: &str, name: &str, space: &str
 /// The list is read and written inside one call on the log, which one process at a time makes:
 /// two commands that change it at the same moment both count.
 pub fn add(k: &crate::Kernel, person: &str, folder: &Path, space: &str) -> Result<Watch> {
-    let real = may_watch(folder, &k.store.dir, &k.store.state)?;
-    let skip = [k.store.dir.clone(), k.store.state.clone(), k.store.habitats()].map(|p| std::fs::canonicalize(&p).unwrap_or(p));
-    if matches!(scan(&real, &skip, FILES), Some((_, Coverage::FileLimit))) {
-        return Err(Error::Bad(format!("more than {FILES} files in {}: watch a smaller folder", real.display())));
-    }
+    let real = may_add(folder, &k.store.dir, &k.store.state)?;
     k.batch(|| {
         let mut all = watches(&k.store.state)?;
         if all.iter().any(|w| w.folder == real && w.space == space) {

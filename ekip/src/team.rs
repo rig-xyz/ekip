@@ -125,6 +125,7 @@ impl Team {
         let person = starter::resume_person(&k, who)?;
         let mut spaces = starter::builtin_spaces(&k);
         self.loaded.check_builtins_present(&spaces)?;
+        self.loaded.check_watch_folders(&k.store.dir, &k.store.state)?;
         // the folder the swarm is in, wherever below it this was typed
         let project = k.store.dir.parent().unwrap_or(folder).to_path_buf();
         let fill = starter::fill_here(&k, &project, &spaces);

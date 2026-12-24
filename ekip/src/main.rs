@@ -1896,6 +1896,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         Some(path) if path.is_dir() => {
             let pack = starter::LoadedStarter::load(path, &project)?;
             pack.check_limits_against(caps)?;
+            pack.check_watch_folders(&project.join(format!(".{NAME}")), &kernel::store::state_root()?)?;
             Some(pack)
         }
         _ => None,
@@ -2090,15 +2091,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
     let effective_budget = starter_pack.as_ref().and_then(|p| p.budget_tokens).unwrap_or(UP_BUDGET);
     me.set_budget(effective_budget)?;
     if let Some(pack) = &starter_pack {
-        pack.apply_rest(
-            &k,
-            &person,
-            &space_ids,
-            &item_ids,
-            |raw| fill.apply(raw),
-            false,
-            &mut pack_report,
-        )?;
+        starter::whole(&k, &mut pack_report, |report| pack.apply_rest(&k, &person, &space_ids, &item_ids, |raw| fill.apply(raw), false, report))?;
     }
 
     println!("starter in {}", project.display());

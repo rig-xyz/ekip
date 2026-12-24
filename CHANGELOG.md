@@ -43,6 +43,7 @@ Format: 4 (opens 2, 3, 4).
 ### Fixed
 
 - A starter folder applied to a running swarm appears all at once. Its first agents could wake before its last agents and its watches were there.
+- A starter folder that is refused leaves nothing behind. A folder to watch that was too large was found only after the watches before it had been added, and on a new swarm after the swarm was made.
 - Watches added at the same moment by two commands are all kept. One could be lost.
 - `ekip undo` of a first dollar ceiling, set through a `configure` request, takes it away again. It used to say it was undone and leave the ceiling. In a swarm started before 0.2.3 the ceiling cannot be taken away: that undo now fails, says so, and leaves everything else the request changed as it is.
 - `ekip undo` of an older change to the budget or the dollar ceiling leaves a newer one in place. It used to put the old value back over it. (A change made by an older build is still undone the old way.)

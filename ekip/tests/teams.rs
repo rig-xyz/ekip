@@ -704,3 +704,56 @@ fn only_an_agent_that_asks_for_it_waits_for_its_first_session() {
     b.say("yard", "now", "go");
     until("all three are woken by the post", || (b.wakes("eager"), b.wakes("scout"), b.wakes("patient")) == (2, 2, 1));
 }
+
+/// A folder of which one part cannot be is refused whole, by `team add` and by `up --starter`, on
+/// a new swarm and on one that is there: no watch, key, script or record of it stays, and what
+/// was watched before still is.
+#[test]
+fn a_refused_folder_leaves_no_watch_behind() {
+    let b = Bench::new("refused-whole", &["claude"]);
+    for i in 0..=10_000 {
+        write(&b.dir.join(format!("big/f{i}")), "");
+    }
+    let manifest = |second: Value| {
+        json!({
+            "spaces": [{ "name": "yard" }],
+            "items": [{ "space": "yard", "file": "look.py" }],
+            "watches": [{ "folder": "src", "space": "yard" }, second],
+            "agents": [{ "name": "worker", "body": "claude", "seed_json": {}, "read": ["yard"] }]
+        })
+    };
+    let files = [("look.py", "print(1)")];
+    let big = b.folder("big", &manifest(json!({ "folder": "big", "space": "yard" })), &files);
+    let refused = |args: &[&str], why: &str| {
+        let (ok, said) = b.run(args);
+        assert!(!ok && said.contains(why), "{args:?}: {said}");
+    };
+    refused(&["up", "--make", "--as", "ada", "--starter", &big], "more than 10000 files");
+    assert!(!b.dir.join(".ekip").exists(), "a swarm was made for a folder that cannot be applied");
+
+    b.ok(&["up", "--make", "--as", "ada", "--no-tidy"]);
+    b.ok(&["watch", "src", "--in", "main", "--as", "ada"]);
+    let state = b.k().store.state.clone();
+    let there = || {
+        let mut keys = b.k().store.agent_keys().unwrap();
+        keys.sort();
+        let scripts = std::fs::read_dir(state.join("watch-scripts")).map_or(0, |all| all.flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap()).count());
+        (b.records(), keys, kernel::watch::watches(&state).unwrap(), kernel::watch::cmd_watches(&state).unwrap(), scripts)
+    };
+    let before = there();
+    refused(&["team", "add", &big], "more than 10000 files");
+    refused(&["up", "--make", "--as", "ada", "--starter", &big], "more than 10000 files");
+    assert_eq!(before, there());
+
+    // and one that fails only once the first watch and the script are written
+    let late = b.folder("late", &manifest(json!({ "script": { "item_file": "look.py", "interpreter": "python" }, "space": "yard" })), &files);
+    write(&state.join("cmd_watches.json"), "not a list");
+    let before = (b.records(), kernel::watch::watches(&state).unwrap(), b.k().store.agent_keys().unwrap().len());
+    let (ok, _) = b.run(&["team", "add", &late]);
+    assert!(!ok);
+    assert_eq!(before, (b.records(), kernel::watch::watches(&state).unwrap(), b.k().store.agent_keys().unwrap().len()));
+    assert_eq!(std::fs::read_to_string(state.join("cmd_watches.json")).unwrap(), "not a list");
+    std::fs::remove_file(state.join("cmd_watches.json")).unwrap();
+    b.ok(&["team", "add", &late]);
+    assert_eq!((kernel::watch::watches(&state).unwrap().len(), kernel::watch::cmd_watches(&state).unwrap().len()), (2, 1));
+}

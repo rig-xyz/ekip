@@ -4779,7 +4779,9 @@ file. A swarm started before the file was kept falls back to the placeholders a 
 again: `{project}`, the three spaces and their ids.
 
 0.2.3: a resume is one write (`starter::whole`), so a node that is running sees all of the folder
-or none of it. Folder watches go last, since they are in a file and not in the log. An agent may
+or none of it. Folder watches go last, since they are in a file and not in the log: every folder is
+looked at before anything is written, and when the write fails the lists of watches, their scripts
+and the new keys are put back as they were. An agent may
 also have `wakes_on: {"space", "tags"}`, a standing subscription signed with the agent's own key in
 the write that makes it; `writes: false`; and `lead: true`, which gives it spawn on the worker
 bodies and spaces it may make. The record of a `wakes_on` subscription carries the tag `waits-first`

@@ -239,6 +239,12 @@ pub struct ApplyReport {
     pub limits_applied: Option<NodeLimits>,
     pub limits_note: Option<String>,
     pub missing_checks: Vec<(String, String)>,
+    /// The names of the keys the watches it added write with.
+    pub watch_keys: Vec<String>,
+    /// Files outside the log that it changed, each with what was in it before.
+    pub files_were: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// The names of the keys that were there before.
+    pub keys_were: HashSet<String>,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -624,6 +630,11 @@ impl LoadedStarter {
         }
     }
 
+    /// Pre-check every folder to watch, for the swarm in `swarm` whose node keeps its state in `state`.
+    pub fn check_watch_folders(&self, swarm: &Path, state: &Path) -> Result<()> {
+        self.watch_folders.iter().try_for_each(|(folder, _)| kernel::watch::may_add(folder, swarm, state).map(drop))
+    }
+
     /// Pre-check every standing agent's expanded seed size before writing anything to the log.
     pub fn check_seed_sizes(&self, base_expand: impl Fn(&str) -> String) -> Result<()> {
         let dummy = "0".repeat(64);
@@ -907,7 +918,7 @@ impl LoadedStarter {
                 report.watches_kept.push(format!("{} -> #{sp_name}", folder.display()));
                 continue;
             }
-            kernel::watch::add(k, person, folder, sid)?;
+            report.watch_keys.push(kernel::watch::add(k, person, folder, sid)?.key);
             report.watches_added.push(format!("{} -> #{sp_name}", folder.display()));
         }
         // Command watches. The script is kept in the node's state folder, under the space's id: the
@@ -919,6 +930,7 @@ impl LoadedStarter {
             let dir = k.store.state.join("watch-scripts").join(sid);
             std::fs::create_dir_all(&dir)?;
             let file = dir.join(sc.item_file.replace('/', "-"));
+            report.files_were.push((file.clone(), std::fs::read(&file).ok()));
             std::fs::write(&file, &self.item_contents[&sc.item_file])?;
             let mut command = available_interpreters[&sc.interpreter].command();
             command.extend([file.display().to_string(), sid.clone()]);
@@ -927,7 +939,8 @@ impl LoadedStarter {
                 report.watches_kept.push(said);
                 continue;
             }
-            kernel::watch::add_cmd(k, person, command, &project, sid, w.every_ms.unwrap_or(kernel::watch::CMD_EVERY_DEFAULT_MS), kernel::watch::CMD_TIMEOUT_DEFAULT_MS)?;
+            let watch = kernel::watch::add_cmd(k, person, command, &project, sid, w.every_ms.unwrap_or(kernel::watch::CMD_EVERY_DEFAULT_MS), kernel::watch::CMD_TIMEOUT_DEFAULT_MS)?;
+            report.watch_keys.push(watch.key);
             report.watches_added.push(said);
         }
         Ok(())
@@ -1059,15 +1072,36 @@ pub fn fill_here(k: &Kernel, project: &Path, spaces: &BTreeMap<String, String>) 
 }
 
 /// Everything `f` writes, in one write: a node that is running sees all of it or nothing, and so
-/// wakes no agent before the rest is there. When it fails, the keys of the agents it had made go.
+/// wakes no agent before the rest is there. When it fails, what is not in the log is put back too:
+/// the lists of watches, their scripts, and the keys that were made.
 pub fn whole(k: &Kernel, report: &mut ApplyReport, f: impl FnOnce(&mut ApplyReport) -> Result<()>) -> Result<()> {
-    let done = k.batch(|| f(report));
-    if done.is_err() {
-        for name in &report.agents_spawned {
-            let _ = k.store.remove_agent_key(name);
+    let done = k.batch(|| {
+        report.files_were = ["watches.json", "cmd_watches.json"].map(|name| k.store.state.join(name)).map(|file| (file.clone(), std::fs::read(file).ok())).into();
+        report.keys_were = k.store.agent_keys()?.into_iter().map(|(name, _)| name).collect();
+        let done = f(report);
+        if done.is_err() {
+            // before another command may change the same files
+            put_back(k, report);
         }
+        done
+    });
+    if done.is_err() {
+        put_back(k, report);
     }
     done
+}
+
+fn put_back(k: &Kernel, report: &mut ApplyReport) {
+    for (file, was) in report.files_were.drain(..).rev() {
+        let _ = match was {
+            Some(bytes) if std::fs::read(&file).is_ok_and(|now| now == bytes) => Ok(()),
+            Some(bytes) => std::fs::write(file.with_extension("back"), bytes).and_then(|()| std::fs::rename(file.with_extension("back"), &file)),
+            None => std::fs::remove_file(&file),
+        };
+    }
+    for name in report.agents_spawned.drain(..).chain(report.watch_keys.drain(..).filter(|name| !report.keys_were.contains(name))) {
+        let _ = k.store.remove_agent_key(&name);
+    }
 }
 
 /// Idempotently reconcile a declarative starter folder against an existing swarm on resume.
@@ -1082,6 +1116,7 @@ pub fn resume_starter_dir(folder: &Path, who: Option<&str>, starter_dir: &Path) 
     let fill = fill_here(&k, &project, &space_ids);
     let base_expand = |raw: &str| fill.apply(raw);
     loaded.check_seed_sizes(base_expand)?;
+    loaded.check_watch_folders(&k.store.dir, &k.store.state)?;
 
     let mut report = ApplyReport::default();
     // Pre-check bodies & interpreters for any agents not yet created (strictly by key name).
