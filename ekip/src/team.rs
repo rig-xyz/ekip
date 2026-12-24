@@ -437,14 +437,15 @@ struct Log {
 
 impl Log {
     fn read(k: &Kernel, me: &Session<'_>) -> Result<Log> {
-        let names = k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
+        let names: HashMap<String, String> = k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
         // a person's own words only: an agent cannot make a team of another agent
         let filter = Filter { tags: ADDED.map(String::from).into(), origin: Some(Origin::Person), ..Filter::default() };
         let (mut marks, ever, mut named) = (BTreeMap::new(), k.agents_ever()?, HashSet::new());
         for post in me.query(&filter, &Cursor::default(), 10_000)?.0 {
             let tagged = |what: &str| post.event.tags.iter().filter_map(|t| t.strip_prefix(what)).map(String::from).collect::<HashSet<_>>();
             for team in tagged("team:") {
-                let of_it = |a: &&Agent| post.event.refs.contains(&a.id) && a.label.as_ref().is_some_and(|l| l.starts_with(&format!("{team}-")));
+                let named_so = |a: &Agent| names.get(&a.key).is_some_and(|n| n.starts_with(&format!("{team}."))) && a.label.as_ref().is_some_and(|l| l.starts_with(&format!("{team}-")));
+                let of_it = |a: &&Agent| post.event.refs.contains(&a.id) && named_so(a);
                 let roles: HashSet<String> = ever.iter().filter(of_it).map(|a| a.id.clone()).collect();
                 // an addition makes its agents and names them in one write: a post that names none of
                 // the team's, or some that a post before it named, is a person's own
@@ -487,10 +488,12 @@ impl Log {
 fn end(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<usize> {
     let running = log.running(team);
     running.iter().try_for_each(|agent| me.undo(&agent.id).map(drop))?;
-    let not_its = |key: &String| !log.marks[team].watches.contains(key);
+    // a team's watch writes into a space of its own, whatever a mark says
+    let own: HashSet<String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().filter(|(_, name)| name.starts_with(&format!("{team}."))).map(|(id, _)| id).collect();
+    let not_its = |key: &String, space: &String| !(log.marks[team].watches.contains(key) && own.contains(space));
     let (mut folders, mut commands) = (kernel::watch::watches(&k.store.state)?, kernel::watch::cmd_watches(&k.store.state)?);
-    folders.retain(|w| not_its(&w.key));
-    commands.retain(|w| not_its(&w.key));
+    folders.retain(|w| not_its(&w.key, &w.space));
+    commands.retain(|w| not_its(&w.key, &w.space));
     kernel::watch::set_watches(&k.store.state, &folders)?;
     kernel::watch::set_cmd_watches(&k.store.state, &commands)?;
     Ok(running.len())

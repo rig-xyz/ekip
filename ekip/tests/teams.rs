@@ -1294,6 +1294,43 @@ fn a_persons_post_with_the_same_tags_is_no_addition() {
     assert!(b.team("reviewer")["roles"].as_array().unwrap().iter().all(|r| r["state"] == "stopped"));
 }
 
+/// A person's post that has the tags of an addition and points at an ordinary agent, whose label
+/// happens to begin as the team's do, takes neither the team's place nor a watch, and stopping the
+/// team ends the team and nothing else.
+#[test]
+fn an_ordinary_agent_and_watch_stay_out_of_team_stop() {
+    let b = Bench::crew("ordinary", &["codex"]);
+    let bot = json!({ "name": "legacy.bot", "label": "reviewer-helper", "body": "claude", "seed_json": {}, "read": ["yard"] });
+    b.ok(&["up", "--make", "--as", "ada", "--starter", &b.folder("plain", &json!({ "spaces": [{ "name": "yard" }], "agents": [bot] }), &[])]);
+    b.ok(&["team", "add", "reviewer"]);
+    b.ok(&["watch", "src", "--in", "yard", "--as", "ada"]);
+    let (was, watches) = (b.team("reviewer"), || kernel::watch::watches(&b.k().store.state).unwrap());
+    let agent = |name: &str| b.k().agent_of(&b.key(name)).unwrap();
+    let post = |refs: &[&str]| {
+        let watch = format!("watch:{}", watches()[0].key);
+        let mut args = vec!["emit", "--in", "main", "--as", "ada", "--tag", "team", "--tag", "added", "--tag", "team:reviewer", "--tag", &watch, "--body", "note"];
+        refs.iter().for_each(|id| args.extend(["--ref", id]));
+        b.ok(&args).trim().to_string()
+    };
+    post(&[&agent("legacy.bot").unwrap().id]);
+    assert_eq!(b.teams(), std::slice::from_ref(&was));
+
+    // an agent a person made by hand, and named and labelled as a role of the team, is what a person's
+    // post says it is, watches apart; taking the post back gives the team back
+    b.ok(&["spawn", "--name", "reviewer.ghost", "--label", "reviewer-ghost", "--as", "ada", "--body", "claude", "--grant", "read:main", "--seed", "x"]);
+    assert_eq!(b.teams(), std::slice::from_ref(&was));
+    let claim = post(&[&agent("reviewer.ghost").unwrap().id]);
+    b.ok(&["team", "stop", "reviewer"]);
+    assert!(agent("reviewer.ghost").is_none() && agent("reviewer.builder").is_some() && agent("legacy.bot").is_some());
+    assert_eq!(watches().len(), 1);
+    b.ok(&["undo", &claim, "--as", "ada"]);
+    assert_eq!(b.teams(), [was]);
+
+    b.ok(&["team", "stop", "reviewer"]);
+    assert!(agent("reviewer.builder").is_none() && agent("reviewer.reviewer").is_none() && agent("legacy.bot").is_some());
+    assert_eq!(watches().len(), 1);
+}
+
 /// Two scripts whose paths differ only in how they are cut are two scripts, and both are run.
 #[test]
 fn two_scripts_of_a_team_are_both_kept() {
