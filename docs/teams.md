@@ -42,7 +42,7 @@ ekip team add build --with implementer=claude:opus --with verifier=codex
 
 It is `role=body` or `role=body:model`. A body is a harness ekip knows on this machine (`ekip harness` lists them), and a model goes by the harness's own name for it.
 
-When what you asked for is not ready here, or the harness does not take that model, the role runs on another and says so, on your screen and in `#main`. `ekip teams` shows both. It also says when two roles share a model: a reviewer on the model that wrote the change is not an independent review.
+When what you asked for is not ready here, is signed out, or does not take that model, the role runs on another and says so, on your screen and in `#main`. It takes the harness that the fewest other roles of the team are on. `ekip teams` shows both, and shows a role whose last session failed as failed, with why. It also says when two roles share a model: a reviewer on the model that wrote the change is not an independent review.
 
 ## Write your own in an afternoon
 

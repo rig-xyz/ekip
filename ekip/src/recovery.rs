@@ -172,6 +172,20 @@ impl Kernel {
         Ok(())
     }
 
+    /// Why a session failed, in words a person reads; None when it did not.
+    pub fn why_failed(&self, sat: &Sat, key: &str) -> Result<Option<&'static str>> {
+        let signal = self.session_signal(sat, key)?;
+        Ok(match signal.outcome.reason {
+            Reason::AuthenticationRequired => Some("its harness is not signed in"),
+            Reason::PolicyRefusal => Some("its model refused what it was asked"),
+            Reason::ProviderUnavailable => Some("its model's provider does not answer"),
+            Reason::RateLimited => Some("its model's provider takes no more calls for now"),
+            Reason::Failed if signal.no_work => Some("its last session ended before it did anything"),
+            Reason::Failed => Some("its last session broke off with an error"),
+            Reason::Open | Reason::Ended | Reason::Capped | Reason::Lost | Reason::Unknown => None,
+        })
+    }
+
     /// The signed close already references a content-addressed trace. An old or
     /// absent trace gives only the original close disposition, never a handoff.
     pub(crate) fn session_signal(&self, sat: &Sat, key: &str) -> Result<Signal> {

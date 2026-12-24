@@ -8,8 +8,9 @@
 
 use crate::starter::{self, AgentSpec, ApplyReport, LoadedStarter, Manifest, OrchestratorSpec, RawSeed};
 use crate::{prompt, NAME, WORK_SPACE};
-use kernel::agent::{label_ok, Agent, LABEL_RULE};
+use kernel::agent::{label_ok, Agent, Sat, LABEL_RULE};
 use kernel::body;
+use kernel::wake::Trigger;
 use kernel::{Cursor, Error, Filter, Kernel, Origin, Result, Session};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -214,56 +215,70 @@ impl Team {
         Ok(())
     }
 
-    /// Give each role the body and model asked for, or another body when that is not ready here:
-    /// one no other role of the team runs on, when there is one.
+    /// Give each role the body and model asked for. When that is not ready here, it runs on the
+    /// ready body whose harness the fewest other roles of the team are on.
     fn choose_bodies(&mut self, k: &Kernel, project: &Path) -> Result<Vec<FellBack>> {
         let all = body::bodies(&k.store)?;
-        let mut asked_for: Vec<(String, Option<String>)> = Vec::new();
-        for a in self.loaded.manifest.agents.iter_mut().filter(|a| a.script.is_none()) {
-            if let Some(asked) = self.with.get(&a.name) {
-                let (body, model) = asked.split_once(':').map_or((asked.as_str(), None), |(b, m)| (b, Some(m.to_string())));
-                (a.body, a.model) = (Some(body.to_string()), model);
+        let mut heard: HashMap<(String, Option<String>), Option<bool>> = HashMap::new();
+        // None: no session opens on it here, as when it is signed out. Some(false): not on that model
+        let mut opens = |body: &str, model: Option<&String>| -> Result<Option<bool>> {
+            let Some(spec) = all.get(body).filter(|s| s.check_on_disk().is_ok()) else { return Ok(None) };
+            if spec.acp.is_empty() {
+                // a plain command has no model to choose: the node would never run it on one
+                return Ok(Some(model.is_none()));
             }
-            asked_for.push((a.body.clone().unwrap_or_default(), a.model.clone()));
-        }
-        // a harness says which models it takes only when a session opens
-        let (mut refused, mut shut) = (HashSet::new(), HashSet::new());
-        for (body, model) in asked_for.iter().collect::<HashSet<_>>() {
-            let (Some(spec), Some(model)) = (all.get(body).filter(|s| s.check_on_disk().is_ok()), model) else { continue };
-            // a sealed body is not asked here: it would need its sandbox, its proxy and its secrets
-            if spec.acp.is_empty() || spec.profile(body::assumed_habitat(&k.store)) != body::Profile::Open {
-                continue;
+            // a sealed one is not asked: it would need its sandbox, proxy and secrets
+            if spec.profile(body::assumed_habitat(&k.store)) != body::Profile::Open {
+                return Ok(Some(true));
             }
-            eprintln!("asking {} whether it takes the model {}", prompt::for_terminal(body), prompt::for_terminal(model));
+            let what = (body.to_string(), model.cloned());
+            if let Some(said) = heard.get(&what) {
+                return Ok(*said);
+            }
+            eprintln!("asking {} whether it opens a session{}", prompt::for_terminal(body), model.map(|m| format!(" on the model {}", prompt::for_terminal(m))).unwrap_or_default());
             let habitat = body::Open::new("check", k.store.habitats().join(format!("check-{body}")), project.to_path_buf())?;
-            match kernel::acp::takes_its_model(&spec.with_overrides(Some(model), None).opened(), &habitat) {
-                Some(true) => {}
-                Some(false) => drop(refused.insert((body.clone(), model.clone()))),
-                None => drop(shut.insert(body.clone())),
-            }
-        }
-        let ready: Vec<&String> = all.iter().filter(|(name, spec)| !shut.contains(*name) && spec.check_on_disk().is_ok()).map(|(name, _)| name).collect();
-        let workers: Vec<&String> = ready.iter().copied().filter(|b| *b != "orchestrator").collect();
-        let Some(any) = workers.first().or(ready.first()) else {
-            let why: String = shut.iter().map(|b| format!(". {b} opened no session: `{NAME} body {b} --check` says why")).collect();
-            return Err(bad(format!("no body is ready on this machine, so no agent can run: `{NAME} harness` says what each harness still needs{why}")));
+            let said = kernel::acp::takes_its_model(&spec.with_overrides(model.map(String::as_str), None).opened(), &habitat).map(|held| held || model.is_none());
+            heard.insert(what, said);
+            Ok(said)
         };
         let agents = &mut self.loaded.manifest.agents;
         let mut wanting = Vec::new();
         for a in agents.iter_mut().filter(|a| a.script.is_none()) {
-            let body = a.body.clone().unwrap_or_default();
-            if body.is_empty() && a.lead && ready.iter().any(|b| *b == "orchestrator") {
-                a.body = Some("orchestrator".into());
-            } else if !ready.contains(&&body) || a.model.as_ref().is_some_and(|m| refused.contains(&(body.clone(), m.clone()))) {
+            if let Some(asked) = self.with.get(&a.name) {
+                let (body, model) = asked.split_once(':').map_or((asked.as_str(), None), |(b, m)| (b, Some(m.to_string())));
+                (a.body, a.model) = (Some(body.to_string()), model);
+            }
+            let asked = a.body.take().unwrap_or_default();
+            let body = if asked.is_empty() && a.lead { "orchestrator".to_string() } else { asked.clone() };
+            if opens(&body, a.model.as_ref())? == Some(true) {
+                a.body = Some(body);
+            } else {
                 let model = a.model.take().map(|m| format!(":{m}")).unwrap_or_default();
-                wanting.push((a.name.clone(), format!("{body}{model}")));
-                a.body = None;
+                wanting.push((a.name.clone(), format!("{asked}{model}")));
             }
         }
         let mut out = Vec::new();
+        if wanting.is_empty() {
+            return Ok(out);
+        }
+        let (mut ready, mut shut) = (Vec::new(), String::new());
+        for (name, spec) in &all {
+            match opens(name, None)? {
+                Some(_) => ready.push(name),
+                None if spec.check_on_disk().is_ok() => shut.push_str(&format!("\n{name} is installed and opened no session: sign in to it, and `{NAME} body {name} --check` says how far it gets")),
+                None => {}
+            }
+        }
+        if ready.len() > 1 {
+            ready.retain(|name| *name != "orchestrator");
+        }
+        // the orchestrator's body is one of the same harnesses under another name
+        let harness = |name: &str| all.get(name).and_then(|s| s.harness).map_or(name.to_string(), |h| format!("{h:?}"));
         for (agent, asked) in wanting {
-            let taken: HashSet<String> = agents.iter().filter_map(|a| a.body.clone()).collect();
-            let used = workers.iter().find(|w| !taken.contains(**w)).unwrap_or(any).to_string();
+            let on = |name: &str| agents.iter().filter(|a| a.body.as_ref().is_some_and(|b| harness(b) == harness(name))).count();
+            let Some(used) = ready.iter().min_by_key(|name| on(name)).map(|name| name.to_string()) else {
+                return Err(bad(format!("no body is ready on this machine, so no agent can run, and nothing was added: `{NAME} harness` says what each harness still needs{shut}")));
+            };
             agents.iter_mut().find(|a| a.name == agent).expect("it is one of them").body = Some(used.clone());
             if !asked.is_empty() {
                 let model = all[&used].model.clone().filter(|m| *m != used).map(|m| format!(" ({m})")).unwrap_or_default();
@@ -471,18 +486,25 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
     let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
     let fallbacks = me.query(&Filter { tags: vec!["team".into(), "fallback".into()], origin: Some(Origin::Person), ..Filter::default() }, &Cursor::default(), 10_000)?.0;
+    let last: HashMap<String, Sat> = k.sessions()?.into_iter().map(|sat| (sat.agent.clone(), sat)).collect();
     let mut roles = Vec::new();
     for (name, a) in log.roles(team) {
         let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
         let asked = fallbacks.iter().find(|f| f.event.tags.contains(&format!("for:{}", a.key))).and_then(|f| f.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))).unwrap_or(&model).to_string();
-        let last = k.last_wake(&a.id)?;
+        let last = last.get(&a.id);
+        let why = last.map(|sat| k.why_failed(sat, &a.key)).transpose()?.flatten();
         let (state, waiting_for) = match last {
             _ if !log.live.contains(&a.id) => ("stopped", None),
-            Some(wake) if wake.closed.is_none() => ("working", None),
-            None if k.live_subs(&a.key)?.is_empty() => ("starting", Some("its first session".to_string())),
+            Some(sat) if sat.how.is_none() => ("working", None),
+            Some(_) if why.is_some() => ("failed", Some(waits(k, a, &names)?)),
+            None if k.triggers_of(a, &a.key)?.contains(&Trigger::Spawn) => ("starting", Some("its first session".to_string())),
             _ => ("waiting", Some(waits(k, a, &names)?)),
         };
-        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "waiting_for": waiting_for }));
+        let why = why.filter(|_| state == "failed").map(|why| match &a.model {
+            Some(model) => format!("{why} (it was asked to run on the model {model})"),
+            None => why.to_string(),
+        });
+        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "waiting_for": waiting_for }));
     }
     // roles that share a model are not the separate pairs of eyes their names promise
     let runs = |r: &Value| {
@@ -515,7 +537,11 @@ fn print(teams: &[Value]) {
                 (Some("reviewer"), Some(other @ ("builder" | "implementer"))) => format!(", the {other}'s own model: not an independent review"),
                 (_, Some(other)) => format!(", the same as {}", prompt::for_terminal(other)),
             };
-            let waits = r["waiting_for"].as_str().map(|w| format!(": {}", prompt::for_terminal(w))).unwrap_or_default();
+            let waits = match (r["why"].as_str(), r["waiting_for"].as_str()) {
+                (_, None) => String::new(),
+                (None, Some(waits)) => format!(": {}", prompt::for_terminal(waits)),
+                (Some(why), Some(waits)) => format!(": {}. The node's own output says more. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits)),
+            };
             println!("  {:<12} {}{model}{asked}{same} · {}{waits}", text(&r["role"]), text(&r["body"]), text(&r["state"]));
         }
     }

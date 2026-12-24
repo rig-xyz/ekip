@@ -4811,12 +4811,15 @@ with a new key under the old name, in the same spaces. Its lead is told that it 
 role with `wakes_on` looks once at what was posted while it was away.
 
 A role runs on the body its folder names, or the one given with `--with role=body[:model]`. When
-that body is not ready on this machine, it runs on one that no other role of the team has, if there
-is one. That is a line on screen and an event in `main` tagged `team` and `fallback`, whose body is
-JSON: `role`, `asked_model`, `used_model` and the line itself. Which models a harness takes it says
-only when a session opens, so an open body with a model named for it is asked before the team is
-written: a session is opened, no prompt is sent (`acp::takes_its_model`), and a refusal counts as
-not ready. A sealed body is not asked; a wrong model there is still a failed session.
+that body is not ready on this machine, it runs on the ready one whose harness the fewest other
+roles of the team are on, the first by name when several are. That is a line on screen and an event in `main` tagged `team` and `fallback`, whose body is
+JSON: `role`, `asked_model`, `used_model` and the line itself. Whether a harness is signed in and
+which models it takes it says only when a session opens, so each open harness a role names is asked
+before the team is written: a session is opened, no prompt is sent (`acp::takes_its_model`), and a
+refusal counts as not ready. A plain command has no model to choose, so a model named for one counts
+as refused. A sealed body is not asked, and a harness may open a session and refuse the prompt: that
+is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
+record and its trace (`Kernel::why_failed`).
 
 A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
 "space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared

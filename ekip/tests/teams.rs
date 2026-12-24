@@ -49,7 +49,9 @@ impl Bench {
         for harness in harnesses.iter().chain(&["node"]) {
             use std::os::unix::fs::PermissionsExt;
             let path = base.join("bin").join(harness);
-            write(&path, "#!/bin/sh\nexit 0\n");
+            // node runs the adapter: a stand-in that opens a session, as a harness that is signed in does
+            let runs = if *harness == "node" { format!("exec '{}' worker", env!("CARGO_BIN_EXE_fake-acp")) } else { "exit 0".into() };
+            write(&path, &format!("#!/bin/sh\n{runs}\n"));
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         // python3 is what a script body runs on, and nothing else of this machine's is looked for
@@ -407,13 +409,14 @@ fn a_page_of_words_is_a_team_and_starts_a_swarm() {
 
 #[test]
 fn a_role_runs_on_what_was_asked_or_says_what_it_runs_on_instead() {
-    let b = Bench::crew("with", &["codex", "third"]);
+    let b = Bench::crew("with", &["codex"]);
+    b.harness("third", "worker");
     assert!(b.run(&["team", "add", "reviewer", "--with", "boss=codex"]).1.contains("builder, reviewer"));
     // asked and there: no notice
-    let said = b.ok(&["team", "add", "reviewer", "--with", "reviewer=third:some-model"]);
+    let said = b.ok(&["team", "add", "reviewer", "--with", "reviewer=third:small"]);
     assert!(!said.contains("instead"), "{said}");
     let r = &b.team("reviewer")["roles"][1];
-    assert_eq!((r["body"].as_str(), r["model"].as_str(), r["asked_model"].as_str()), (Some("third"), Some("some-model"), Some("some-model")));
+    assert_eq!((r["body"].as_str(), r["model"].as_str(), r["asked_model"].as_str()), (Some("third"), Some("small"), Some("small")));
     assert!(b.events("main", &["team", "fallback"]).is_empty());
 
     // asked and not there: it runs on another that no role of the team has, and says so twice
@@ -426,6 +429,10 @@ fn a_role_runs_on_what_was_asked_or_says_what_it_runs_on_instead() {
     assert!(said.contains(&line) && line.contains("reviewer") && line.contains("absent") && line.contains("codex"), "{line} / {said}");
     let r = &b.team("second")["roles"][1];
     assert_eq!((r["body"].as_str(), r["asked_model"].as_str()), (Some("codex"), Some("absent")));
+
+    // a plain command has no model to choose, and an agent put on one would never run
+    let said = b.ok(&["team", "add", &b.copied("plain"), "--with", "reviewer=codex:small"]);
+    assert!(said.contains("codex:small, which is not ready here, and runs on codex instead"), "{said}");
 
     // on the builder's own model it is shown as such
     let said = b.ok(&["team", "add", &b.copied("same"), "--with", "reviewer=claude"]);
@@ -801,4 +808,69 @@ fn only_what_an_addition_made_belongs_to_a_team() {
     let (ok, said) = b.run(&["team", "add", &taken]);
     assert!(!ok && said.contains("another name"), "{said}");
     assert_eq!(records, b.records());
+}
+
+impl Bench {
+    fn harness(&self, name: &str, script: &str) {
+        let k = self.k();
+        let mut all = body::bodies(&k.store).unwrap();
+        all.insert(name.into(), Spec { acp: vec![env!("CARGO_BIN_EXE_fake-acp").into(), script.into()], ..Spec::default() });
+        body::set_bodies(&k.store, &all).unwrap();
+    }
+}
+
+/// A harness that is installed and signed out is not ready, whether or not a model is named: the
+/// role runs on another, and with no other the message says to sign in and nothing is added.
+#[test]
+fn a_signed_out_harness_is_as_good_as_one_that_is_not_there() {
+    let b = Bench::crew("signed-out", &[]);
+    b.harness("codex", "unsigned");
+    let said = b.ok(&["team", "add", "reviewer"]);
+    assert!(said.contains("reviewer was asked to run on codex, which is not ready here, and runs on claude instead"), "{said}");
+    let told: Value = serde_json::from_str(&text(&b.events("main", &["team", "fallback"])[0])).unwrap();
+    assert_eq!((told["role"].as_str(), told["asked_model"].as_str(), told["used_model"].as_str()), (Some("reviewer"), Some("codex"), Some("claude")));
+    for name in ["claude", "orchestrator"] {
+        b.harness(name, "unsigned");
+    }
+    let records = b.records();
+    let (ok, said) = b.run(&["team", "add", &b.copied("second")]);
+    assert!(!ok && said.contains("no body is ready") && said.contains("sign in to it") && said.contains("ekip body claude --check"), "{said}");
+    assert_eq!(records, b.records());
+}
+
+/// A role whose last session failed is shown as failed, with why, and not as one that waits.
+#[test]
+fn a_role_whose_session_failed_is_shown_as_failed() {
+    let b = Bench::crew("failed", &[]);
+    let k = b.k();
+    let mut all = body::bodies(&k.store).unwrap();
+    all.insert("codex".into(), Spec::command(vec!["/usr/bin/false".into()], BTreeMap::new()));
+    body::set_bodies(&k.store, &all).unwrap();
+    drop(k);
+    let _node = b.serve();
+    b.ok(&["team", "add", "reviewer"]);
+    until("the reviewer failed", || b.team("reviewer")["roles"][1]["state"] == "failed");
+    let why = b.team("reviewer")["roles"][1]["why"].as_str().unwrap().to_string();
+    assert!(why.contains("broke off with an error"), "{why}");
+    let said = b.ok(&["teams"]);
+    assert!(said.contains(&format!("failed: {why}")) && said.contains("a post tagged ready"), "{said}");
+}
+
+/// What a role falls back to is the harness the fewest other roles of its team are on.
+#[test]
+fn a_role_falls_back_to_the_harness_the_fewest_others_are_on() {
+    let b = Bench::crew("fewest", &["codex"]);
+    // agy, the verifier's, is not here: the implementer is on claude, the reviewer on codex, and
+    // the coordinator on the orchestrator's body, which is claude under another name
+    let k = b.k();
+    let mut all = body::bodies(&k.store).unwrap();
+    for name in ["claude", "orchestrator"] {
+        all.insert(name.into(), Spec { acp: vec![env!("CARGO_BIN_EXE_fake-acp").into(), "worker".into()], harness: Some(body::Harness::Claude), ..Spec::default() });
+    }
+    body::set_bodies(&k.store, &all).unwrap();
+    drop(k);
+    b.ok(&["team", "add", "build"]);
+    let t = b.team("build");
+    let on = |role: &str| t["roles"].as_array().unwrap().iter().find(|r| r["role"] == role).unwrap()["body"].clone();
+    assert_eq!((on("implementer"), on("verifier"), on("reviewer")), (json!("claude"), json!("codex"), json!("codex")));
 }
