@@ -79,7 +79,7 @@ def builds(role):
     desk, asked = re.findall(r"\b[0-9a-f]{64}\b", seed)[0], words()
 
     def post(tag, body, *refs):
-        call("emit", space=desk, body=json.dumps(body), tags=[tag], refs=[r["id"] for r in refs])
+        call("emit", space=desk, body=body if isinstance(body, str) else json.dumps(body), tags=[tag], refs=[r["id"] for r in refs])
 
     briefs, changes, checked = find(desk, "brief"), find(desk, "change"), find(desk, "checked")
     if role == "coordinator":
@@ -92,17 +92,17 @@ def builds(role):
         call("subscribe", filter={"in": [desk], "tags": ["verdict"]})
     elif role == "implementer":
         if len(changes) < len(briefs):
-            post("change", {"commit": json.loads(briefs[-1]["body"])["commit"]}, briefs[-1])
+            post("change", json.loads(briefs[-1]["body"])["commit"] + "\non a branch", briefs[-1])
     elif role == "verifier":
         if not find(desk, "check"):
             call("subscribe", filter={"in": [desk], "tags": ["change"]})
             post("check", {"run": "the new test"}, briefs[-1])
         changes = find(desk, "change")
         if changes and not checked:
-            post("checked", json.loads(changes[-1]["body"]), changes[-1])
+            # the commit to judge first, and then its own with the checks on top
+            post("checked", changes[-1]["body"].split("\n")[0] + "\n" + json.loads(briefs[-1]["body"])["with_checks"], changes[-1])
     else:
-        passed = json.loads(checked[-1]["body"])
-        call("emit", space=desk, body="pass\n" + passed["commit"], tags=["verdict"], refs=[changes[-1]["id"], checked[-1]["id"]])
+        call("emit", space=desk, body="pass\n" + changes[-1]["body"].split("\n")[0], tags=["verdict"], refs=[changes[-1]["id"], checked[-1]["id"]])
 
 
 def fanner():

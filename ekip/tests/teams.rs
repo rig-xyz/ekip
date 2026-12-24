@@ -659,14 +659,27 @@ fn the_quality_team_keeps_a_confirmed_defect_and_leaves_the_orchestrator_alone()
     assert_eq!(next(&pulses().pop().unwrap()), "fix");
 }
 
+/// All four of the build team are told in the same words which commit is judged, each of them once,
+/// and the reviewer that its verdict names that one.
+#[test]
+fn the_build_team_is_told_once_which_commit_is_judged() {
+    let rule = "The commit to judge is the implementer's: the full commit on the first line of the `change` post. The verifier's checks go on top of it, in a commit of their own on the verifier's branch, and are not part of it.";
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teams/build");
+    let page = |role: &str| std::fs::read_to_string(dir.join(role).with_extension("md")).unwrap();
+    for role in ["coordinator", "implementer", "verifier", "reviewer"] {
+        assert_eq!((page(role).matches(rule).count(), page(role).matches("commit to judge is").count()), (1, 1), "{role}");
+    }
+    assert!(page("reviewer").contains("The second is the commit to judge, in full"));
+}
+
 /// The build team: four roles on four bodies; a request goes to the coordinator, the implementer,
 /// the verifier and the reviewer in that order, and the verdict names the implementer's commit.
 #[test]
 fn the_build_team_passes_a_request_through_its_four_roles() {
     let b = Bench::crew("build", &["orchestrator", "agy", "codex"]);
     let _node = b.serve();
-    let commit = "4".repeat(40);
-    let said = b.ok(&["team", "add", "build", &json!({ "goal": "a flag", "commit": commit }).to_string()]);
+    let (commit, with_checks) = ("4".repeat(40), "5".repeat(40));
+    let said = b.ok(&["team", "add", "build", &json!({ "goal": "a flag", "commit": commit, "with_checks": with_checks }).to_string()]);
     assert!(!said.contains("instead"), "{said}");
     until("the verdict is with the person", || !b.events("main", &["built"]).is_empty());
     let roles = b.team("build")["roles"].as_array().unwrap().clone();
@@ -683,7 +696,8 @@ fn the_build_team_passes_a_request_through_its_four_roles() {
     assert!(at.is_sorted(), "{at:?}");
     let check = b.events("build.desk", &["check"]);
     assert_eq!(check[0].event.by, log[2].event.by, "the verifier adds the check");
-    assert!(text(&log[1]).contains(&commit) && text(&log[3]).starts_with("pass") && text(&log[3]).contains(&commit));
+    assert!(text(&log[2]).contains(&with_checks), "the verifier has a commit of its own");
+    assert_eq!(text(&log[3]), format!("pass\n{commit}"), "the verdict is on the implementer's");
     assert!(log[3].event.refs.contains(&log[1].event.id));
 
     // with one harness ready, the four share it, and it says which role shares with which
