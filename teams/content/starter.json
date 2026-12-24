@@ -1,6 +1,6 @@
 {
   "name": "content",
-  "description": "A writer drafts from your brief and the project's own material, and an editor on another model sends it back or passes it. The finished piece comes in #main, to copy out. Nothing is published",
+  "description": "A writer drafts from your brief and the project's own material, and an editor, on another harness when you have one, sends it back or passes it. The finished piece comes in #main, to copy out. Nothing is published",
   "spaces": [{ "name": "desk" }],
   "agents": [
     {

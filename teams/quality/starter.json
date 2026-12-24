@@ -1,6 +1,6 @@
 {
   "name": "quality",
-  "description": "Maps what the project promises, questions one area at a time, and has every finding repeated by someone who did not make it",
+  "description": "Maps what the project promises, questions one area at a time, and has every finding repeated by an agent that did not make it. A script starts the lead within 30 seconds. It goes on until you stop it, and tells you in #main what is worth knowing",
   "spaces": [{ "name": "desk" }, { "name": "grid" }, { "name": "map" }, { "name": "changes" }, { "name": "artifacts" }],
   "items": [
     { "space": "desk", "file": "protocol.md", "tags": ["reference", "protocol"] },

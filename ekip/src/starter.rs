@@ -331,12 +331,6 @@ impl Fill {
     }
 }
 
-impl LimitsSpec {
-    pub fn says(&self) -> String {
-        fmt_limits(&NodeLimits { max_agents: self.max_agents, max_running: self.max_running, max_mentions: self.max_mentions })
-    }
-}
-
 fn fmt_limits(lim: &NodeLimits) -> String {
     let mut parts = Vec::new();
     if let Some(v) = lim.max_agents {

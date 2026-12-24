@@ -22,16 +22,16 @@ Format: 4 (opens 2, 3, 4).
 ### Added
 
 - `ekip team add <name or folder> [words]` adds a team to a swarm while it runs, with its own agents and spaces, and starts a swarm when there is none. `ekip up --team` starts with one. The words may be a page long. A folder with one page of words is a team of one lead.
-- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Only what `team add` made belongs to a team, whatever other agents are called.
+- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Only what `team add` made belongs to a team, whatever other agents are called and whatever is posted.
 - `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for. A role whose last session failed is shown as failed, with why. It says so when a reviewer runs on the builder's own model.
 - `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready, or is installed and signed out, runs on another, the one the fewest other roles of the team are on, and says so on screen and in `#main`.
-- Four teams come with ekip: `reviewer`, a builder and a cold reviewer on another model; `hillclimb`, the hill-climbing mode as a team; `quality`, the quality playbook as a team, with no launcher; and `build`, a coordinator, an implementer, a verifier and a reviewer, each on its own harness. [How teams work](docs/teams.md).
+- Four teams come with ekip: `reviewer`, a builder and a cold reviewer, on another harness when you have one; `hillclimb`, the hill-climbing mode as a team; `quality`, the quality playbook as a team, with no launcher; and `build`, a coordinator, an implementer, a verifier and a reviewer, spread over the harnesses you have. [How teams work](docs/teams.md).
 - The `fanout` team: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes when all are in.
 - The `mesh` team: three specialists with no lead, who ask each other directly until they agree.
 - The `debate` team: two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you.
-- The `content` team: a writer drafts from the project's own material, an editor on another model sends it back or passes it, and the finished piece comes in `#main`. It publishes nothing.
-- `ekip team export <name> <folder>` writes a team, running or stopped, as a folder of its own: its pages, its scripts, and a config with what each role was asked to run on. Adding that folder, here or in another project, gives the same team.
-- A model named for a role that its harness does not take is reported when the team is added, and the role runs on another. Sealed bodies are not asked.
+- The `content` team: a writer drafts from the project's own material, an editor sends it back or passes it, and the finished piece comes in `#main`. It publishes nothing.
+- `ekip team export <name> <folder>` writes a team, running or stopped, as a folder of its own: its pages, its scripts, and a config with what each role was asked to run on. It says what you added since that is left out. Adding that folder, here or in another project, gives the same team.
+- A model that its harness does not take is found when the team is added, whether you named it or it is the default, and the role runs on another. When no harness is ready nothing is added, and no swarm is left behind. Sealed bodies are not asked.
 - `ekip teams` says when any two roles share a model, and what each role waits for in words.
 - The error for a machine with no harness says how to install one, sign in and try again.
 - A starter folder can watch a command: `watches` takes a script of the folder, with an interpreter this node has and how often to run it.

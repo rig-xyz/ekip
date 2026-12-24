@@ -1,6 +1,6 @@
 {
   "name": "debate",
-  "description": "Two debaters take opposite sides of a question, on different models, for three rounds at most. You get a conclusion or a choice to make, in #main",
+  "description": "Two debaters take opposite sides of a question, on two harnesses when you have two, for three rounds at most. You get a conclusion or a choice to make, in #main",
   "spaces": [{ "name": "floor" }],
   "agents": [
     {

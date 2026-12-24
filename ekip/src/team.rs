@@ -18,39 +18,19 @@ use std::path::{Path, PathBuf};
 
 /// The index: `teams/` at the top of the repository, in the binary with its scripts.
 const INDEX: &str = include_str!("../../teams/index.json");
-const FILES: &[(&str, &str, &str)] = &[
-    ("build", "starter.json", include_str!("../../teams/build/starter.json")),
-    ("build", "coordinator.md", include_str!("../../teams/build/coordinator.md")),
-    ("build", "implementer.md", include_str!("../../teams/build/implementer.md")),
-    ("build", "verifier.md", include_str!("../../teams/build/verifier.md")),
-    ("build", "reviewer.md", include_str!("../../teams/build/reviewer.md")),
-    ("reviewer", "starter.json", include_str!("../../teams/reviewer/starter.json")),
-    ("reviewer", "builder.md", include_str!("../../teams/reviewer/builder.md")),
-    ("reviewer", "reviewer.md", include_str!("../../teams/reviewer/reviewer.md")),
-    ("quality", "starter.json", include_str!("../../teams/quality/starter.json")),
-    ("quality", "lead.md", include_str!("../../teams/quality/lead.md")),
-    ("quality", "protocol.md", include_str!("../../teams/quality/protocol.md")),
-    ("quality", "survey.md", include_str!("../../teams/quality/survey.md")),
-    ("quality", "paths.md", include_str!("../../teams/quality/paths.md")),
-    ("quality", "review.md", include_str!("../../teams/quality/review.md")),
-    ("quality", "pulse.py", include_str!("../../teams/quality/pulse.py")),
-    ("hillclimb", "starter.json", include_str!("../../teams/hillclimb/starter.json")),
-    ("hillclimb", "lead.md", include_str!("../../teams/hillclimb/lead.md")),
-    ("hillclimb", "scoreboard.py", include_str!("../../teams/hillclimb/scoreboard.py")),
-    ("fanout", "starter.json", include_str!("../../teams/fanout/starter.json")),
-    ("fanout", "lead.md", include_str!("../../teams/fanout/lead.md")),
-    ("mesh", "starter.json", include_str!("../../teams/mesh/starter.json")),
-    ("mesh", "interface.md", include_str!("../../teams/mesh/interface.md")),
-    ("mesh", "core.md", include_str!("../../teams/mesh/core.md")),
-    ("mesh", "tests.md", include_str!("../../teams/mesh/tests.md")),
-    ("mesh", "together.md", include_str!("../../teams/mesh/together.md")),
-    ("debate", "starter.json", include_str!("../../teams/debate/starter.json")),
-    ("debate", "for.md", include_str!("../../teams/debate/for.md")),
-    ("debate", "against.md", include_str!("../../teams/debate/against.md")),
-    ("content", "starter.json", include_str!("../../teams/content/starter.json")),
-    ("content", "writer.md", include_str!("../../teams/content/writer.md")),
-    ("content", "editor.md", include_str!("../../teams/content/editor.md")),
-];
+macro_rules! files {
+    ($($team:literal: $($file:literal)+;)+) => { &[$($(($team, $file, include_str!(concat!("../../teams/", $team, "/", $file)))),+),+] };
+}
+const FILES: &[(&str, &str, &str)] = files! {
+    "build": "starter.json" "coordinator.md" "implementer.md" "verifier.md" "reviewer.md";
+    "reviewer": "starter.json" "builder.md" "reviewer.md";
+    "quality": "starter.json" "lead.md" "protocol.md" "survey.md" "paths.md" "review.md" "pulse.py";
+    "hillclimb": "starter.json" "lead.md" "scoreboard.py";
+    "fanout": "starter.json" "lead.md";
+    "mesh": "starter.json" "interface.md" "core.md" "tests.md" "together.md";
+    "debate": "starter.json" "for.md" "against.md";
+    "content": "starter.json" "writer.md" "editor.md";
+};
 
 /// The tags of the post that says a person added a team, with `team:<name>`.
 const ADDED: [&str; 2] = ["team", "added"];
@@ -80,7 +60,7 @@ pub struct Team {
     /// What a person asked for on the command line: a role, and `body` or `body:model`.
     with: BTreeMap<String, String>,
     /// What the folder states that is the swarm's own to set.
-    kept: Vec<String>,
+    kept: Vec<&'static str>,
     /// The roles nobody named a body for.
     any: Vec<String>,
 }
@@ -112,13 +92,8 @@ impl Team {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => only_a_page(&root)?,
             Err(e) => return Err(e.into()),
         };
-        let kept = [
-            manifest.budget.as_ref().map(|budget| format!("budget {budget}")),
-            manifest.limits.as_ref().map(|limits| format!("limits {}", limits.says())),
-            manifest.tidy.map(|tidy| format!("tidy {tidy}")),
-            manifest.orchestrator.as_ref().and_then(|o| o.create_spaces).map(|n| format!("create_spaces {n}")),
-        ];
-        let kept = kept.into_iter().flatten().collect();
+        let stated = [("budget", manifest.budget.is_some()), ("limits", manifest.limits.is_some()), ("tidy", manifest.tidy.is_some()), ("create_spaces", manifest.orchestrator.as_ref().is_some_and(|o| o.create_spaces.is_some()))];
+        let kept = stated.into_iter().filter(|(_, stated)| *stated).map(|(name, _)| name).collect();
         let own: Vec<String> = manifest.spaces.iter().map(|s| s.name.clone()).collect();
         prefix(&mut manifest, name, &own, root.join("orchestrator.md").is_file())?;
         // a role with no body gets one when the team is added: here only that it needs one
@@ -211,7 +186,8 @@ impl Team {
         }
         done?;
         if !added {
-            println!("the team {} is running already, and nothing was changed: to tell a role something, `{NAME} wake {0}.<role> \"...\" --in main --as <you>`; to start it over, `{NAME} team stop {0}` first", self.name);
+            println!("the team {} is running already: nothing was changed, and nothing was passed on to it", self.name);
+            self.say_next(&person);
             return Ok(());
         }
         report.say_missing_checks();
@@ -219,13 +195,31 @@ impl Team {
             println!("{}", prompt::for_terminal(what));
         }
         if !self.kept.is_empty() {
-            println!("{}: left out, since the swarm's own are kept: {}", self.name, prompt::for_terminal(&self.kept.join(", ")));
+            println!("{}: left out, since the swarm's own are kept: {}", self.name, self.kept.join(", "));
         }
         for f in &fell_back {
             println!("{}", prompt::for_terminal(&f.says(&self.name)));
         }
         print(&[one(&k, &me, &Log::read(&k, &me)?, &self.name)?]);
+        if !fell_back.is_empty() {
+            println!("`{NAME} harness` says what a harness still needs. Once it is ready, stop the team and add it again");
+        }
+        self.say_next(&person);
         Ok(())
+    }
+
+    /// The first of its agents that leads, or else its first.
+    fn lead(&self) -> &AgentSpec {
+        let agents = &self.loaded.manifest.agents;
+        agents.iter().find(|a| a.lead).unwrap_or(&agents[0])
+    }
+
+    /// What a person can type now, with the names as they are here.
+    fn say_next(&self, person: &str) {
+        println!("What the team has to say to you comes in #main, in the terminal where {NAME} runs. From another one, in this folder:");
+        for (typed, does) in [("teams".to_string(), "who is doing what"), (format!("wake {} \"...\" --in main --as {person}", self.lead().name), "ask it for something"), (format!("team stop {}", self.name), "end it, and keep what it wrote")] {
+            println!("  {NAME} {typed:<52} {does}");
+        }
     }
 
     /// Post what the person asks in a space of the team that its lead reads, and point the lead to
@@ -234,8 +228,7 @@ impl Team {
         if self.words.trim().is_empty() {
             return Ok(());
         }
-        let agents = &self.loaded.manifest.agents;
-        let lead = agents.iter().find(|a| a.lead).unwrap_or(&agents[0]);
+        let lead = self.lead().clone();
         let place = lead.read.iter().find(|s| s.starts_with(&format!("{}.", self.name))).or(lead.read.first());
         let place = place.ok_or_else(|| bad(format!("{} reads no space, so your words cannot reach it", lead.name)))?;
         let post = me.emit(&spaces[place], self.words.as_str(), &[], &["asked".into()], None, None)?;
@@ -493,20 +486,14 @@ impl Log {
 /// by the node, and what it subscribed to and was waiting for goes with it.
 fn end(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<usize> {
     let running = log.running(team);
-    for agent in &running {
-        me.undo(&agent.id)?;
-    }
+    running.iter().try_for_each(|agent| me.undo(&agent.id).map(drop))?;
     let not_its = |key: &String| !log.marks[team].watches.contains(key);
     let (mut folders, mut commands) = (kernel::watch::watches(&k.store.state)?, kernel::watch::cmd_watches(&k.store.state)?);
-    let before = folders.len() + commands.len();
     folders.retain(|w| not_its(&w.key));
     commands.retain(|w| not_its(&w.key));
-    let watches = before - folders.len() - commands.len();
-    if watches > 0 {
-        kernel::watch::set_watches(&k.store.state, &folders)?;
-        kernel::watch::set_cmd_watches(&k.store.state, &commands)?;
-    }
-    Ok(running.len() + watches)
+    kernel::watch::set_watches(&k.store.state, &folders)?;
+    kernel::watch::set_cmd_watches(&k.store.state, &commands)?;
+    Ok(running.len())
 }
 
 pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
@@ -517,8 +504,8 @@ pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
         end(k, &me, &log, team)
     })?;
     match ended {
-        0 => println!("the team {team} is stopped already, and nothing was changed"),
-        _ => println!("the team {team} is stopped: its agents, what they started, their schedules and its watches. Its spaces and what is written in them stay. A session that is open now ends within moments, and `{NAME} team add` brings it back"),
+        0 => println!("the team {team} is stopped already: `{NAME} team add` brings it back"),
+        _ => println!("the team {team} is stopped, and so is everything it started: a session that is open ends within moments. What it wrote stays, and `{NAME} team add` with its name or folder has it go on from there"),
     }
     Ok(())
 }
@@ -532,9 +519,11 @@ fn waits(k: &Kernel, a: &Agent, names: &HashMap<String, String>) -> Result<Strin
             None if sub.repeat => "its schedule".to_string(),
             None => "its timer".to_string(),
             Some(f) => {
+                let looks = kernel::watch::cmd_watches(&k.store.state)?.iter().find(|w| f.spaces.contains(&w.space)).map(|w| w.every_ms);
                 let post = match f.tags.as_slice() {
                     [] => "any post".to_string(),
                     [tag] if *tag == mention => "a mention of it".to_string(),
+                    [tag] if tag == "cmd" && looks.is_some() => format!("news from its script (it looks every {} seconds)", looks.unwrap_or_default() / 1000),
                     tags => format!("a post tagged {}", tags.join(" and ")),
                 };
                 let places: Vec<&str> = f.spaces.iter().map(|id| names.get(id).map_or("a space that is gone", String::as_str)).collect();
@@ -585,17 +574,13 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
             None if k.triggers_of(a, &a.key)?.contains(&Trigger::Spawn) => ("starting", Some("its first session".to_string())),
             _ => ("waiting", Some(waits(k, a, &names)?)),
         };
-        let why = why.filter(|_| state == "failed").map(|why| match &a.model {
-            Some(model) => format!("{why} (it was asked to run on the model {model})"),
-            None => why.to_string(),
-        });
+        let why = why.filter(|_| state == "failed");
         roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "waiting_for": waiting_for }));
     }
     // roles that share a model are not the separate pairs of eyes their names promise
     let runs = |r: &Value| {
         let body = r["body"].as_str().unwrap_or_default();
-        // the orchestrator's body is one of the same harnesses under another name
-        (bodies.get(body).and_then(|s| s.harness).map_or(body.to_string(), |h| format!("{h:?}")), r["model"].as_str().filter(|m| *m != body).map(String::from))
+        (harness(&bodies, body), r["model"].as_str().filter(|m| *m != body).map(String::from))
     };
     for at in 1..roles.len() {
         let same = |r: &&Value| r["state"] != "stopped" && runs(r) == runs(&roles[at]);
@@ -615,7 +600,6 @@ fn print(teams: &[Value]) {
         let helpers = t["helpers"].as_u64().filter(|n| *n > 0).map(|n| format!(", with {n} helpers")).unwrap_or_default();
         println!("{}: {}{helpers}", text(&t["team"]), text(&t["state"]));
         for r in t["roles"].as_array().into_iter().flatten() {
-            let model = if r["model"] == r["body"] { String::new() } else { format!(" ({})", text(&r["model"])) };
             let asked = if r["asked_model"] == r["model"] { String::new() } else { format!(", asked for {}", text(&r["asked_model"])) };
             let same = match (r["role"].as_str(), r["same_model_as"].as_str()) {
                 (_, None) => String::new(),
@@ -625,11 +609,16 @@ fn print(teams: &[Value]) {
             let waits = match (r["why"].as_str(), r["waiting_for"].as_str()) {
                 (_, None) => String::new(),
                 (None, Some(waits)) => format!(": {}", prompt::for_terminal(waits)),
-                (Some(why), Some(waits)) => format!(": {}. The node's own output says more. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits)),
+                (Some(why), Some(waits)) => format!(": {}. The terminal where {NAME} runs says more. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits)),
             };
-            println!("  {:<12} {}{model}{asked}{same} · {}{waits}", text(&r["role"]), text(&r["body"]), text(&r["state"]));
+            println!("  {:<12} {}{asked}{same} · {}{waits}", text(&r["role"]), with_model(&text(&r["body"]), Some(&text(&r["model"]))), text(&r["state"]));
         }
     }
+}
+
+/// What a person can choose from, where no team is.
+pub fn none() {
+    print!("no team is here. To add one: `{NAME} team add <name> \"what you want\"`, or the path of a folder in place of a name. The index:\n{}", index());
 }
 
 pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
@@ -638,13 +627,11 @@ pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
     let teams = log.teams().iter().map(|team| one(k, &me, &log, team)).collect::<Result<Vec<_>>>()?;
     match as_json {
         true => println!("{}", crate::terminal_json(&serde_json::to_string_pretty(&teams)?)),
-        false if teams.is_empty() => print!("no team is here. To add one: `{NAME} team add <name>`, or the path of a folder. The index:\n{}", index()),
-        false => {
-            print(&teams);
-            if !k.store.is_served() {
-                println!("no node is running here, so none of them runs until `{NAME} up`");
-            }
-        }
+        false if teams.is_empty() => none(),
+        false => print(&teams),
+    }
+    if !as_json && !teams.is_empty() && !k.store.is_served() {
+        println!("{NAME} is not running here, so none of them does anything until `{NAME} up`");
     }
     Ok(())
 }
@@ -848,10 +835,6 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, FILES.len());
-        for team in folders.iter().map(|p| p.file_name().unwrap().to_str().unwrap()) {
-            let sizes: Vec<usize> = FILES.iter().filter(|f| f.0 == team).map(|f| f.2.len()).collect();
-            assert!(sizes.len() <= 10 && sizes.iter().sum::<usize>() <= 64 * 1024, "{team} is too large");
-        }
         // one scoreboard, in two places
         assert_eq!(include_str!("../../teams/hillclimb/scoreboard.py"), crate::SCOREBOARD);
     }

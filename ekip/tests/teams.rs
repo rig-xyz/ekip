@@ -505,7 +505,7 @@ fn a_team_that_states_a_budget_is_told_the_swarms_is_kept() {
         m["limits"] = json!({ "max_agents": 3 });
     });
     let said = b.ok(&["team", "add", &folder]);
-    assert!(said.contains("left out, since the swarm's own are kept: budget 1M/day, limits max_agents=3"), "{said}");
+    assert!(said.contains("left out, since the swarm's own are kept: budget, limits"), "{said}");
     assert_eq!(before, b.dials());
     assert!(!b.ok(&["team", "add", "reviewer"]).contains("left out"));
 }
@@ -867,7 +867,7 @@ fn a_role_whose_session_failed_is_shown_as_failed() {
     let why = b.team("reviewer")["roles"][1]["why"].as_str().unwrap().to_string();
     assert!(why.contains("broke off with an error"), "{why}");
     let said = b.ok(&["teams"]);
-    assert!(said.contains(&format!("failed: {why}")) && said.contains("a post tagged ready"), "{said}");
+    assert!(said.contains(&format!("failed: {why}. The terminal")) && said.contains("a post tagged ready"), "{said}");
 }
 
 /// What a role falls back to is the harness the fewest other roles of its team are on.
@@ -934,12 +934,14 @@ fn a_team_stopped_before_the_verdict_goes_on_to_one_verdict() {
 fn what_is_said_of_a_team_can_be_acted_on() {
     let b = Bench::crew("said", &["codex"]);
     let said = b.ok(&["team", "add", "reviewer"]);
-    assert!(said.contains("uncommitted in this folder") && said.contains("ekip wake reviewer.builder"), "{said}");
-    assert!(b.ok(&["team", "add", "reviewer"]).contains("--in main --as <you>"));
+    for next in ["ekip teams ", "ekip wake reviewer.builder \"...\" --in main --as ada ", "ekip team stop reviewer "] {
+        assert!(said.contains(next) && b.ok(&["team", "add", "reviewer"]).contains(next), "{next}: {said}");
+    }
+    assert!(b.ok(&["team", "add", "reviewer", "and this"]).contains("nothing was passed on to it"));
     b.ok(&["wake", "reviewer.builder", "look at my change", "--in", "main", "--as", "ada"]);
-    assert!(b.ok(&["teams"]).contains("no node is running here"));
+    assert!(b.ok(&["teams"]).contains("ekip is not running here"));
     let _node = b.serve();
-    assert!(!b.ok(&["teams"]).contains("no node is running here"));
+    assert!(!b.ok(&["teams"]).contains("ekip is not running here"));
 
     let bare = Bench::new("bare", &[]);
     std::fs::remove_file(bare.base.join("bin/node")).unwrap();

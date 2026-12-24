@@ -4858,5 +4858,4 @@ its role), and the form a folder had: an `orchestrator` comes back as the agent 
 own watch into a team's space, and a grant on a space that is another team's, are left out, and it says so.
 
 The teams that come with ekip are in `teams/`, with their list in `teams/index.json`, and are
-embedded in the binary. To add one, make its folder, a line in the list, and a line for each file in
-`FILES`; a test compares the three.
+embedded in the binary. To add one, make its folder, a line in the list, and a line in `FILES`; a test compares the three.

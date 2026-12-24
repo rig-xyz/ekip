@@ -1,6 +1,6 @@
 {
   "name": "reviewer",
-  "description": "A builder takes a change and a cold reviewer reads it. What they read is what is uncommitted in this folder, or else a branch ahead of the main one; the outcome comes in #main. If there is no change yet, ask for one: ekip wake reviewer.builder \"...\" --in main --as <you>",
+  "description": "A builder hands over a change and a cold reviewer reads it. The change is what is uncommitted in this folder, or else a branch ahead of the main one. If there is neither, ask the builder for one. The outcome comes in #main, after two rounds at most",
   "spaces": [{ "name": "desk" }],
   "agents": [
     {

@@ -1,6 +1,6 @@
 {
   "name": "build",
-  "description": "Four roles, each on its own harness: one briefs, one writes the change, one writes the checks it must pass, one reviews the exact commit",
+  "description": "One briefs, one writes the change, one writes the checks it must pass, one reviews the implementer's commit. The coordinator starts when you have said what to build, and tells you in #main which branch it is on. Nothing is merged or pushed",
   "spaces": [{ "name": "desk" }],
   "agents": [
     {

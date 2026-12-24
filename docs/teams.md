@@ -4,17 +4,15 @@ A team is a few AI agents with set roles that work together on your project: one
 
 ## Get your change reviewed
 
-You need ekip, and Claude Code or Codex signed in ([first run](../README.md#first-run)). With both, one model checks the other's work. Go to a git project you trust, with a change you have not committed yet, and type:
+You need ekip, and Claude Code or Codex installed and signed in ([first run](../README.md#first-run)). With both, one checks the other's work. With one, both roles run on it, and ekip says that it is not an independent review.
+
+Go to a git project you trust, with a change you have not committed yet, and type:
 
 ```bash
 ekip team add reviewer "look at my change"
 ```
 
-ekip starts, stays open in that terminal and prints what the agents say. In a second terminal, in the same folder, ask who is doing what:
-
-```bash
-ekip teams
-```
+ekip starts in that terminal and stays there: leave it open. It prints who is on what, and what to type next:
 
 ```
 reviewer: running
@@ -22,27 +20,37 @@ reviewer: running
   reviewer     codex (gpt-6-luna) · waiting: a post tagged ready in reviewer.desk
 ```
 
-The builder hands your change over. The reviewer, who has seen nothing of how it was made, reads it and says what is wrong. They go back and forth twice at most, and the outcome appears in the first terminal, in `#main`: the place where you and the agents talk. With nothing uncommitted, they read your branch if it is ahead of the main one.
+The builder hands your change over. The reviewer, who has seen nothing of how it was made, reads it and says what is wrong. They go back and forth twice at most, and the outcome appears in that terminal, in `#main`: the place where you and the agents talk.
 
-**To choose which model plays which role**, name them when you add the team:
+They read your uncommitted change in your folder, and are told not to edit it. If you have none, they read your branch when it is ahead of the main one. An agent that writes code works in a copy of its own, made from your last commit, on a branch of its own: what is uncommitted is not in that copy.
+
+**While it runs**, open a second terminal in the same folder. If your user name is `ada`:
+
+| Type | To |
+|---|---|
+| `ekip teams` | See who is doing what |
+| `ekip wake reviewer.builder "also handle the empty file" --in main --as ada` | Ask a role for something. What you type in the first terminal goes to ekip's own orchestrator, not to the team |
+| `ekip team stop reviewer` | End the team. What was written stays, and adding it again goes on from there |
+
+Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams.
+
+**To choose what a role runs on**, say so when you add the team:
 
 ```bash
 ekip team add reviewer --with builder=codex --with reviewer=claude:opus
 ```
 
-It is `role=harness` or `role=harness:model`. `ekip harness` lists the harnesses you have, and the model goes by the harness's own name for it. If one is not ready, the role runs on another and says so.
+It is `role=harness` or `role=harness:model`, with the harness's own name for the model. `ekip harness` lists the harnesses you have. Before the team is added, ekip opens a session on each and sends its model nothing. If one is signed out, or does not take the model, the role runs on another that does, and ekip says which. If none does, nothing is added. A sealed body is not asked, and a harness may still refuse once work starts: `ekip teams` then shows the role as failed. `ekip up --team` takes `--with` too, and not `--harness`.
 
-**To ask for more**, write to a role: `ekip wake reviewer.builder "also handle the empty file" --in main --as <you>`. **To end it**, `ekip team stop reviewer`: what was written stays, and adding the team again goes on from there. Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back.
-
-Agents run as you, with your files and sign-ins, and spend your tokens. All teams share one budget: `ekip budget` shows it, and `ekip budget 10M/day --as <you>` sets it.
+Agents run as you, with your files and sign-ins, and spend your tokens. All teams share one budget: `ekip budget` shows it, and `ekip budget 10M/day --as ada` sets it.
 
 ## Which team to pick
 
 | Team | Pick it when | What you get |
 |---|---|---|
 | `reviewer` | You have a change, or want a small one made, and a second opinion on it | What the reviewer found, after two rounds at most |
-| `build` | You want something built with care | A change on a branch, tested by an agent that did not write it and reviewed by a third. Nothing is merged or pushed |
-| `quality` | You want to know what is broken | Problems, each one repeated by a second agent. It goes on until you stop it |
+| `build` | You want something built with care | A change on a branch, tested by an agent that did not write it and reviewed by another. Its roles are on Claude Code, Codex and Antigravity, and share what you have. Nothing is merged or pushed |
+| `quality` | You want to know what is broken | Problems, each one repeated by a second agent. It starts by itself, within 30 seconds, and goes on until you stop it |
 | `hillclimb` | You want a number to get better: a time, a size, a score | The best attempt and the score of each. It stops at the target or when nothing helps any more |
 | `fanout` | The job splits into 2 to 6 parts that do not need each other | One answer, when all parts are in |
 | `mesh` | The question touches the interface, the core and the tests at once | One answer that three specialists agree on |
@@ -55,7 +63,7 @@ Not sure? Start with `reviewer`. Add any of them the same way, and say what you 
 ekip team add debate "should the queue be a file or a table?"
 ```
 
-You can have several at once. `build` and `quality` need a git repository, and `quality` needs Python 3. For a second debate, stop the team first, then add it again with the new question.
+You can have several at once. `build` and `quality` need a git repository, and `quality` needs Python 3. Stopping a team and adding it again gives it new agents: they read what was left in the team's spaces, and work that was given to one agent by name has to be given again. For a second debate, stop the team first, then add it again with the new question.
 
 ## Make a team your own
 
@@ -76,7 +84,7 @@ Export works on a team that is running or stopped, and writes to a new folder. R
 
 **Send it to someone.** The folder is all they need: they run `ekip team add` on it. A team can run scripts as you, so read one you were sent before you add it.
 
-**Propose it for everyone.** Open a pull request on ekip that adds the folder to `teams/`, with a line in `teams/index.json` and one for each file in `ekip/src/team.rs`. Ten files and 64 KB at most.
+**Propose it for everyone.** Open a pull request on ekip that adds the folder to `teams/`, with a line in `teams/index.json` and one in `ekip/src/team.rs`. Ten files and 64 KB at most.
 
 ## Write one from nothing
 
@@ -125,4 +133,4 @@ In a page, write `{project}` for the project's folder, `{main_id}` for the main 
 "watches": [{ "script": { "item_file": "look.py", "interpreter": "python" }, "every_ms": 60000, "space": "desk" }]
 ```
 
-It runs in the project's folder, as you, for 30 seconds at most. What it prints is posted, tagged `cmd`, when it differs from last time. `ekip interpreter` lists what can run it.
+It runs in the project's folder, as you, for 30 seconds at most. What it prints is posted, tagged `cmd`, when it differs from last time. To change how often it runs, stop the team and add it again. `ekip interpreter` lists what can run it.
