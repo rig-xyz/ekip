@@ -4717,12 +4717,16 @@ canonical form, the tags and the stamp are as they were.
   says "this swarm is written in format 4, and this build reads formats 2 and 3". It cannot name
   the version to install, as it was built before there was one, and nothing in the files can make
   it say more. From 0.2.3 the refusal of a later format says to install the latest release.
+- *New record*: `{"op":"no_ceiling"}`, by a person who holds root (`via` the person record, a root
+  grant in `refs`, as for `ceiling`). From there to the next `ceiling` in the merged order there
+  is none. Undo of the first ceiling writes it. In an older swarm that undo fails and says the
+  ceiling stays, and the action's card reads as not taken back.
 - `tests/format4.rs` opens `tests/fixtures/format3.txt`, lines written by the library of 0.2.2.
 
 ### Undo of a budget or a ceiling (0.2.3)
 
 The `config` adapter keeps, in `<state>/config-backups/<action>.budget` and `.ceiling`, the value
-before the change, the record that had set it (`was`) and the record the change wrote (`set`), as
+before the change (`null` for no ceiling), the record that had set it (`was`) and the record the change wrote (`set`), as
 JSON. Undo restores the value only while `set` is still the record in force; a later record, a
 person's of the same value included, stays. An undo then corrects its neighbours' files, so that
 undoing several changes in any order never brings back a value that was itself undone. A file from

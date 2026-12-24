@@ -102,3 +102,40 @@ fn a_backup_an_older_build_kept_is_restored() {
     s.undo('a');
     assert_eq!(s.now(), (Some(100), Some(1)));
 }
+
+#[test]
+fn undo_brings_back_no_ceiling() {
+    let mut s = Swarm::new("none");
+    let ceiling = r#"{"op":"set_ceiling","usd_per_day":5.0}"#;
+    s.applier.apply(&Swarm::act('a'), KIND, ceiling.as_bytes(), &[]).unwrap();
+    assert_eq!(s.now(), (None, Some(5)));
+    s.undo('a');
+    assert_eq!(s.now(), (None, None), "there was no ceiling before the change");
+    let k = Kernel::open(&s.folder).unwrap();
+    k.rebuild().unwrap();
+    assert_eq!(k.ceiling().unwrap(), None);
+    // and one may be set again
+    s.applier.apply(&Swarm::act('b'), KIND, ceiling.as_bytes(), &[]).unwrap();
+    assert_eq!(s.now(), (None, Some(5)));
+}
+
+/// 0.2.2's format has no record for it. The undo says so, where it used to say it was done.
+#[test]
+fn in_an_older_swarm_the_undo_says_the_ceiling_stays() {
+    use kernel::event::{At, Draft};
+    let folder = std::env::temp_dir().join(format!("ekip-undo-old-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
+    let founder = kernel::Identity::generate();
+    let body = kernel::Body::Text(r#"{"op":"root","format":3}"#.into());
+    let root = kernel::Event::sign(&founder, Draft { at: At(1, 0), via: None, space: kernel::KERNEL_SPACE.into(), prev: None, refs: vec![], tags: vec![], weight: None, verdict: None, body });
+    scratch_state();
+    let store = kernel::store::Store::new(kernel::store::dir_in(&folder), &root.id, None).unwrap();
+    store.create(&root.id).unwrap();
+    store.append(&founder.id(), &[serde_json::to_string(&kernel::Line { event: root, stamp: None }).unwrap()]).unwrap();
+    store.save_key("ada", &founder).unwrap();
+    let mut s = Swarm { applier: ConfigApplier::new(&folder, Some("ada".into())), folder };
+    s.applier.apply(&Swarm::act('a'), KIND, br#"{"op":"set_ceiling","usd_per_day":5.0}"#, &[]).unwrap();
+    let said = s.applier.revert(&Swarm::act('a'), KIND, None).unwrap_err();
+    assert!(said.contains("the ceiling stays"), "{said}");
+    assert_eq!(s.now(), (None, Some(5)));
+    let _ = std::fs::remove_dir_all(&store.state);
+}

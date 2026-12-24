@@ -10,7 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
 /// Bump when the tables change: an index made by another version is thrown away and rebuilt.
-pub(crate) const SCHEMA: i64 = 20;
+pub(crate) const SCHEMA: i64 = 21;
 
 /// In a query over `grants`: the holder's grants still count. The key of an agent whose
 /// spawn a person undid holds grants that are valid records and count for nothing: no call
@@ -55,7 +55,7 @@ CREATE INDEX grants_holder ON grants(holder);
 CREATE TABLE persons(id TEXT PRIMARY KEY, key TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE subs(id TEXT PRIMARY KEY, by TEXT NOT NULL, filter TEXT, timer INTEGER, cursor TEXT, repeat INTEGER NOT NULL, count INTEGER) WITHOUT ROWID;
 CREATE TABLE unsubs(of TEXT PRIMARY KEY, id TEXT NOT NULL, by TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE ceilings(id TEXT PRIMARY KEY, per_day INTEGER NOT NULL, day_starts INTEGER NOT NULL, reserve INTEGER NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE ceilings(id TEXT PRIMARY KEY, per_day INTEGER, day_starts INTEGER NOT NULL, reserve INTEGER NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE budgets(id TEXT PRIMARY KEY, per_day INTEGER NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE adapters(id TEXT PRIMARY KEY, key TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX adapters_key ON adapters(key);
@@ -130,6 +130,8 @@ pub(crate) enum Effect {
     Sub { filter: Option<String>, timer: Option<u64>, cursor: Option<String>, repeat: bool, count: Option<u64> },
     /// Step 4: a subscription stops.
     Unsub { of: String },
+    /// Format 4: the ceiling is lifted.
+    NoCeiling,
     /// Step 4: what a day may spend.
     Ceiling { per_day: u64, day_starts: u64, reserve: u64 },
     Budget { per_day: u64 },
@@ -670,6 +672,9 @@ impl Kernel {
         if step5 && self.root_format()? < 3 {
             return Err(Refusal::Malformed("a record of format 3, in a swarm of format 2").into());
         }
+        if matches!(op, Op::NoCeiling {}) && self.root_format()? < 4 {
+            return Err(Refusal::Malformed("a record of format 4, in an older swarm").into());
+        }
         match op {
             Op::Root { format } => {
                 if e.id != self.root || e.via.is_some() || !READS.contains(&format) {
@@ -960,6 +965,12 @@ impl Kernel {
                 }
                 Ok(Effect::Budget { per_day })
             }
+            Op::NoCeiling {} => {
+                if !self.root_person(e)? {
+                    return Err(Refusal::NotPerson.into());
+                }
+                Ok(Effect::NoCeiling)
+            }
             Op::Ceiling { per_day, day_starts, reserve } => {
                 if !self.root_person(e)? {
                     return Err(Refusal::NotPerson.into());
@@ -1231,6 +1242,9 @@ impl Kernel {
             }
             Effect::Budget { per_day } => {
                 self.conn.execute("INSERT INTO budgets(id, per_day, seq) VALUES(?1, ?2, ?3)", params![e.id, *per_day as i64, seq])?;
+            }
+            Effect::NoCeiling => {
+                self.conn.execute("INSERT INTO ceilings(id, per_day, day_starts, reserve, seq) VALUES(?1, NULL, 0, 0, ?2)", params![e.id, seq])?;
             }
             Effect::Ceiling { per_day, day_starts, reserve } => {
                 self.conn.execute("INSERT INTO ceilings(id, per_day, day_starts, reserve, seq) VALUES(?1, ?2, ?3, ?4, ?5)", params![e.id, *per_day as i64, *day_starts as i64, *reserve as i64, seq])?;

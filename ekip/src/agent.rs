@@ -866,13 +866,17 @@ impl Kernel {
         })
     }
 
-    /// Step 4: the ceiling in force: the latest in the merged order.
+    /// Step 4: the ceiling in force: the latest in the merged order, none when that one lifts it.
     pub fn ceiling(&self) -> Result<Option<crate::meter::Ceiling>> {
         Ok(self
             .conn
             .prepare_cached("SELECT per_day, day_starts, reserve FROM ceilings ORDER BY seq DESC LIMIT 1")?
-            .query_row([], |r| Ok(crate::meter::Ceiling { per_day: r.get::<_, i64>(0)? as u64, day_starts: r.get::<_, i64>(1)? as u64, reserve: r.get::<_, i64>(2)? as u64 }))
-            .optional()?)
+            .query_row([], |r| {
+                let (day_starts, reserve) = (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64);
+                Ok(r.get::<_, Option<i64>>(0)?.map(|per_day| crate::meter::Ceiling { per_day: per_day as u64, day_starts, reserve }))
+            })
+            .optional()?
+            .flatten())
     }
 
     /// Step 4: what sessions this node closed between two moments spent, by what the model

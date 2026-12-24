@@ -347,6 +347,7 @@ fn record_line(names: &Names, e: &Event) -> Option<Value> {
         Op::Undo { of } => ("undo", format!("undid {}", &of[..of.len().min(12)])),
         Op::Unsubscribe { of } => ("unsubscribe", format!("stopped the subscription {}", &of[..of.len().min(12)])),
         Op::Budget { per_day } => ("budget", format!("set the day's budget to {per_day} tokens")),
+        Op::NoCeiling {} => ("ceiling", "lifted the day's ceiling".to_string()),
         Op::Ceiling { per_day, reserve, .. } => ("ceiling", format!("set the day's ceiling to {}, keeping {} back", dollars(per_day), dollars(reserve))),
         Op::Adapter { key } => ("adapter", format!("named {} an adapter: what it writes came from outside", names.key(&key))),
         Op::Outbox { key, space, kinds } => ("outbox", format!("made {} an outbox, carried by {}, {} kinds", names.space(&space), names.key(&key), kinds.len())),

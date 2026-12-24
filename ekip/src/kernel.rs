@@ -144,6 +144,9 @@ pub enum Op {
     /// new session opens once less than `reserve` is left. Written by a person who holds root,
     /// like an undo. The latest in the merged order counts.
     Ceiling { per_day: u64, day_starts: u64, reserve: u64 },
+    /// Format 4: there is no ceiling, from here until a later `ceiling`. Written as one is.
+    #[serde(rename = "no_ceiling")]
+    NoCeiling {},
     /// Step 6c: the tokens the swarm may use in a day, as its harnesses report them. Written by
     /// a person who holds root; the latest counts. Past it, only a session a person caused opens.
     Budget { per_day: u64 },
@@ -1216,6 +1219,15 @@ impl Session<'_> {
         }
         let op = Op::Ceiling { per_day: ceiling.per_day, day_starts: ceiling.day_starts, reserve: ceiling.reserve };
         self.as_root_person(op, "only a person sets the ceiling")
+    }
+
+    /// Lift the ceiling: from here on there is none. For a person who holds root, in a swarm of
+    /// format 4: an older one has no record that says it.
+    pub fn lift_ceiling(&self) -> Result<Event> {
+        if self.k.format()? < 4 {
+            return bad("this swarm was started by an ekip older than 0.2.3 (format 3 or 2), which has no record for \"no ceiling\": the ceiling stays. Set a high one instead");
+        }
+        self.as_root_person(Op::NoCeiling {}, "only a person lifts the ceiling")
     }
 
     /// Step 6c: set the day's budget in tokens. For a person who holds root.

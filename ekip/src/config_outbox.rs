@@ -542,15 +542,16 @@ impl Outside for ConfigApplier {
         }
 
         // A budget or a ceiling is a record in the log; what undo does is write the old value
-        // back. The old value is kept beside the other backups, and only when there was one.
+        // back. The old value is kept beside the other backups; a budget's only when there was one.
         let after_budget = k.budget_record().map_err(|e| e.to_string())?;
         if let (Some(old), Some(set)) = (before_budget, after_budget.filter(|set| Some(set) != budget_was.as_ref())) {
             Kept { old: old.into(), was: budget_was, set: Some(set) }.save(&bdir, act, BUDGET)?;
         }
-        // The same for the dollar ceiling: the whole old record (amount, day start, reserve).
+        // The same for the dollar ceiling: the whole old record (amount, day start, reserve), or
+        // null when there was none.
         let after_ceiling = k.ceiling_record().map_err(|e| e.to_string())?;
-        if let (Some(old), Some(set)) = (before_ceiling, after_ceiling.filter(|set| Some(set) != ceiling_was.as_ref())) {
-            let old = serde_json::json!({ "per_day": old.per_day, "day_starts": old.day_starts, "reserve": old.reserve });
+        if let Some(set) = after_ceiling.filter(|set| Some(set) != ceiling_was.as_ref()) {
+            let old = before_ceiling.map_or(serde_json::Value::Null, |old| serde_json::json!({ "per_day": old.per_day, "day_starts": old.day_starts, "reserve": old.reserve }));
             Kept { old, was: ceiling_was, set: Some(set) }.save(&bdir, act, CEILING)?;
         }
 
@@ -599,6 +600,9 @@ impl Outside for ConfigApplier {
             Ok(me(BUDGET)?.set_budget(prev).map_err(|e| e.to_string())?.id)
         })?;
         take_back(&bdir, act, CEILING, k.ceiling_record().map_err(|e| e.to_string())?, |old| {
+            if old.is_null() {
+                return Ok(me(CEILING)?.lift_ceiling().map_err(|e| e.to_string())?.id);
+            }
             let field = |n: &str| old[n].as_u64().ok_or_else(|| "a backed-up ceiling that is not a number".to_string());
             let prev = kernel::meter::Ceiling { per_day: field("per_day")?, day_starts: field("day_starts")?, reserve: field("reserve")? };
             Ok(me(CEILING)?.set_ceiling(&prev).map_err(|e| e.to_string())?.id)

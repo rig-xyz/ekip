@@ -7,7 +7,7 @@ use kernel::agent::Give;
 use kernel::body::Interpreter;
 use kernel::meter::Ceiling;
 use kernel::store::{self, Store};
-use kernel::{Identity, Item, Kernel, Line, Setup, What};
+use kernel::{Identity, Item, Kernel, Line, Setup, What, KERNEL_SPACE};
 use std::collections::BTreeMap;
 
 /// The lines a build of 0.2.2 (`main` at 2a024c8, format 3) wrote: a person, a script agent, a
@@ -58,4 +58,33 @@ fn a_swarm_written_by_0_2_2_opens_and_keeps_working() {
     assert_eq!(k.dump().unwrap(), live);
     assert!(k.rejected().unwrap().is_empty());
     assert_eq!((k.format().unwrap(), k.budget().unwrap(), k.agents().unwrap().len()), (3, Some(2_000_000), 4));
+}
+
+/// A record written around the kernel: valid from a person who holds root in format 4, and from
+/// nobody else or in an older swarm.
+#[test]
+fn only_a_root_person_lifts_the_ceiling_and_only_in_format_4() {
+    let lift = r#"{"op":"no_ceiling"}"#;
+    let c = Ceiling { per_day: 5, day_starts: 0, reserve: 0 };
+    let k = Kernel::init(&folder("format-4"), "ada").unwrap();
+    let ada = k.session_as("ada").unwrap();
+    ada.set_ceiling(&c).unwrap();
+    let agent = Identity::generate();
+    k.store.save_key("bot", &agent).unwrap();
+    let grant = ada.grant(&agent.id(), What::Root, None, false).unwrap().id;
+    assert!(k.session_as("bot").unwrap().lift_ceiling().is_err());
+    forge(&k, &agent, KERNEL_SPACE, Some(&grant), lift, std::slice::from_ref(&grant), None, None);
+    k.rebuild().unwrap();
+    assert_eq!((k.ceiling().unwrap(), k.rejected().unwrap().len()), (Some(c), 1));
+    ada.lift_ceiling().unwrap();
+    assert_eq!(k.ceiling().unwrap(), None);
+
+    let old = by_022();
+    let ada = old.session_as("ada").unwrap();
+    assert!(ada.lift_ceiling().is_err());
+    let root = old.root();
+    forge(&old, &Identity::from_hex(&"01".repeat(32)).unwrap(), KERNEL_SPACE, Some(&root), lift, std::slice::from_ref(&root), None, None);
+    old.rebuild().unwrap();
+    assert!(old.rejected().unwrap()[0].2.contains("format 4"), "{:?}", old.rejected());
+    assert_eq!(old.ceiling().unwrap().unwrap().per_day, 20_000_000);
 }
