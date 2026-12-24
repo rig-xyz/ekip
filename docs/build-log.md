@@ -4719,8 +4719,9 @@ canonical form, the tags and the stamp are as they were.
   it say more. From 0.2.3 the refusal of a later format says to install the latest release.
 - *New record*: `{"op":"no_ceiling"}`, by a person who holds root (`via` the person record, a root
   grant in `refs`, as for `ceiling`). From there to the next `ceiling` in the merged order there
-  is none. Undo of the first ceiling writes it. In an older swarm that undo fails and says the
-  ceiling stays, and the action's card reads as not taken back.
+  is none. Undo of the first ceiling writes it. In an older swarm that undo fails before it
+  changes anything, the rest of its batch included, and says the ceiling stays. The action's card
+  reads as not taken back.
 - *A script agent's record* (`agent` with `script`) names in `refs` the item, an event that is the
   item or carries it (as its body, or in its own `refs`), and a grant of the writer's, root or
   read, on that event's space. When the item is the event, it is named once. A line that does not

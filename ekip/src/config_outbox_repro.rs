@@ -13,6 +13,7 @@ use super::*;
 fn a_batch_refused_at_a_later_step_leaves_the_budget_as_it_was() {
     let folder = std::env::temp_dir().join(format!("ekip-repro-holds-4-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
     std::fs::create_dir_all(&folder).unwrap();
+    undo_order::scratch_state();
     let k = Kernel::init(&folder, "ada").unwrap();
     k.session_as("ada").unwrap().set_budget(1_000).unwrap();
     assert_eq!(k.budget().unwrap(), Some(1_000));

@@ -835,6 +835,14 @@ impl Kernel {
         Ok(None)
     }
 
+    /// An error, which says why, when this swarm has no record that lifts its ceiling.
+    pub fn can_lift_ceiling(&self) -> Result<()> {
+        if self.format()? < 4 {
+            return bad("this swarm was started by an ekip older than 0.2.3 (format 3 or 2), which has no record for \"no ceiling\": the ceiling stays. Set a high one instead");
+        }
+        Ok(())
+    }
+
     pub(crate) fn strings(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
         let mut q = self.conn.prepare_cached(sql)?;
         let rows = q.query_map(params_from_iter(args.iter()), |r| r.get(0))?;
@@ -1247,9 +1255,7 @@ impl Session<'_> {
     /// Lift the ceiling: from here on there is none. For a person who holds root, in a swarm of
     /// format 4: an older one has no record that says it.
     pub fn lift_ceiling(&self) -> Result<Event> {
-        if self.k.format()? < 4 {
-            return bad("this swarm was started by an ekip older than 0.2.3 (format 3 or 2), which has no record for \"no ceiling\": the ceiling stays. Set a high one instead");
-        }
+        self.k.can_lift_ceiling()?;
         self.as_root_person(Op::NoCeiling {}, "only a person lifts the ceiling")
     }
 

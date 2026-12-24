@@ -443,12 +443,19 @@ struct Kept {
 }
 
 impl Kept {
-    fn load(path: &Path) -> std::result::Result<Kept, String> {
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    /// None when the change left no such file.
+    fn load(path: &Path) -> std::result::Result<Option<Kept>, String> {
+        let Some(v) = backup::<serde_json::Value>(path)? else { return Ok(None) };
         if v.get("set").is_none() {
-            return Ok(Kept { old: v, was: None, set: None });
+            return Ok(Some(Kept { old: v, was: None, set: None }));
         }
-        serde_json::from_value(v).map_err(|e| e.to_string())
+        serde_json::from_value(v).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// Is this change the one in force, when `now` is the record that is? Only then does undoing
+    /// it restore anything: a later change stays.
+    fn in_force(&self, now: &Option<String>) -> bool {
+        self.set.is_none() || self.set == *now
     }
 
     fn save(&self, bdir: &Path, act: &str, what: &str) -> std::result::Result<(), String> {
@@ -456,39 +463,37 @@ impl Kept {
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         kernel::inside::write(bdir, &format!("{act}.{what}"), &json).map_err(|e| e.to_string())
     }
+
+    /// This change was undone, and `restored` is the record that wrote its old value back, if it
+    /// was in force. The changes around it are told, so that undoing them in any order never
+    /// brings back a value that was itself undone.
+    fn taken_back(&self, bdir: &Path, act: &str, what: &str, restored: Option<String>) -> std::result::Result<(), String> {
+        for entry in std::fs::read_dir(bdir).map_err(|e| e.to_string())?.flatten() {
+            let file = entry.file_name().to_string_lossy().to_string();
+            let Some(other) = file.strip_suffix(&format!(".{what}")).filter(|other| *other != act) else { continue };
+            let Some(mut kept) = Kept::load(&entry.path())?.filter(|kept| kept.set.is_some()) else { continue };
+            if restored.is_some() && kept.set == self.was {
+                // the change before this one is in force again, by the record just written
+                kept.set = restored.clone();
+            } else if restored.is_none() && kept.was == self.set {
+                // the change after this one goes back to what was there before both
+                (kept.old, kept.was) = (self.old.clone(), self.was.clone());
+            } else {
+                continue;
+            }
+            kept.save(bdir, other, what)?;
+        }
+        let _ = kernel::inside::remove(bdir, &format!("{act}.{what}"));
+        Ok(())
+    }
 }
 
-/// Undo one change of the budget or the ceiling. `now` is the record in force, and `restore`
-/// writes a value back and returns its record. A change that is no longer the one in force
-/// leaves what is. Either way the changes around it are told, so that undoing them in any order
-/// never brings back a value that was itself undone.
-fn take_back(bdir: &Path, act: &str, what: &str, now: Option<String>, restore: impl FnOnce(&serde_json::Value) -> std::result::Result<String, String>) -> std::result::Result<(), String> {
-    let name = format!("{act}.{what}");
-    if !bdir.join(&name).is_file() {
-        return Ok(());
+/// What a backup file holds. None when there is no such file.
+fn backup<T: serde::de::DeserializeOwned>(path: &Path) -> std::result::Result<Option<T>, String> {
+    if !path.is_file() {
+        return Ok(None);
     }
-    let mine = Kept::load(&bdir.join(&name))?;
-    let restored = if mine.set.is_none() || mine.set == now { Some(restore(&mine.old)?) } else { None };
-    for entry in std::fs::read_dir(bdir).map_err(|e| e.to_string())?.flatten() {
-        let file = entry.file_name().to_string_lossy().to_string();
-        let Some(other) = file.strip_suffix(&format!(".{what}")).filter(|other| *other != act) else { continue };
-        let mut kept = Kept::load(&entry.path())?;
-        if kept.set.is_none() {
-            continue;
-        }
-        if restored.is_some() && kept.set == mine.was {
-            // the change before this one is in force again, by the record just written
-            kept.set = restored.clone();
-        } else if restored.is_none() && kept.was == mine.set {
-            // the change after this one goes back to what was there before both
-            (kept.old, kept.was) = (mine.old.clone(), mine.was.clone());
-        } else {
-            continue;
-        }
-        kept.save(bdir, other, what)?;
-    }
-    let _ = kernel::inside::remove(bdir, &name);
-    Ok(())
+    serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map(Some).map_err(|e| e.to_string())
 }
 
 impl Outside for ConfigApplier {
@@ -576,37 +581,65 @@ impl Outside for ConfigApplier {
         }
         let k = Kernel::open(&self.dir).map_err(|e| e.to_string())?;
         let bdir = Self::backup_dir(&k);
-        let path = bdir.join(act);
-        if path.is_file() {
-            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let prev: BTreeMap<String, Spec> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let lim_name = format!("{act}.limits");
+        // As a batch is applied, so it is undone, whole or not at all: read and check all of it
+        // first, and write nothing until every step is known to pass.
+        let bodies: Option<BTreeMap<String, Spec>> = backup(&bdir.join(act))?;
+        let limits: Option<kernel::node::NodeLimits> = backup(&bdir.join(&lim_name))?;
+        let budget_now = k.budget_record().map_err(|e| e.to_string())?;
+        let ceiling_now = k.ceiling_record().map_err(|e| e.to_string())?;
+        let budget = Kept::load(&bdir.join(format!("{act}.{BUDGET}")))?;
+        let ceiling = Kept::load(&bdir.join(format!("{act}.{CEILING}")))?;
+        let old_budget = match budget.as_ref().filter(|kept| kept.in_force(&budget_now)) {
+            Some(kept) => Some(kept.old.as_u64().ok_or("a backed-up budget that is not a number")?),
+            None => None,
+        };
+        // the outer option: is it restored at all; the inner: to a ceiling, or to none
+        let old_ceiling = match ceiling.as_ref().filter(|kept| kept.in_force(&ceiling_now)) {
+            Some(kept) if kept.old.is_null() => {
+                k.can_lift_ceiling().map_err(|e| format!("{e}. Nothing of this change was undone"))?;
+                Some(None)
+            }
+            Some(kept) => {
+                let field = |n: &str| kept.old[n].as_u64().ok_or("a backed-up ceiling that is not a number");
+                Some(Some(kernel::meter::Ceiling { per_day: field("per_day")?, day_starts: field("day_starts")?, reserve: field("reserve")? }))
+            }
+            None => None,
+        };
+        let me = if old_budget.is_some() || old_ceiling.is_some() {
+            let who = self.person.as_deref().ok_or("no person key on this node to restore the budget or the ceiling")?;
+            let me = k.session_as(who).map_err(|e| e.to_string())?;
+            if !k.is_root_person(&me.id()).map_err(|e| e.to_string())? {
+                return Err(format!("{who} holds no root grant, which restoring the budget or the ceiling takes"));
+            }
+            Some(me)
+        } else {
+            None
+        };
+
+        if let Some(prev) = bodies {
             body::set_bodies(&k.store, &prev).map_err(|e| e.to_string())?;
             let _ = kernel::inside::remove(&bdir, act);
         }
-        let lim_name = format!("{act}.limits");
-        let lim_path = bdir.join(&lim_name);
-        if lim_path.is_file() {
-            let bytes = std::fs::read(&lim_path).map_err(|e| e.to_string())?;
-            let prev: kernel::node::NodeLimits = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if let Some(prev) = limits {
             kernel::node::set_limits(&k.store, &prev).map_err(|e| e.to_string())?;
             let _ = kernel::inside::remove(&bdir, &lim_name);
         }
-        let me = |what: &str| {
-            let who = self.person.as_deref().ok_or_else(|| format!("no person key on this node to restore the {what}"))?;
-            k.session_as(who).map_err(|e| e.to_string())
-        };
-        take_back(&bdir, act, BUDGET, k.budget_record().map_err(|e| e.to_string())?, |old| {
-            let prev = old.as_u64().ok_or_else(|| "a backed-up budget that is not a number".to_string())?;
-            Ok(me(BUDGET)?.set_budget(prev).map_err(|e| e.to_string())?.id)
-        })?;
-        take_back(&bdir, act, CEILING, k.ceiling_record().map_err(|e| e.to_string())?, |old| {
-            if old.is_null() {
-                return Ok(me(CEILING)?.lift_ceiling().map_err(|e| e.to_string())?.id);
-            }
-            let field = |n: &str| old[n].as_u64().ok_or_else(|| "a backed-up ceiling that is not a number".to_string());
-            let prev = kernel::meter::Ceiling { per_day: field("per_day")?, day_starts: field("day_starts")?, reserve: field("reserve")? };
-            Ok(me(CEILING)?.set_ceiling(&prev).map_err(|e| e.to_string())?.id)
-        })?;
+        if let Some(kept) = budget {
+            let restored = match (&me, old_budget) {
+                (Some(me), Some(prev)) => Some(me.set_budget(prev).map_err(|e| e.to_string())?.id),
+                _ => None,
+            };
+            kept.taken_back(&bdir, act, BUDGET, restored)?;
+        }
+        if let Some(kept) = ceiling {
+            let restored = match (&me, old_ceiling) {
+                (Some(me), Some(Some(prev))) => Some(me.set_ceiling(&prev).map_err(|e| e.to_string())?.id),
+                (Some(me), Some(None)) => Some(me.lift_ceiling().map_err(|e| e.to_string())?.id),
+                _ => None,
+            };
+            kept.taken_back(&bdir, act, CEILING, restored)?;
+        }
         Ok(())
     }
 }

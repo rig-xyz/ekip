@@ -8,7 +8,7 @@ struct Swarm {
 }
 
 /// Keys of these swarms never go to the user's own state folder.
-fn scratch_state() {
+pub(super) fn scratch_state() {
     kernel::store::set_state_root(&std::env::temp_dir().join(format!("ekip-undo-state-{}", std::process::id())));
 }
 
@@ -119,11 +119,10 @@ fn undo_brings_back_no_ceiling() {
     assert_eq!(s.now(), (None, Some(5)));
 }
 
-/// 0.2.2's format has no record for it. The undo says so, where it used to say it was done.
-#[test]
-fn in_an_older_swarm_the_undo_says_the_ceiling_stays() {
+/// A swarm of an older format, whose log has no record for "no ceiling".
+fn older(name: &str) -> (Swarm, PathBuf) {
     use kernel::event::{At, Draft};
-    let folder = std::env::temp_dir().join(format!("ekip-undo-old-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
+    let folder = std::env::temp_dir().join(format!("ekip-undo-{name}-{}-{}", std::process::id(), kernel::kernel::wall_clock()));
     let founder = kernel::Identity::generate();
     let body = kernel::Body::Text(r#"{"op":"root","format":3}"#.into());
     let root = kernel::Event::sign(&founder, Draft { at: At(1, 0), via: None, space: kernel::KERNEL_SPACE.into(), prev: None, refs: vec![], tags: vec![], weight: None, verdict: None, body });
@@ -132,10 +131,29 @@ fn in_an_older_swarm_the_undo_says_the_ceiling_stays() {
     store.create(&root.id).unwrap();
     store.append(&founder.id(), &[serde_json::to_string(&kernel::Line { event: root, stamp: None }).unwrap()]).unwrap();
     store.save_key("ada", &founder).unwrap();
-    let mut s = Swarm { applier: ConfigApplier::new(&folder, Some("ada".into())), folder };
-    s.applier.apply(&Swarm::act('a'), KIND, br#"{"op":"set_ceiling","usd_per_day":5.0}"#, &[]).unwrap();
-    let said = s.applier.revert(&Swarm::act('a'), KIND, None).unwrap_err();
-    assert!(said.contains("the ceiling stays"), "{said}");
-    assert_eq!(s.now(), (None, Some(5)));
-    let _ = std::fs::remove_dir_all(&store.state);
+    (Swarm { applier: ConfigApplier::new(&folder, Some("ada".into())), folder }, store.state.clone())
+}
+
+/// 0.2.2's format has no record for it. The undo says so, where it used to say it was done, and
+/// what else the batch changed stays as it is: an undo is done whole or not at all.
+#[test]
+fn in_an_older_swarm_the_undo_of_a_first_ceiling_fails_and_changes_nothing() {
+    let (mut s, state) = older("old");
+    Kernel::open(&s.folder).unwrap().session_as("ada").unwrap().set_budget(100).unwrap();
+    let batch = br#"{"op":"batch","changes":[{"op":"set_budget","tokens_per_day":200},{"op":"set_ceiling","usd_per_day":5.0},{"op":"set_limits","max_agents":7}]}"#;
+    s.applier.apply(&Swarm::act('a'), KIND, batch, &[]).unwrap();
+    let limits = |s: &Swarm| kernel::node::read_limits(&Kernel::open(&s.folder).unwrap().store).unwrap();
+    let changed = limits(&s);
+    for _ in 0..2 {
+        let said = s.applier.revert(&Swarm::act('a'), KIND, None).unwrap_err();
+        assert!(said.contains("the ceiling stays"), "{said}");
+        assert_eq!(s.now(), (Some(200), Some(5)), "a failed undo changed part of the batch");
+        assert!(limits(&s) == changed, "a failed undo changed the limits");
+    }
+    // a newer ceiling stays in any case, so nothing stands in the way of the rest
+    s.person(300, 9);
+    s.undo('a');
+    assert_eq!(s.now(), (Some(300), Some(9)));
+    assert!(limits(&s) != changed);
+    let _ = std::fs::remove_dir_all(&state);
 }
