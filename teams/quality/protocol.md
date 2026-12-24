@@ -26,5 +26,7 @@ stage test means passing coverage. For stage claim commit only the reproducer, r
 failing assertion and passing control. For stage repair use a new ID and branch based on the red
 commit. Set parent to the original change EVENT ID, test_commit to the unchanged red SHA and
 fix_commit to the new HEAD. Copy test_path and command verbatim. Always include the original base. Each new commit needs a new review.
+A confirmed defect stays open under its EVENT ID until a repair of it is confirmed or its files
+change on main. Using its ID again does not close it.
 Update map with stable invariant IDs and actual run evidence per survey. A sampled check is never
 a proof. Keep unknowns explicit. No automated approval.

@@ -262,13 +262,17 @@ def collect(events, repo, grid):
     if "lead" not in ctx:
         raise SystemExit("the team's lead is not in the log")
     ctx.update(active=set(running.values()), closed=closed, unreadable=unreadable[-3:])
-    return areas, cells, list(changes.values()), ctx
+    # the newest change of each id, and every defect that was confirmed: its author cannot take one
+    # away by using its id again. Each waits for its own repair
+    for c in by_event.values():
+        c["kept"] = changes[c["id"]] is not c and c["stage"] == "claim" and (c.get("review") or {}).get("verdict") == "reproduced"
+    return areas, cells, [c for c in by_event.values() if c["kept"] or changes[c["id"]] is c], ctx
 
 
 def outcome(c, heads, original, ctx):
     """Where one proposed change stands."""
     v = c.get("review")
-    if heads.get(c["branch"]) != c["revision"]:
+    if heads.get(c["branch"]) != c["revision"] and not c["kept"]:
         return "stale"
     if c["stage"] == "repair":
         # a repair rests on a defect somebody else reproduced, with the same test, on the same base

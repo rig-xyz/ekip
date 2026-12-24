@@ -59,6 +59,34 @@ class SameAsThePlaybook(test_playbook.Playbook):
         self.assertEqual(self.options()[0]["options"], [])
         self.assertEqual([o["why"] for o in self.options(team.STARTED_MS + 5000)[0]["options"]], ["fix"])
 
+    def test_a_confirmed_defect_survives_its_id_used_again(self):
+        self.change()
+        self.check()
+        fix = self.options()[0]["options"]
+        self.assertEqual([(o["why"], o["commit"]) for o in fix], [("fix", self.red)])
+        body = json.loads(next(e["body"] for e in self.rows if e["in"] == "changes"))
+        # as coverage on a branch of its own, and as another claim on the branch of the first
+        for branch, stage in (("qf/green", "test"), ("qf/red", "claim")):
+            with self.subTest(stage):
+                rows = list(self.rows)
+                self.git("branch", "-f", branch, self.green)
+                again = dict(body, stage=stage, branch=branch, revision=self.green, test_commit=self.green)
+                self.emit("changes", "again", "author", **again)
+                self.assertEqual([(o["why"], o["commit"]) for o in self.options()[0]["options"]], [("review", self.green), ("fix", self.red)])
+                self.rows[:] = rows
+                self.git("branch", "-f", "qf/red", self.red)
+
+    def test_a_kept_defect_is_closed_by_its_own_repair(self):
+        self.change()
+        self.check()
+        body = json.loads(next(e["body"] for e in self.rows if e["in"] == "changes"))
+        self.emit("changes", "again", "author", **dict(body, stage="test", revision=self.green, test_commit=self.green, branch="qf/green"))
+        self.change(True)
+        self.check(True)
+        board = self.options()[0]
+        self.assertEqual({c["event"]: c["decision"] for c in board["changes"]}["green"], "repaired")
+        self.assertEqual([(o["why"], o["event"]) for o in board["options"]], [("review", "again")])
+
     def test_what_a_stopped_team_had_confirmed_still_stands(self):
         self.change()
         self.check()
