@@ -285,7 +285,7 @@ fn prefix(manifest: &mut Manifest, team: &str, own: &[String], page: bool) -> Re
         place(&mut w.space);
         if !w.space.starts_with(&named("")) {
             // stopping the team stops the watches that write into its spaces
-            return Err(bad(format!("the team \"{team}\" watches \"{}\" into \"{}\": a team's watch writes into a space of its own", w.folder, w.space)));
+            return Err(bad(format!("the team \"{team}\" watches \"{}\" into \"{}\": a team's watch writes into a space of its own", w.what(), w.space)));
         }
     }
     for a in &mut manifest.agents {

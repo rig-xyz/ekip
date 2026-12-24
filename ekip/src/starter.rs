@@ -98,9 +98,20 @@ pub struct ItemSpec {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchSpec {
-    /// Relative path inside the project folder (e.g. `"."` or `"src"`).
-    pub folder: String,
+    /// Relative path inside the project folder (e.g. `"."` or `"src"`). This, or a script.
+    pub folder: Option<String>,
+    /// A script of this folder, run every `every_ms` in the project folder, unsealed, with the id
+    /// of `space` as its one argument. What it prints is posted there, tagged `cmd`, when it changed.
+    pub script: Option<ScriptSpec>,
+    pub every_ms: Option<u64>,
     pub space: String,
+}
+
+impl WatchSpec {
+    /// The folder or the script, as a person reads it.
+    pub fn what(&self) -> &str {
+        self.folder.as_deref().or(self.script.as_ref().map(|s| s.item_file.as_str())).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -438,27 +449,35 @@ impl LoadedStarter {
         let mut seen_watches = HashSet::new();
         for w in &manifest.watches {
             if !known_spaces.contains(&w.space) {
-                return Err(bad(format!("starter watch \"{}\" targets unknown space \"{}\"", w.folder, w.space)));
+                return Err(bad(format!("starter watch \"{}\" targets unknown space \"{}\"", w.what(), w.space)));
             }
-            let wp = Path::new(&w.folder);
+            let folder = match (&w.folder, &w.script) {
+                (Some(folder), None) if w.every_ms.is_none() => folder,
+                (None, Some(sc)) if !item_contents.contains_key(&sc.item_file) => {
+                    return Err(bad(format!("starter watch runs the script \"{}\", which is not in `items`", sc.item_file)));
+                }
+                (None, Some(_)) if w.every_ms.is_none_or(|ms| ms >= kernel::watch::CMD_EVERY_MIN_MS) => continue,
+                _ => return Err(bad("a starter watch has a `folder`, or a `script` with, if you want, an `every_ms` of 1000 or more")),
+            };
+            let wp = Path::new(folder);
             if wp.is_absolute() {
-                return Err(bad(format!("starter watch folder \"{}\" must be relative to the project folder", w.folder)));
+                return Err(bad(format!("starter watch folder \"{folder}\" must be relative to the project folder")));
             }
             let joined = canon_project.join(wp);
-            let canon = std::fs::canonicalize(&joined).map_err(|e| bad(format!("starter watch \"{}\": {e}", w.folder)))?;
+            let canon = std::fs::canonicalize(&joined).map_err(|e| bad(format!("starter watch \"{folder}\": {e}")))?;
             if !canon.starts_with(&canon_project) {
-                return Err(bad(format!("starter watch folder \"{}\" escapes the project folder", w.folder)));
+                return Err(bad(format!("starter watch folder \"{folder}\" escapes the project folder")));
             }
             if !canon.is_dir() {
-                return Err(bad(format!("starter watch \"{}\" is not a folder", w.folder)));
+                return Err(bad(format!("starter watch \"{folder}\" is not a folder")));
             }
             let own_dir = canon_project.join(format!(".{NAME}"));
             let git_dir = canon_project.join(".git");
             if canon.starts_with(&own_dir) || canon.starts_with(&git_dir) {
-                return Err(bad(format!("starter watch \"{}\" cannot watch .{NAME} or .git", w.folder)));
+                return Err(bad(format!("starter watch \"{folder}\" cannot watch .{NAME} or .git")));
             }
             if !seen_watches.insert((canon.clone(), w.space.clone())) {
-                return Err(bad(format!("starter watch \"{}\" into \"{}\" is listed twice", w.folder, w.space)));
+                return Err(bad(format!("starter watch \"{folder}\" into \"{}\" is listed twice", w.space)));
             }
             watch_folders.push((canon, w.space.clone()));
         }
@@ -576,6 +595,7 @@ impl LoadedStarter {
 
     /// Pre-check every standing agent's body/interpreter availability before mutating the swarm.
     pub fn check_bodies_and_interpreters(&self, bodies: &[String], interpreters: &[String]) -> Result<()> {
+        self.check_watch_interpreters(|name| interpreters.iter().any(|i| i == name))?;
         for a in &self.manifest.agents {
             if let Some(sc) = &a.script {
                 if !interpreters.iter().any(|i| i == &sc.interpreter) {
@@ -595,6 +615,13 @@ impl LoadedStarter {
             }
         }
         Ok(())
+    }
+
+    fn check_watch_interpreters(&self, there: impl Fn(&str) -> bool) -> Result<()> {
+        match self.manifest.watches.iter().filter_map(|w| w.script.as_ref()).find(|sc| !there(&sc.interpreter)) {
+            Some(sc) => Err(bad(format!("the watched script \"{}\" runs on \"{}\", an interpreter this node does not have: `{NAME} interpreter {} /full/path/to/it` declares it", sc.item_file, sc.interpreter, sc.interpreter))),
+            None => Ok(()),
+        }
     }
 
     /// Pre-check every standing agent's expanded seed size before writing anything to the log.
@@ -872,6 +899,7 @@ impl LoadedStarter {
 
         // Folder watches (additive, idempotent). Last: they go to a file and not to the log, and a
         // refusal above must leave none behind.
+        self.check_watch_interpreters(|name| available_interpreters.contains_key(name))?;
         let current_watches = kernel::watch::watches(&k.store.state)?;
         for (folder, sp_name) in &self.watch_folders {
             let sid = space_ids.get(sp_name).ok_or_else(|| bad(format!("space \"{sp_name}\" not found for starter watch")))?;
@@ -881,6 +909,26 @@ impl LoadedStarter {
             }
             kernel::watch::add(k, person, folder, sid)?;
             report.watches_added.push(format!("{} -> #{sp_name}", folder.display()));
+        }
+        // Command watches. The script is kept in the node's state folder, under the space's id: the
+        // folder it came from may go, and a newer version of it takes the place of the one before
+        let project = std::fs::canonicalize(k.store.dir.parent().unwrap_or(&k.store.dir))?;
+        for w in &self.manifest.watches {
+            let Some(sc) = &w.script else { continue };
+            let sid = space_ids.get(&w.space).ok_or_else(|| bad(format!("space \"{}\" not found for starter watch", w.space)))?;
+            let dir = k.store.state.join("watch-scripts").join(sid);
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join(sc.item_file.replace('/', "-"));
+            std::fs::write(&file, &self.item_contents[&sc.item_file])?;
+            let mut command = available_interpreters[&sc.interpreter].command();
+            command.extend([file.display().to_string(), sid.clone()]);
+            let said = format!("{} -> #{}", sc.item_file, w.space);
+            if kernel::watch::cmd_watches(&k.store.state)?.iter().any(|c| c.command == command && &c.space == sid) {
+                report.watches_kept.push(said);
+                continue;
+            }
+            kernel::watch::add_cmd(k, person, command, &project, sid, w.every_ms.unwrap_or(kernel::watch::CMD_EVERY_DEFAULT_MS), kernel::watch::CMD_TIMEOUT_DEFAULT_MS)?;
+            report.watches_added.push(said);
         }
         Ok(())
     }

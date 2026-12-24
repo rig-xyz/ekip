@@ -1019,6 +1019,17 @@ impl Interpreter {
         }
         Ok(Interpreter { path, read })
     }
+
+    /// The words that start it, before the script. A Python runs isolated (`-I`): the files in the
+    /// script's folder, the user's site packages and the PYTHON variables cannot stand in for the
+    /// standard library.
+    pub fn command(&self) -> Vec<String> {
+        let mut argv = vec![self.path.display().to_string()];
+        if crate::node::is_python(&self.path) {
+            argv.push("-I".to_string());
+        }
+        argv
+    }
 }
 
 /// Step 6d: the interpreters declared on this node, in `interpreters.json` in its state folder,

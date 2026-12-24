@@ -542,3 +542,47 @@ fn a_model_the_harness_refuses_falls_back_with_the_same_notice() {
     assert!(!ok && said.contains("no body is ready") && said.contains("ekip body codex --check"), "{said}");
     assert_eq!(records, b.records());
 }
+
+/// A team's script runs on a schedule in the project's folder, posts in the team's own space, and
+/// is gone with the team. It runs on an interpreter this node has, and is a file of the folder.
+#[test]
+fn a_team_watches_a_command_and_stop_takes_it_out() {
+    let b = Bench::crew("command", &[]);
+    let script = "import pathlib, sys\nprint(pathlib.Path('src/lib.rs').read_text().strip(), len(sys.argv[1]))\n";
+    let watching = |interpreter: &str, file: &str, space: &str| {
+        json!({
+            "spaces": [{ "name": "yard" }],
+            "items": [{ "space": "yard", "file": "look.py" }],
+            "watches": [{ "script": { "item_file": file, "interpreter": interpreter }, "every_ms": 1000, "space": space }],
+            "agents": [{ "name": "worker", "body": "claude", "seed_json": { "do": "helper", "space": "{space_id:yard}" }, "wakes_on": { "space": "yard", "tags": ["cmd"] }, "read": ["yard"], "write": ["yard"] }]
+        })
+    };
+    let records = b.records();
+    for (manifest, why) in [(watching("perl", "look.py", "yard"), "ekip interpreter perl"), (watching("python", "/bin/ls", "yard"), "not in `items`"), (watching("python", "look.py", "work"), "a space of its own")] {
+        let (ok, said) = b.run(&["team", "add", &b.folder("look", &manifest, &[("look.py", script)])]);
+        assert!(!ok && said.contains(why), "{said}");
+    }
+    assert_eq!(records, b.records());
+    let watches = || kernel::watch::cmd_watches(&b.k().store.state).unwrap();
+    assert!(watches().is_empty());
+
+    let _node = b.serve();
+    let folder = b.folder("look", &watching("python", "look.py", "yard"), &[("look.py", script)]);
+    b.ok(&["team", "add", &folder]);
+    // the folder may go: the node keeps the script
+    std::fs::remove_dir_all(&folder).unwrap();
+    until("the script is heard, and wakes who waits for it", || b.wakes("look.worker") == 1);
+    write(&b.dir.join("src/lib.rs"), "// changed\n");
+    until("what it prints changed", || b.events("look.yard", &["cmd"]).len() == 2);
+    let last: Value = serde_json::from_str(&text(&b.events("look.yard", &["cmd"])[1])).unwrap();
+    assert_eq!(last["output"], "// changed 64\n");
+    b.ok(&["team", "stop", "look"]);
+    assert!(watches().is_empty());
+    write(&b.dir.join("src/lib.rs"), "// after the stop\n");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(b.events("look.yard", &["cmd"]).len(), 2);
+
+    b.ok(&["team", "add", &b.folder("look", &watching("python", "look.py", "yard"), &[("look.py", script)])]);
+    until("it is back", || b.events("look.yard", &["cmd"]).len() == 3);
+    assert_eq!(watches().len(), 1);
+}

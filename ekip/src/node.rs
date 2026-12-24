@@ -979,12 +979,7 @@ impl Node {
         let Some(interpreter) = declared.get(&agent.body) else { return Err(format!("no interpreter named \"{}\" is declared on this node", agent.body)) };
         let mut read = interpreter.read.clone();
         read.push(interpreter.path.clone());
-        // a Python runs isolated (`-I`): the files in the script's folder, the user's site
-        // packages and the PYTHON variables cannot stand in for the standard library
-        let mut argv = vec![interpreter.path.display().to_string()];
-        if is_python(&interpreter.path) {
-            argv.push("-I".to_string());
-        }
+        let mut argv = interpreter.command();
         argv.push("script".to_string());
         Ok(Spec { read, caps: body::Limits { ms: Some(SCRIPT_MS), ..body::Limits::default() }, habitat: Some(Profile::Sealed), ..Spec::command(argv, BTreeMap::new()) })
     }
@@ -2656,7 +2651,7 @@ mod prices_tests {
 /// Step 6d: is this interpreter a Python 3, by its file's name: `python`, `python3`, `python3.12`,
 /// a free-threaded `python3.13t`, each maybe with `.exe`. Not `python2.7`, which has no `-I`, and
 /// not a wrapper such as `python-wrapper.sh`, which may not hand `-I` on.
-fn is_python(path: &Path) -> bool {
+pub(crate) fn is_python(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let name = name.to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
