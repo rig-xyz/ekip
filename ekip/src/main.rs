@@ -288,7 +288,7 @@ enum Command {
         #[arg(long = "as")]
         who: Option<String>,
     },
-    /// Step 5: sign off one artifact, as a person who holds root: an event in a space, or an agent's record (by its id). From here on it reads as admitted and clean, and reading it taints nobody. A tainted agent record so admitted lets that agent start clean. Also approves a grant a tainted session wrote (`holds` lists them): you give the same.
+    /// Step 5: sign off one artifact, as a person who holds root: an event in a space, or an agent's record (by its id). From here on it reads as admitted and clean, and reading it taints nobody. A tainted agent record so admitted lets that agent start clean.
     Admit {
         id: String,
         /// The event has tags besides mentions, and you read them: an admit clears them too
@@ -2972,7 +2972,7 @@ fn run(cli: &Cli) -> Result<()> {
                 return Err(Error::Bad("--scripts is for a spawn grant, --cap for a space grant".into()));
             }
             let granted = match what {
-                What::Space => session.grant_spaces(&to, *cap)?,
+                What::Space => session.grant_spaces_passable(&to, *cap, *pass)?,
                 What::Spawn => session.give_with(&to, &Give { what, space: None, pass: *pass, bodies: (!bodies.is_empty()).then(|| bodies.clone()), scripts: *scripts })?,
                 _ if !bodies.is_empty() => return Err(Error::Bad("only a spawn grant names bodies".into())),
                 _ => session.grant(&to, what, on.as_deref(), *pass)?,
@@ -3295,14 +3295,12 @@ fn run(cli: &Cli) -> Result<()> {
                     println!("{id} not an action, never released: {}", prompt::for_terminal(&why));
                 }
             }
-            for g in k.waiting_grants(now_ms())? {
+            for g in k.waiting_grants()? {
                 if *json {
-                    println!("{}", terminal_json(&json!({ "waiting_grant": g }).to_string()));
+                    println!("{}", terminal_json(&json!({ "waiting_grant": g, "command": g.command() }).to_string()));
                 } else {
-                    let on = g.space.as_deref().map(|s| format!(" on {s}")).unwrap_or_default();
-                    let bodies = g.bodies.as_ref().map(|b| format!(", bodies {}", b.join(", "))).unwrap_or_default();
-                    let extra = [(g.pass, ", may pass it on"), (g.scripts, ", scripts")].iter().filter(|x| x.0).map(|x| x.1).collect::<String>();
-                    println!("{} grant Approval Waiting, tainted by {}: {}{on} to {}{bodies}{extra} (`{NAME} admit {} --as <you>`)", g.id, &g.by[..12], g.what.as_str(), g.to, g.id);
+                    let limit = if g.sealed_only && matches!(g.what, What::Spawn | What::Root) { ". Its giver is sealed, so it was limited to sealed agents: given by you it is not" } else { "" };
+                    println!("{} grant gives nothing, tainted by {}: to give it yourself, `{}`{limit}", g.id, &g.by[..12], g.command());
                 }
             }
             for card in k.cards(now_ms())? {

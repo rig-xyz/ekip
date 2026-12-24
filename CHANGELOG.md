@@ -24,7 +24,7 @@ Format: 4 (opens 2, 3, 4).
 ### Security
 
 - A record that makes a script agent, written into the log around ekip, is refused unless it shows that its writer could read the script. For swarms started with this version.
-- A permission an agent passes on after reading outside content now gives nothing until you approve it: `ekip holds` lists it, `ekip admit <id>` gives it, and it lapses after 48 hours. An agent spawned in such a session still gets its permissions, and starts tainted as before. Grants already passed on this way in an existing swarm wait too.
+- A permission an agent passes on after reading outside content now gives nothing. `ekip holds` lists it with the `ekip grant` command to run if you want it given: your own grant is what counts. An agent spawned in such a session still gets its permissions, and starts tainted as before. This holds for permissions already passed on this way in an existing swarm too.
 
 ### Fixed
 
@@ -32,6 +32,7 @@ Format: 4 (opens 2, 3, 4).
 - `ekip undo` of an older change to the budget or the dollar ceiling leaves a newer one in place. It used to put the old value back over it. (A change made by an older build is still undone the old way.)
 - The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was.
 - An agent whose wakes keep failing before the model does anything (its harness is signed out, its model name is wrong) stops after 13 in a row, about 24 minutes, and waits for you. The cockpit says so, and `ekip schedules` and `inspect` show `needs_review`. Wake it with `ekip wake` once the cause is put right. A rate limit's own retry time is still waited out. This closes the first known issue of 0.2.2.
+- `ekip grant space --pass` lets the receiver pass the right on. It used to drop `--pass` without a word.
 - An agent that waits for you after its model refused is no longer opened again by a message it was already shown.
 - The quality playbook keeps offering a confirmed defect until it is fixed or refuted. A later run of the same path that said "holds" used to drop it, and so did a second confirmed defect in the same cell: now each is offered in turn.
 

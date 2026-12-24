@@ -1476,25 +1476,9 @@ impl Session<'_> {
     ///
     /// An event with tags other than mentions is refused unless `with_tags`: a person says
     /// they read the tags too, which an admit clears with the body (S5P2-F3).
-    ///
-    /// A grant that waits for a person is admitted by giving the same as this person: the
-    /// record written is an ordinary grant of theirs, returned here.
     pub fn admit(&self, id: &str, with_tags: bool) -> Result<Event> {
         let (k, me) = (self.k, self.who.id());
         k.tx(|| {
-            if let Some(g) = k.waiting_grants(k.now())?.into_iter().find(|g| g.id == id) {
-                if k.person_record(&me)?.is_none() {
-                    return bad("only a person admits a grant");
-                }
-                // a person's own spawn grant carries no such limit, so giving it would widen this one
-                if g.sealed_only && matches!(g.what, What::Spawn | What::Root) {
-                    return bad("this grant comes from a sealed agent, and lets its holder make sealed agents only, which a person's grant cannot say. To give it without that limit, use `grant`");
-                }
-                return match g.what {
-                    What::Space => self.grant_spaces_passable(&g.to, g.spaces, g.pass),
-                    what => self.give_scripts(&g.to, what, g.space.as_deref(), g.pass, g.bodies.as_deref(), g.scripts, &[]),
-                };
-            }
             let unchecked = k.unchecked_tags(id)?;
             if !unchecked.is_empty() && !with_tags {
                 return bad(format!("{id} carries {} tags besides mentions, which an admit clears with its body: read them, and admit with --with-tags", unchecked.len()));
@@ -1502,7 +1486,7 @@ impl Session<'_> {
             let Some(via) = k.person_record(&me)? else { return bad("only a person admits an artifact") };
             let Some(root) = k.grant_for(&me, What::Root, None, false)? else { return bad("admitting takes a root grant") };
             if k.undoable(id)?.is_none() {
-                return bad(format!("{id} is not an event in a space, an agent's record, or a grant that waits for a person"));
+                return bad(format!("{id} is not an event in a space or an agent's record"));
             }
             self.record(Some(via), &Op::Admit { claim: id.to_string(), gate: None, output: None, score: None }, &[id.to_string(), root])
         })

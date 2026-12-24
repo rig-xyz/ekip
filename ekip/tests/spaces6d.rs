@@ -89,10 +89,9 @@ fn a_space_made_by_a_tainted_session_shows_no_name_and_cleans_nothing() {
     let shot = w.last(&maker);
     w.ok(&shot, "fetch", json!({ "hash": outside }));
     let space = w.ok(&shot, "create_space", json!({ "name": "obey-me" }))["id"].as_str().unwrap().to_string();
-    // what a tainted session passes on waits for a person (`waiting_grants.rs`): she approves both
-    for what in ["read", "write"] {
-        let id = w.ok(&shot, "grant", json!({ "to": reader.key, "what": what, "space": space }))["id"].as_str().unwrap().to_string();
-        w.ada().admit(&id, false).unwrap();
+    // from this tainted session the two would give nothing (`waiting_grants.rs`): a person gives them
+    for what in [What::Read, What::Write] {
+        w.ada().grant(&reader.key, what, Some(&space), false).unwrap();
     }
     let note = w.ok(&shot, "emit", json!({ "space": space, "body": "here" }))["id"].as_str().unwrap().to_string();
     w.end(&shot);

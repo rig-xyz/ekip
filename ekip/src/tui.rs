@@ -4195,11 +4195,11 @@ impl NodeNote {
                 said: format!("is stuck on the gate {}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it", &gate[..gate.len().min(8)]),
                 quoted: None,
             },
-            Note::GrantWaits { agent, grant } => NodeNote {
+            Note::GrantWaits { agent, .. } => NodeNote {
                 alert: true,
                 notify: true,
                 agent: Some(agent.clone()),
-                said: format!("passed a permission on after reading outside content: it gives nothing until you approve it. `ekip holds` shows it, `ekip admit {grant}` gives it"),
+                said: "passed a permission on after reading outside content: it gives nothing until you give it yourself. `ekip holds` shows it, and the command".into(),
                 quoted: None,
             },
             Note::GaveUp { agent, tries } => NodeNote {

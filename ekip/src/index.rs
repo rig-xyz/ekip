@@ -25,7 +25,7 @@ pub(crate) const SCHEMA: i64 = 21;
 /// key, before or after it was named a person's: the rule is asked of the index as it
 /// stands, so it holds whichever record's clock came first.
 ///
-/// Nor does a grant that waits for a person (`waits`): it is a valid record too.
+/// Nor does a grant a tainted session wrote (`waits`): it is a valid record too.
 pub(crate) const HOLDS: &str = "NOT waits AND holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id
     WHERE a.key NOT IN (SELECT key FROM persons)
       AND EXISTS (SELECT 1 FROM proofs p WHERE p.agent = a.id AND p.by = a.key)
@@ -176,7 +176,7 @@ pub(crate) struct Held {
     pub spaces: Option<u64>,
 }
 
-/// A grant a tainted session wrote, which counts for nothing until a person gives the same.
+/// A grant a tainted session wrote. It counts for nothing: a person who wants it gives the same.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct WaitingGrant {
     pub id: String,
@@ -189,6 +189,26 @@ pub struct WaitingGrant {
     pub scripts: bool,
     pub spaces: Option<u64>,
     pub sealed_only: bool,
+}
+
+impl WaitingGrant {
+    /// What a person runs to give the same. Every word is an id, a number or a body's name.
+    pub fn command(&self) -> String {
+        let mut line = format!("{} grant {} --to {}", crate::NAME, self.what.as_str(), self.to);
+        if let Some(space) = &self.space {
+            line += &format!(" --in {space}");
+        }
+        for body in self.bodies.iter().flatten() {
+            line += &format!(" --body {body}");
+        }
+        if let Some(cap) = self.spaces {
+            line += &format!(" --cap {cap}");
+        }
+        for (_, flag) in [(self.scripts, " --scripts"), (self.pass, " --pass")].iter().filter(|f| f.0) {
+            line += flag;
+        }
+        line + " --as <you>"
+    }
 }
 
 /// Does a spawn grant limited to `have` cover `want`? No limit covers everything; a limit
@@ -446,18 +466,18 @@ impl Kernel {
             .optional()?)
     }
 
-    /// The grants that wait for a person at `now`, oldest first: written by a tainted session,
-    /// not given by a person since, and no older than a held action may be (`holds::EXPIRY_MS`).
-    pub fn waiting_grants(&self, now: u64) -> Result<Vec<WaitingGrant>> {
+    /// The grants that wait for a person, oldest first: written by a tainted session, and not
+    /// given by a person in the same terms. One to an agent that was undone waits for nothing.
+    pub fn waiting_grants(&self) -> Result<Vec<WaitingGrant>> {
         self.tx(|| {
             let mut q = self.conn.prepare_cached(
-                "SELECT g.id, g.giver, g.holder, g.what, g.space, g.pass, g.bodies, g.scripts, g.spaces, g.sealed_only FROM grants g JOIN events e ON e.id = g.id
-                  WHERE g.waits AND e.ms > ?1
+                "SELECT id, giver, holder, what, space, pass, bodies, scripts, spaces, sealed_only FROM grants g
+                  WHERE waits AND holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id)
                     AND NOT EXISTS (SELECT 1 FROM grants p WHERE p.giver IN (SELECT key FROM persons) AND p.holder = g.holder AND p.what = g.what AND p.space IS g.space
                                        AND p.pass >= g.pass AND p.bodies IS g.bodies AND p.scripts = g.scripts AND p.spaces IS g.spaces)
-                  ORDER BY g.seq",
+                  ORDER BY seq",
             )?;
-            let rows = q.query_map([now.saturating_sub(crate::holds::EXPIRY_MS).min(i64::MAX as u64) as i64], |r| {
+            let rows = q.query_map([], |r| {
                 let bodies: Option<String> = r.get(6)?;
                 Ok(WaitingGrant { id: r.get(0)?, by: r.get(1)?, to: r.get(2)?, what: What::parse(&r.get::<_, String>(3)?), space: r.get(4)?, pass: r.get(5)?, bodies: bodies.and_then(|b| serde_json::from_str(&b).ok()), scripts: r.get(7)?, spaces: r.get::<_, Option<i64>>(8)?.map(|n| n as u64), sealed_only: r.get(9)? })
             })?;
@@ -1194,15 +1214,15 @@ impl Kernel {
         Ok(root)
     }
 
-    /// Does a grant with this stamp wait for a person? One a tainted session wrote does: it may
-    /// have been asked for by what the session read. It counts for nothing (`HOLDS`) until a
-    /// person gives the same (`Session::admit`). Asked where the record is placed, live and in a
-    /// rebuild alike, from the stamp and what came before it.
+    /// Is this grant one that counts for nothing (`HOLDS`), because a tainted session wrote it? It
+    /// may have been asked for by what the session read. A person who wants it gives the same.
+    /// Asked where the record is placed, live and in a rebuild alike, from the stamp and what came
+    /// before it.
     ///
-    /// Not: a person's; one an agent gives itself (its journal, a space it made), which moves
-    /// nothing to anyone; and one to an agent the giver itself spawned while tainted. That is
-    /// what a spawn hands its child, and the child starts every session tainted, so what it
-    /// passes on to others waits in turn.
+    /// Two are left out, or a tainted session could no longer delegate: a grant an agent gives
+    /// itself (its journal, a space it made), and one to an agent the giver itself spawned while
+    /// tainted. That is what a spawn hands its child, and the child starts every session tainted,
+    /// so what it passes on to others waits in turn.
     fn grant_waits(&self, e: &Event, to: &str, origin: Origin, tainted: bool) -> Result<bool> {
         if !(tainted || origin == Origin::Outside) || to == e.by || self.person_record(&e.by)?.is_some() {
             return Ok(false);

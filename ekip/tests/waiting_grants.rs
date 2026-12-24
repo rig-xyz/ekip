@@ -1,5 +1,5 @@
-//! A grant written by a tainted session counts for nothing until a person gives the same: live,
-//! after a rebuild, and for a line written around the kernel.
+//! A grant written by a tainted session counts for nothing, live, after a rebuild, and for a line
+//! written around the kernel. A person who wants it gives the same, by the command they are shown.
 
 mod common;
 #[path = "common/world.rs"]
@@ -10,6 +10,17 @@ use kernel::agent::{Agent, Give};
 use kernel::{Error, Identity, Op, Refusal, What, KERNEL_SPACE};
 use serde_json::json;
 use world::*;
+
+/// Run a command as the person would type it.
+fn person_types(w: &World, line: &str) {
+    let words: Vec<&str> = line.split(' ').skip(1).map(|word| if word == "<you>" { "ada" } else { word }).collect();
+    let out = ekip(w, &words);
+    assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn ekip(w: &World, words: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_ekip")).args(words).current_dir(&w.dir).env("EKIP_STATE", kernel::store::state_root().unwrap()).output().unwrap()
+}
 
 /// A lead that may pass the board on and spawn, and a helper that holds nothing.
 fn lead_and_helper(w: &World) -> (Agent, Agent) {
@@ -53,7 +64,8 @@ fn a_grant_from_a_tainted_session_waits_for_a_person() {
     let asked = w.ok(&shot, "grant", json!({ "to": helper.key, "what": "write", "space": board }));
     let id = asked["id"].as_str().unwrap().to_string();
     assert!(!writes(&w, "helper"), "a tainted session's grant took effect with no person");
-    assert!(asked["waiting"].as_str().unwrap().contains(&id), "{asked}");
+    let command = format!("ekip grant write --to {} --in {board} --as <you>", helper.key);
+    assert!(asked["waiting"].as_str().unwrap().contains(&command), "{asked}");
     same_after_a_rebuild(&w);
     assert!(!writes(&w, "helper"), "it took effect after a rebuild");
     // where a person looks
@@ -61,28 +73,66 @@ fn a_grant_from_a_tainted_session_waits_for_a_person() {
     assert!(w.node.notes.iter().any(|n| matches!(n, kernel::node::Note::GrantWaits { grant, .. } if *grant == id)));
     let pulse = kernel::views::pulse(&w.node.k, 10).unwrap();
     assert!(pulse["eye"].as_array().unwrap().iter().any(|e| e["grant"] == json!(id)), "{}", pulse["eye"]);
-    // only a person's word gives it
-    assert!(w.as_agent("lead").admit(&id, false).is_err());
+    let held = String::from_utf8(ekip(&w, &["holds"]).stdout).unwrap();
+    assert!(held.contains(&id) && held.contains(&command), "{held}");
+    // it does not go away by itself, and nothing but a person's own grant makes it count
+    w.advance(kernel::holds::EXPIRY_MS + 1);
+    assert_eq!(w.node.k.waiting_grants().unwrap().len(), 1);
+    assert!(w.ada().admit(&id, false).is_err());
     assert!(!writes(&w, "helper"));
-    w.ada().admit(&id, false).unwrap();
+    person_types(&w, &command);
     assert!(writes(&w, "helper"));
-    assert!(w.node.k.waiting_grants(w.now()).unwrap().is_empty(), "answered");
+    assert!(w.node.k.waiting_grants().unwrap().is_empty(), "given");
     same_after_a_rebuild(&w);
     assert!(writes(&w, "helper"));
 }
 
+/// Whatever the terms, the command shown gives the same: nothing is left waiting, and what the
+/// person gave says what the tainted session's grant said.
 #[test]
-fn an_unanswered_grant_lapses() {
-    let w = world("waiting-lapse");
+fn the_command_a_person_is_shown_gives_the_same_terms() {
+    let w = world("waiting-terms");
+    let (lead, helper) = lead_and_helper(&w);
+    w.ada().give_with(&lead.key, &Give { what: What::Spawn, space: None, pass: true, bodies: None, scripts: true }).unwrap();
+    let spaces = w.ada().grant_spaces_passable(&lead.key, None, true).unwrap().id;
+    let session = w.as_agent("lead");
+    session.taint();
+    let bodies = Some(vec!["stand-in".to_string(), "other".to_string()]);
+    let terms = |e: &kernel::Event| match &e.body {
+        kernel::Body::Text(t) => serde_json::from_str::<serde_json::Value>(t).unwrap(),
+        _ => panic!(),
+    };
+    let capped = serde_json::to_string(&Op::Grant { to: helper.key.clone(), what: What::Space, space: None, pass: false, bodies: None, scripts: None, spaces: Some(3) }).unwrap();
+    let asked = [
+        session.grant(&helper.key, What::Read, Some(&w.board), true).unwrap(),
+        session.give_with(&helper.key, &Give { what: What::Spawn, space: None, pass: true, bodies, scripts: true }).unwrap(),
+        session.give_with(&helper.key, &Give::new(What::Spawn, None, false)).unwrap(),
+        session.give_with(&helper.key, &Give::new(What::Space, None, true)).unwrap(),
+        // no call lets an agent name a cap, and the record can say one
+        forge(&w.node.k, &w.node.k.store.load_agent_key("lead").unwrap(), KERNEL_SPACE, Some(&spaces), &capped, &[], None, None),
+    ];
+    let waiting = w.node.k.waiting_grants().unwrap();
+    assert_eq!(waiting.iter().map(|g| &g.id).collect::<Vec<_>>(), asked.iter().map(|e| &e.id).collect::<Vec<_>>());
+    for (g, e) in waiting.iter().zip(&asked) {
+        person_types(&w, &g.command());
+        assert!(!w.node.k.waiting_grants().unwrap().iter().any(|left| left.id == g.id), "still waits after `{}`", g.command());
+        let last = lines(&w.node.k, &w.ada().id()).last().map(|l| serde_json::from_str::<kernel::Line>(l).unwrap().event).unwrap();
+        assert_eq!(terms(&last), terms(e));
+    }
+    assert!(w.node.k.waiting_grants().unwrap().is_empty());
+}
+
+/// Nobody is asked about a grant to an agent that is no more.
+#[test]
+fn a_grant_to_an_undone_agent_is_not_shown() {
+    let w = world("waiting-undone");
     let (_, helper) = lead_and_helper(&w);
     let lead = w.as_agent("lead");
     lead.taint();
-    let id = lead.grant(&helper.key, What::Write, Some(&w.board), false).unwrap().id;
-    assert_eq!(w.node.k.waiting_grants(w.now()).unwrap().len(), 1);
-    w.time.fetch_add(kernel::holds::EXPIRY_MS + 1, std::sync::atomic::Ordering::SeqCst);
-    assert!(w.node.k.waiting_grants(w.now()).unwrap().is_empty());
-    assert!(w.ada().admit(&id, false).is_err());
-    assert!(!writes(&w, "helper"));
+    lead.grant(&helper.key, What::Write, Some(&w.board), false).unwrap();
+    assert_eq!(w.node.k.waiting_grants().unwrap().len(), 1);
+    w.ada().undo(&helper.id).unwrap();
+    assert!(w.node.k.waiting_grants().unwrap().is_empty());
 }
 
 #[test]

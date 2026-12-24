@@ -42,7 +42,7 @@ fn a_swarm_written_by_0_2_2_opens_and_keeps_working() {
     assert_eq!(agents.len(), 3);
     let item = agents.iter().find_map(|a| a.script.clone()).expect("the script agent");
     // the one difference 0.2.3 makes to it: a grant its tainted lead gave the helper waits now
-    assert_eq!(k.waiting_grants(1_700_000_001_000).unwrap().len(), 1);
+    assert_eq!(k.waiting_grants().unwrap().len(), 1);
 
     // and it goes on
     let ada = k.session_as("ada").unwrap();
