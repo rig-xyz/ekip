@@ -4,8 +4,10 @@
     python3 -IB teams/check/guards.py [--base main] [--repo <path>]
 
 Checks:
-  1. Fails if the diff against `--base` adds a variant to `pub enum Op` (ekip/src/kernel.rs)
-     or changes `pub const FORMAT` (ekip/src/lib.rs) while touching team code.
+  1. Fails if the diff against `--base` adds an unapproved variant to `pub enum Op`
+     (ekip/src/kernel.rs) or makes an unapproved change to `pub const FORMAT`
+     (ekip/src/lib.rs) while touching team code. Approved non-team release exceptions
+     are listed explicitly in `APPROVED_OP_VARIANTS` and `APPROVED_FORMAT_CHANGES`.
   2. Fails if any folder under `teams/` other than `teams/check/` has more than
      10 files or more than 64 KB (65,536 bytes) total.
   3. Prints, without failing, the net lines added under `ekip/src` against `--base`
@@ -24,6 +26,15 @@ from pathlib import Path
 MAX_TEAM_FILES = 10
 MAX_TEAM_BYTES = 64 * 1024
 SLICE_LINE_TARGET = 700
+
+# Approved non-team log records and format changes carried in a release alongside team work,
+# mapped to the release that carried them. Any other addition or format bump still fails.
+APPROVED_OP_VARIANTS: dict[str, str] = {
+    "NoCeiling": "0.2.3",
+}
+APPROVED_FORMAT_CHANGES: dict[tuple[int, int], str] = {
+    (3, 4): "0.2.3",
+}
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> sp.CompletedProcess[str]:
@@ -94,6 +105,32 @@ def touches_team_code(changed_files: list[str]) -> bool:
     return False
 
 
+def unapproved_op_additions(
+    old_src: str,
+    new_src: str,
+    *,
+    approved: dict[str, str] = APPROVED_OP_VARIANTS,
+) -> list[str]:
+    old_ops = extract_op_variants(old_src)
+    new_ops = extract_op_variants(new_src)
+    return sorted(op for op in (new_ops - old_ops) if op not in approved)
+
+
+def unapproved_format_change(
+    old_src: str,
+    new_src: str,
+    *,
+    approved: dict[tuple[int, int], str] = APPROVED_FORMAT_CHANGES,
+) -> tuple[int | None, int | None] | None:
+    old_fmt = extract_format_version(old_src)
+    new_fmt = extract_format_version(new_src)
+    if old_fmt == new_fmt:
+        return None
+    if old_fmt is not None and new_fmt is not None and (old_fmt, new_fmt) in approved:
+        return None
+    return (old_fmt, new_fmt)
+
+
 def check_op_and_format_guard(repo: Path, base_ref: str = "main") -> list[str]:
     findings: list[str] = []
     res = _git(repo, "diff", "--name-only", base_ref, check=False)
@@ -108,12 +145,13 @@ def check_op_and_format_guard(repo: Path, base_ref: str = "main") -> list[str]:
     if "ekip/src/kernel.rs" in changed and kernel_path.is_file():
         base_kernel = _git(repo, "show", f"{base_ref}:ekip/src/kernel.rs", check=False)
         if base_kernel.returncode == 0:
-            old_ops = extract_op_variants(base_kernel.stdout)
-            new_ops = extract_op_variants(kernel_path.read_text(encoding="utf-8"))
-            added = sorted(new_ops - old_ops)
+            added = unapproved_op_additions(
+                base_kernel.stdout,
+                kernel_path.read_text(encoding="utf-8"),
+            )
             if added:
                 findings.append(
-                    f"team diff adds Op variant(s) in ekip/src/kernel.rs: {', '.join(added)}"
+                    f"team diff adds unapproved Op variant(s) in ekip/src/kernel.rs: {', '.join(added)}"
                 )
 
     # Check FORMAT constant in ekip/src/lib.rs
@@ -121,11 +159,14 @@ def check_op_and_format_guard(repo: Path, base_ref: str = "main") -> list[str]:
     if "ekip/src/lib.rs" in changed and lib_path.is_file():
         base_lib = _git(repo, "show", f"{base_ref}:ekip/src/lib.rs", check=False)
         if base_lib.returncode == 0:
-            old_fmt = extract_format_version(base_lib.stdout)
-            new_fmt = extract_format_version(lib_path.read_text(encoding="utf-8"))
-            if old_fmt != new_fmt:
+            change = unapproved_format_change(
+                base_lib.stdout,
+                lib_path.read_text(encoding="utf-8"),
+            )
+            if change is not None:
+                old_fmt, new_fmt = change
                 findings.append(
-                    f"team diff changes FORMAT in ekip/src/lib.rs ({old_fmt} -> {new_fmt})"
+                    f"team diff makes unapproved FORMAT change in ekip/src/lib.rs ({old_fmt} -> {new_fmt})"
                 )
 
     return findings

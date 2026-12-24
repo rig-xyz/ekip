@@ -36,4 +36,4 @@ EKIP_BIN=target/debug/ekip python3 -IB teams/check/run.py
 | `shapes.py` | Per-shape checks for all 8 index teams (`build`, `content`, `debate`, `fanout`, `hillclimb`, `mesh`, `quality`, `reviewer`). | Per-shape table |
 | `cases.py` | Edge-case, adversarial, Step 1 / Step 7, and Property 11 export checks. | 1–11, per-shape |
 | `standin.py` | Offline `--open` stand-in body used by `conform.py` and `cases.py`. | — |
-| `guards.py` | PR growth guard: no new `Op` variants or `FORMAT` change in team diffs; `<= 10` files and `<= 64 KB` per team folder; reports net `ekip/src` lines. | PR guards |
+| `guards.py` | PR growth guard: no unapproved `Op` variants or `FORMAT` change in team diffs (approved non-team release exceptions live in named lists `APPROVED_OP_VARIANTS` and `APPROVED_FORMAT_CHANGES`, each mapped to its release — currently `0.2.3`: `NoCeiling` and `3 -> 4`, so any unapproved addition still fails); `<= 10` files and `<= 64 KB` per team folder; reports net `ekip/src` lines without failing. | PR guards |

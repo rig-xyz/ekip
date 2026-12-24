@@ -71,7 +71,7 @@ def main(argv: list[str]) -> int:
     # 1. Self-test (no ekip binary)
     t0 = time.monotonic()
     errs = selftest.run_all()
-    report(not errs, "selftest", time.monotonic() - t0, errs[0] if errs else "13 monitors + shape + 8 per-shape")
+    report(not errs, "selftest", time.monotonic() - t0, errs[0] if errs else "13 monitors + shape + 8 per-shape + guards")
 
     # 2. PR guards
     t0 = time.monotonic()

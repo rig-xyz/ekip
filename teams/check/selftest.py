@@ -19,6 +19,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import guards  # noqa: E402
 import monitors  # noqa: E402
 import shape  # noqa: E402
 import shapes  # noqa: E402
@@ -446,8 +447,43 @@ def test_shape_and_per_shape() -> list[str]:
     return errs
 
 
+def test_guards() -> list[str]:
+    errs: list[str] = []
+    base_ops = "pub enum Op {\n    Root {},\n    Ceiling { per_day: u64 },\n}\n"
+    approved_ops = (
+        "pub enum Op {\n"
+        "    Root {},\n"
+        "    Ceiling { per_day: u64 },\n"
+        "    #[serde(rename = \"no_ceiling\")]\n"
+        "    NoCeiling {},\n"
+        "}\n"
+    )
+    unapproved_ops = (
+        "pub enum Op {\n"
+        "    Root {},\n"
+        "    Ceiling { per_day: u64 },\n"
+        "    NoCeiling {},\n"
+        "    TeamMark { name: String },\n"
+        "}\n"
+    )
+    if guards.unapproved_op_additions(base_ops, approved_ops):
+        errs.append("guards.unapproved_op_additions: false positive on approved NoCeiling")
+    got_ops = guards.unapproved_op_additions(base_ops, unapproved_ops)
+    if got_ops != ["TeamMark"]:
+        errs.append(f"guards.unapproved_op_additions: expected ['TeamMark'], got {got_ops}")
+
+    fmt3 = "pub const FORMAT: u64 = 3;\n"
+    fmt4 = "pub const FORMAT: u64 = 4;\n"
+    fmt5 = "pub const FORMAT: u64 = 5;\n"
+    if guards.unapproved_format_change(fmt3, fmt4) is not None:
+        errs.append("guards.unapproved_format_change: false positive on approved 3 -> 4")
+    if guards.unapproved_format_change(fmt4, fmt5) != (4, 5):
+        errs.append("guards.unapproved_format_change: missed unapproved 4 -> 5 bump")
+    return errs
+
+
 def run_all() -> list[str]:
-    return test_all_monitors() + test_shape_and_per_shape()
+    return test_all_monitors() + test_shape_and_per_shape() + test_guards()
 
 
 def main() -> int:
@@ -459,7 +495,7 @@ def main() -> int:
         for e in errs:
             print(f"  - {e}")
         return 1
-    print(f"PASS selftest (13 monitors + shape + 8 per-shape checks, {dt:.2f}s)")
+    print(f"PASS selftest (13 monitors + shape + 8 per-shape + guards, {dt:.2f}s)")
     return 0
 
 
