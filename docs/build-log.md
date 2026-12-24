@@ -4805,7 +4805,9 @@ fetch: a seed has 4,096 bytes for everything.
 There is no list of teams and no new record for one. In the write that makes the agents, `team add`
 posts one line in `main` as the person, tagged `team`, `added` and `team:<name>`, with the agents'
 records in refs and `watch:<key>` for each watch it put in. The latest such post by a person says
-which agents are the team's roles and which watches are its own. A name with a dot says nothing: an
+which agents are the team's roles and which watches are its own. A post counts only when it names agents
+whose label begins with the team's name and that no post before it named: an addition writes both at once,
+so a person's later post with the same tags says nothing. A name with a dot says nothing: an
 agent called `legacy.bot` is no team, and neither is a watch a person put into a team's space. What
 the roles started is found by who signed each `agent` record. A stop undoes them all in one write
 and takes out those watches. An undone agent stays undone, so adding the team again makes each role afresh,

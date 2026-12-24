@@ -1246,6 +1246,28 @@ fn a_model_that_an_entry_names_itself_is_asked_for_too() {
     assert_eq!(records, b.records());
 }
 
+/// A person's own post with the tags of an addition makes no team, and takes nothing from one.
+#[test]
+fn a_persons_post_with_the_same_tags_is_no_addition() {
+    let b = Bench::crew("stray", &["codex"]);
+    b.ok(&["team", "add", "reviewer"]);
+    let was = b.team("reviewer");
+    let post = |team: &str, refs: &[String]| {
+        let k = b.k();
+        let tags = ["team".to_string(), "added".into(), format!("team:{team}")];
+        k.session_as("ada").unwrap().emit(&k.space_id("main").unwrap(), "a note", refs, &tags, None, None).unwrap();
+    };
+    let builder = b.k().agent_of(&b.key("reviewer.builder")).unwrap().unwrap().id;
+    post("alias", std::slice::from_ref(&builder));
+    post("reviewer", &[]);
+    post("reviewer", &[builder]);
+    assert_eq!(b.teams(), [was]);
+    let (ok, said) = b.run(&["team", "stop", "alias"]);
+    assert!(!ok && said.contains("no team \"alias\""), "{said}");
+    b.ok(&["team", "stop", "reviewer"]);
+    assert!(b.team("reviewer")["roles"].as_array().unwrap().iter().all(|r| r["state"] == "stopped"));
+}
+
 /// Two scripts whose paths differ only in how they are cut are two scripts, and both are run.
 #[test]
 fn two_scripts_of_a_team_are_both_kept() {

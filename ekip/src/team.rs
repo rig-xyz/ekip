@@ -428,8 +428,9 @@ fn role_of(agent: &str) -> &str {
 
 /// What the latest addition of a team says it is.
 struct Mark {
-    /// The records of its roles, and then its items.
-    refs: Vec<String>,
+    /// The records of its roles.
+    roles: HashSet<String>,
+    /// The post, with those records and then its items in refs.
     post: Found,
     /// The names of the keys its watches write with.
     watches: HashSet<String>,
@@ -451,19 +452,26 @@ impl Log {
         let names = k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
         // a person's own words only: an agent cannot make a team of another agent
         let filter = Filter { tags: ADDED.map(String::from).into(), origin: Some(Origin::Person), ..Filter::default() };
-        let mut marks = BTreeMap::new();
+        let (mut marks, ever, mut named) = (BTreeMap::new(), k.agents_ever()?, HashSet::new());
         for post in me.query(&filter, &Cursor::default(), 10_000)?.0 {
-            let tagged = |what: &str| post.event.tags.iter().filter_map(|t| t.strip_prefix(what)).map(String::from).collect::<Vec<_>>();
+            let tagged = |what: &str| post.event.tags.iter().filter_map(|t| t.strip_prefix(what)).map(String::from).collect::<HashSet<_>>();
             for team in tagged("team:") {
-                marks.insert(team, Mark { refs: post.event.refs.clone(), watches: tagged("watch:").into_iter().collect(), post: post.clone() });
+                let of_it = |a: &&Agent| post.event.refs.contains(&a.id) && a.label.as_ref().is_some_and(|l| l.starts_with(&format!("{team}-")));
+                let roles: HashSet<String> = ever.iter().filter(of_it).map(|a| a.id.clone()).collect();
+                // an addition makes its agents and names them in one write: a post that names none of
+                // the team's, or some that a post before it named, is a person's own
+                if !roles.is_empty() && roles.is_disjoint(&named) {
+                    named.extend(roles.clone());
+                    marks.insert(team, Mark { roles, watches: tagged("watch:"), post: post.clone() });
+                }
             }
         }
-        Ok(Log { marks, ever: k.agents_ever()?, live: k.agents()?.into_iter().map(|a| a.id).collect(), names })
+        Ok(Log { marks, ever, live: k.agents()?.into_iter().map(|a| a.id).collect(), names })
     }
     /// The roles of a team, running or not, by the names of their keys.
     fn roles(&self, team: &str) -> Vec<(&str, &Agent)> {
         let Some(mark) = self.marks.get(team) else { return Vec::new() };
-        self.ever.iter().filter(|a| mark.refs.contains(&a.id)).filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).collect()
+        self.ever.iter().filter(|a| mark.roles.contains(&a.id)).filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).collect()
     }
     fn has(&self, team: &str) -> Result<()> {
         match self.roles(team).is_empty() {
@@ -683,7 +691,7 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
     let mark = &log.marks[team];
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let (mut items, mut item_files) = (Vec::new(), BTreeMap::new());
-    for id in mark.refs.iter().filter(|id| !log.ever.iter().any(|a| a.id == **id)) {
+    for id in mark.post.event.refs.iter().filter(|id| !mark.roles.contains(*id)) {
         let Item::Event(found) = me.fetch(id)? else { continue };
         let file = found.event.tags.iter().find_map(|t| t.strip_prefix("file:")).unwrap_or(&id[..8]).to_string();
         let tags: Vec<&String> = found.event.tags.iter().filter(|t| !["file:", "starter-item:", "starter-hash:"].iter().any(|own| t.starts_with(own))).collect();
