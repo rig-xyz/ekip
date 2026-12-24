@@ -874,3 +874,22 @@ fn a_role_falls_back_to_the_harness_the_fewest_others_are_on() {
     let on = |role: &str| t["roles"].as_array().unwrap().iter().find(|r| r["role"] == role).unwrap()["body"].clone();
     assert_eq!((on("implementer"), on("verifier"), on("reviewer")), (json!("claude"), json!("codex"), json!("codex")));
 }
+
+/// What the person asks may be a page or more: it is posted for the lead, which is told where, and
+/// neither the lead's seed nor anything of the person's words is cut or filled in.
+#[test]
+fn a_page_of_words_reaches_the_lead_whole() {
+    let b = Bench::crew("long-words", &["orchestrator", "codex"]);
+    let page = b.base.join("folders/scribe");
+    write(&page.join("page.md"), &format!("You keep the notes in {{space_id:desk}}. {}\n", "Keep them well. ".repeat(200)));
+    let words = format!("tidy {{project}} \"{}\" end", "every note of last week, ".repeat(400));
+    let _node = b.serve();
+    b.ok(&["team", "add", page.to_str().unwrap(), &words]);
+    let asked = b.events("scribe.desk", &["asked"]);
+    assert_eq!((asked.len(), &asked[0].event.by), (1, &b.k().session_as("ada").unwrap().id()));
+    until("the lead ran", || !b.events("scribe.desk", &["told"]).is_empty());
+    let k = b.k();
+    let told = b.events("scribe.desk", &["told"]).remove(0).event.body;
+    let kernel::Item::Blob(told) = k.session_as("ada").unwrap().fetch(told.blob().unwrap()).unwrap() else { panic!() };
+    assert!(String::from_utf8(told).unwrap().ends_with(&words));
+}

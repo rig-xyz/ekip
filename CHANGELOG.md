@@ -21,7 +21,7 @@ Format: 4 (opens 2, 3, 4).
 
 ### Added
 
-- `ekip team add <name or folder> [words]` adds a team to a swarm while it runs, with its own agents and spaces, and starts a swarm when there is none. `ekip up --team` starts with one. A folder with one page of words is a team of one lead.
+- `ekip team add <name or folder> [words]` adds a team to a swarm while it runs, with its own agents and spaces, and starts a swarm when there is none. `ekip up --team` starts with one. The words may be a page long. A folder with one page of words is a team of one lead.
 - `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Only what `team add` made belongs to a team, whatever other agents are called.
 - `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for. A role whose last session failed is shown as failed, with why. It says so when a reviewer runs on the builder's own model.
 - `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready, or is installed and signed out, runs on another, the one the fewest other roles of the team are on, and says so on screen and in `#main`.

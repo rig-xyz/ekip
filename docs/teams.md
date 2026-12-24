@@ -12,7 +12,7 @@ ekip teams
 ekip team stop reviewer
 ```
 
-- `ekip team add <name or folder> [words]` adds a team. The words are what you ask of it, and its lead is told. With no swarm in the folder, it starts one. A team that is already running is left as it is.
+- `ekip team add <name or folder> [words]` adds a team. The words are what you ask of it, a line or a page: they are posted in the team's space, and its lead reads them first, or its first role when none leads. With no swarm in the folder, it starts one. A team that is already running is left as it is.
 - `ekip teams` lists each role, what it runs on, and what it is doing or waiting for. With no team here, it lists the ones that come with ekip.
 - `ekip team stop <name>` ends the team's agents, everything they started, its schedules and its watches. What it wrote stays readable. Add it again and it goes on from there.
 

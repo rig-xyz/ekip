@@ -22,6 +22,13 @@ def find(space, tag):
     return [found["event"] for found in call("query", filter={"in": [space], "tags": [tag]}, limit=100)["events"]]
 
 
+def words():
+    # what the person asked, which the seed points to
+    asked = re.search(r"asks of this team is (\w{64})", seed)
+    item = call("fetch", hash=asked[1]) if asked else {"blob": {"text": ""}}
+    return item["blob"]["text"] if "blob" in item else item["event"]["event"]["body"]
+
+
 def both(space):
     return [{"what": "read", "space": space}, {"what": "write", "space": space}]
 
@@ -29,7 +36,7 @@ def both(space):
 def builder():
     desk = re.search(r"Your space is (\w+)", seed)[1]
     main = re.search(r"\((\w{64})\)", seed)[1]
-    verdicts, asked = find(desk, "verdict"), seed.partition("asks of this team: ")[2]
+    verdicts, asked = find(desk, "verdict"), words()
     if not find(desk, "ready"):
         call("emit", space=desk, body="a change" + (" with a defect" if "defect" in asked else ""), tags=["ready"])
     elif verdicts and verdicts[-1]["body"] == "does not hold":
@@ -56,7 +63,7 @@ def climber():
             call("emit", space=main, body=stop["body"], tags=["climbed"], refs=[stop["id"]])
         return
     # what the person asked: which way it should come to its end
-    asked = seed.partition("asks of this team: ")[2]
+    asked = words()
     plateau, most, scores = (3, 20, (9, 11, 12, 13)) if "plateau" in asked else (6, 4, (9, 8, 7, 6)) if "attempts" in asked else (6, 20, (9, 7, 5))
     call("emit", space=climb, body=json.dumps({"direction": "lower", "baseline": 10, "target": 5}), tags=["goal"])
     board = {"space": climb, "orchestrator": digest["agent"], "direction": "lower", "baseline": 10, "target": 5, "plateau": plateau, "max_attempts": most, "count": 1}
@@ -69,7 +76,7 @@ def climber():
 
 def builds(role):
     # the four of the build team, by who is woken by what. The commits are what the test made
-    desk, asked = re.findall(r"\b[0-9a-f]{64}\b", seed)[0], seed.partition("asks of this team: ")[2]
+    desk, asked = re.findall(r"\b[0-9a-f]{64}\b", seed)[0], words()
 
     def post(tag, body, *refs):
         call("emit", space=desk, body=json.dumps(body), tags=[tag], refs=[r["id"] for r in refs])
@@ -104,7 +111,7 @@ def spaces_named():
 
 def quality():
     # the lead: it sends out a stand-in for whatever the pulse says could be done
-    at, page = spaces_named(), json.loads(seed.partition("asks of this team: ")[2].split("\n")[0])
+    at, page = spaces_named(), json.loads(words())
     said = json.loads(json.loads(find(at["grid"], "cmd")[-1]["body"])["output"])
     page, grants = dict(page, **at), [g for space in at.values() for g in both(space)]
 
@@ -177,4 +184,4 @@ else:
     # a page of words: it shows what it was told
     space = re.search(r"\b[0-9a-f]{64}\b", seed)
     if space:
-        call("emit", space=space[0], body=seed, tags=["told"])
+        call("emit", space=space[0], body=seed + words(), tags=["told"])

@@ -4798,7 +4798,9 @@ name before everything the folder declares: the space `desk` of the team `review
 spaces as the folder does (`{space_id:desk}`). The folder's `orchestrator` becomes the team's own
 `lead`, and the swarm's is not touched. The folder's budget and limits are not applied: there is
 one budget, and the addition says so. A folder with no `starter.json` and one page (`.md` or `.txt`) is a lead with that page
-as its seed and one space, `desk`. Words after the name go to the lead, or else to the first agent.
+as its seed and one space, `desk`. Words after the name are posted, tagged
+`asked`, in the team's space that the lead reads (or else the first agent), whose seed only says what to
+fetch: a seed has 4,096 bytes for everything.
 
 There is no list of teams and no new record for one. In the write that makes the agents, `team add`
 posts one line in `main` as the person, tagged `team`, `added` and `team:<name>`, with the agents'

@@ -58,6 +58,8 @@ fn index() -> String {
 pub struct Team {
     name: String,
     loaded: LoadedStarter,
+    /// What the person asks of it. The first of its agents that leads is told, or else its first.
+    words: String,
     /// What a person asked for on the command line: a role, and `body` or `body:model`.
     with: BTreeMap<String, String>,
     /// What the folder states that is the swarm's own to set.
@@ -105,9 +107,8 @@ impl Team {
             *seed = seed.map(|text| own.iter().fold(text.to_string(), |t, s| t.replace(&format!("{{space_id:{s}}}"), &format!("{{space_id:{name}.{s}}}"))));
         }
         let agents = &loaded.manifest.agents;
-        let Some(first) = agents.iter().find(|a| a.lead).or(agents.first()) else { return Err(bad(format!("the team \"{name}\" has no agent"))) };
-        if !words.is_empty() {
-            say(loaded.agent_seeds.get_mut(&first.name).expect("every agent has a seed"), "asked", &format!("What the person asks of this team: {}", words.join(" ")));
+        if agents.is_empty() {
+            return Err(bad(format!("the team \"{name}\" has no agent")));
         }
         let with = with
             .iter()
@@ -120,7 +121,7 @@ impl Team {
                 }
             })
             .collect::<Result<_>>()?;
-        Ok(Team { name: name.to_string(), loaded, with, kept })
+        Ok(Team { name: name.to_string(), loaded, words: words.join(" "), with, kept })
     }
 
     /// Add the team to the swarm in `folder`, its node running or not: all of it in one write.
@@ -163,6 +164,7 @@ impl Team {
                 self.loaded.agent_seeds.values_mut().for_each(|seed| say(seed, "again", AGAIN));
             }
             let items = self.loaded.apply_spaces_and_items(&k, &person, &mut spaces, report)?;
+            self.pass_on_words(&me, &spaces)?;
             self.loaded.apply_rest(&k, &person, &spaces, &items, |raw| fill.apply(raw), true, report)?;
             for a in self.loaded.manifest.agents.iter().filter(|_| !ran.is_empty()) {
                 // what a role waits for may have been posted before the stop: it looks once
@@ -197,6 +199,24 @@ impl Team {
             println!("{}", prompt::for_terminal(&f.says(&self.name)));
         }
         print(&[one(&k, &me, &Log::read(&k, &me)?, &self.name)?]);
+        Ok(())
+    }
+
+    /// Post what the person asks in a space of the team that its lead reads, and point the lead to
+    /// it: a seed has 4,096 bytes for everything, and a post holds a page.
+    fn pass_on_words(&mut self, me: &Session<'_>, spaces: &BTreeMap<String, String>) -> Result<()> {
+        if self.words.trim().is_empty() {
+            return Ok(());
+        }
+        let agents = &self.loaded.manifest.agents;
+        let lead = agents.iter().find(|a| a.lead).unwrap_or(&agents[0]);
+        let place = lead.read.iter().find(|s| s.starts_with(&format!("{}.", self.name))).or(lead.read.first());
+        let place = place.ok_or_else(|| bad(format!("{} reads no space, so your words cannot reach it", lead.name)))?;
+        let post = me.emit(&spaces[place], self.words.as_str(), &[], &["asked".into()], None, None)?;
+        // a long body is kept beside its post, and is fetched by its own hash
+        let asked = post.body.blob().unwrap_or(&post.id);
+        let seed = self.loaded.agent_seeds.get_mut(&lead.name).expect("every agent has a seed");
+        say(seed, "asked", &format!("What the person asks of this team is {asked}, posted in {place}. Before anything else, `fetch` it and read all of it."));
         Ok(())
     }
 
