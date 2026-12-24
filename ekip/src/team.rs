@@ -11,7 +11,7 @@ use crate::{prompt, NAME, WORK_SPACE};
 use kernel::agent::{label_ok, Agent, Sat, LABEL_RULE};
 use kernel::body;
 use kernel::wake::Trigger;
-use kernel::{Cursor, Error, Filter, Kernel, Origin, Result, Session};
+use kernel::{Body, Cursor, Error, Filter, Found, Item, Kernel, Op, Origin, Result, Rule, Session, What, KERNEL_SPACE};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -54,7 +54,11 @@ const FILES: &[(&str, &str, &str)] = &[
 
 /// The tags of the post that says a person added a team, with `team:<name>`.
 const ADDED: [&str; 2] = ["team", "added"];
+/// How a line of that post starts that holds a watch of the team, as its config has it.
+const WATCHES: &str = "It watches ";
 const LEAD: &str = "lead";
+/// How the line starts that points a lead to what the person asks.
+const ASKED: &str = "What the person asks of this team is";
 const AGAIN: &str = "This team ran here before and was stopped. First read what is already in your spaces: go on from it, finish what was left unfinished, and do nothing twice.";
 
 fn bad(why: impl Into<String>) -> Error {
@@ -77,6 +81,8 @@ pub struct Team {
     with: BTreeMap<String, String>,
     /// What the folder states that is the swarm's own to set.
     kept: Vec<String>,
+    /// The roles nobody named a body for.
+    any: Vec<String>,
 }
 
 impl Team {
@@ -138,7 +144,7 @@ impl Team {
                 }
             })
             .collect::<Result<_>>()?;
-        Ok(Team { name: name.to_string(), loaded, words: words.join(" "), with, kept })
+        Ok(Team { name: name.to_string(), loaded, words: words.join(" "), with, kept, any: Vec::new() })
     }
 
     /// Add the team to the swarm in `folder`, its node running or not: all of it in one write.
@@ -190,7 +196,7 @@ impl Team {
                     k.session(k.store.load_agent_key(&a.name)?).subscribe_from(&filter, None, &Cursor::default())?;
                 }
             }
-            self.mark(&k, &me, &spaces, report)?;
+            self.mark(&k, &me, &spaces, &items, report)?;
             for f in &fell_back {
                 if let (Some(main), Ok(key)) = (spaces.get(prompt::FIRST_SPACE), k.store.load_agent_key(&f.agent)) {
                     me.emit(main, json!({ "role": role_of(&f.agent), "asked_model": f.asked, "used_model": f.used, "says": f.says(&self.name) }).to_string(), &[], &["team".into(), "fallback".into(), f.agent.clone(), format!("asked:{}", f.asked), format!("for:{}", key.id())], None, None)?;
@@ -236,22 +242,33 @@ impl Team {
         // a long body is kept beside its post, and is fetched by its own hash
         let asked = post.body.blob().unwrap_or(&post.id);
         let seed = self.loaded.agent_seeds.get_mut(&lead.name).expect("every agent has a seed");
-        say(seed, "asked", &format!("What the person asks of this team is {asked}, posted in {place}. Before anything else, `fetch` it and read all of it."));
+        say(seed, "asked", &format!("{ASKED} {asked}, posted in {place}. Before anything else, `fetch` it and read all of it."));
         Ok(())
     }
 
-    /// Say in the main space that a person added this team, and which agents and watches it is.
-    fn mark(&self, k: &Kernel, me: &Session<'_>, spaces: &BTreeMap<String, String>, report: &ApplyReport) -> Result<()> {
+    /// Say in the main space that a person added this team, and which agents, items and watches it
+    /// is. What no other record holds is said here too, for `export`: what the folder says of
+    /// itself, what it watches, and which roles were left to run on anything.
+    fn mark(&self, k: &Kernel, me: &Session<'_>, spaces: &BTreeMap<String, String>, items: &BTreeMap<String, String>, report: &ApplyReport) -> Result<()> {
         let names = &report.agents_spawned;
         let place = spaces.get(prompt::FIRST_SPACE).or_else(|| spaces.get(&self.loaded.manifest.spaces.first()?.name));
         let place = place.ok_or_else(|| bad("a team needs a space: this swarm has no main space and the folder declares none"))?;
         let keys: HashSet<String> = names.iter().map(|name| Ok(k.store.load_agent_key(name)?.id())).collect::<Result<_>>()?;
-        let refs: Vec<String> = k.agents()?.into_iter().filter(|a| keys.contains(&a.key)).map(|a| a.id).collect();
+        let mut refs: Vec<String> = k.agents()?.into_iter().filter(|a| keys.contains(&a.key)).map(|a| a.id).collect();
+        refs.extend(self.loaded.manifest.items.iter().map(|i| items[&i.file].clone()));
         let mut tags: Vec<String> = ADDED.map(String::from).into();
         tags.push(format!("team:{}", self.name));
         tags.extend(report.watch_keys.iter().map(|key| format!("watch:{key}")));
+        tags.extend(self.any.iter().map(|name| format!("any:{name}")));
         let roles: Vec<&str> = names.iter().map(|name| role_of(name)).collect();
-        me.emit(place, format!("The team {} was added: {}.", self.name, roles.join(", ")), &refs, &tags, None, None)?;
+        let mut says = format!("The team {} was added: {}.", self.name, roles.join(", "));
+        if let Some(what) = &self.loaded.manifest.description {
+            says.push_str(&format!("\n{what}"));
+        }
+        for watch in &self.loaded.manifest.watches {
+            says.push_str(&format!("\n{WATCHES}{}", serde_json::to_string(watch)?));
+        }
+        me.emit(place, says, &refs, &tags, None, None)?;
         Ok(())
     }
 
@@ -289,6 +306,9 @@ impl Team {
                 (a.body, a.model) = (Some(body.to_string()), model);
             }
             let asked = a.body.take().unwrap_or_default();
+            if asked.is_empty() {
+                self.any.push(a.name.clone());
+            }
             let body = if asked.is_empty() && a.lead { "orchestrator".to_string() } else { asked.clone() };
             if opens(&body, a.model.as_ref())? == Some(true) {
                 a.body = Some(body);
@@ -401,8 +421,9 @@ fn role_of(agent: &str) -> &str {
 
 /// What the latest addition of a team says it is.
 struct Mark {
-    /// The records of its roles.
-    roles: HashSet<String>,
+    /// The records of its roles, and then its items.
+    refs: Vec<String>,
+    post: Found,
     /// The names of the keys its watches write with.
     watches: HashSet<String>,
 }
@@ -427,7 +448,7 @@ impl Log {
         for post in me.query(&filter, &Cursor::default(), 10_000)?.0 {
             let tagged = |what: &str| post.event.tags.iter().filter_map(|t| t.strip_prefix(what)).map(String::from).collect::<Vec<_>>();
             for team in tagged("team:") {
-                marks.insert(team, Mark { roles: post.event.refs.iter().cloned().collect(), watches: tagged("watch:").into_iter().collect() });
+                marks.insert(team, Mark { refs: post.event.refs.clone(), watches: tagged("watch:").into_iter().collect(), post: post.clone() });
             }
         }
         Ok(Log { marks, ever: k.agents_ever()?, live: k.agents()?.into_iter().map(|a| a.id).collect(), names })
@@ -435,7 +456,13 @@ impl Log {
     /// The roles of a team, running or not, by the names of their keys.
     fn roles(&self, team: &str) -> Vec<(&str, &Agent)> {
         let Some(mark) = self.marks.get(team) else { return Vec::new() };
-        self.ever.iter().filter(|a| mark.roles.contains(&a.id)).filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).collect()
+        self.ever.iter().filter(|a| mark.refs.contains(&a.id)).filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).collect()
+    }
+    fn has(&self, team: &str) -> Result<()> {
+        match self.roles(team).is_empty() {
+            true => Err(bad(format!("there is no team \"{team}\" here (there is: {})", self.teams().join(", ")))),
+            false => Ok(()),
+        }
     }
     fn teams(&self) -> Vec<&str> {
         self.marks.keys().map(String::as_str).filter(|team| !self.roles(team).is_empty()).collect()
@@ -476,9 +503,7 @@ pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
     let me = k.session_as(&starter::resume_person(k, who)?)?;
     let ended = k.batch(|| {
         let log = Log::read(k, &me)?;
-        if log.roles(team).is_empty() {
-            return Err(bad(format!("there is no team \"{team}\" here (there is: {})", log.teams().join(", "))));
-        }
+        log.has(team)?;
         end(k, &me, &log, team)
     })?;
     match ended {
@@ -521,16 +546,26 @@ fn waits(k: &Kernel, a: &Agent, names: &HashMap<String, String>) -> Result<Strin
     Ok(if said.is_empty() { "a word from you".to_string() } else { said.join(", or ") })
 }
 
+fn fallbacks(me: &Session<'_>) -> Result<Vec<Found>> {
+    Ok(me.query(&Filter { tags: vec!["team".into(), "fallback".into()], origin: Some(Origin::Person), ..Filter::default() }, &Cursor::default(), 10_000)?.0)
+}
+
+/// What was asked for a role that runs on something else, as `body`, `body:model` or `:model`.
+fn asked_of<'a>(fallbacks: &'a [Found], key: &str) -> Option<&'a str> {
+    let notice = fallbacks.iter().find(|f| f.event.tags.contains(&format!("for:{key}")))?;
+    notice.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))
+}
+
 /// One team, as `ekip teams --json` prints it.
 fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
     let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
-    let fallbacks = me.query(&Filter { tags: vec!["team".into(), "fallback".into()], origin: Some(Origin::Person), ..Filter::default() }, &Cursor::default(), 10_000)?.0;
+    let fallbacks = fallbacks(me)?;
     let last: HashMap<String, Sat> = k.sessions()?.into_iter().map(|sat| (sat.agent.clone(), sat)).collect();
     let mut roles = Vec::new();
     for (name, a) in log.roles(team) {
         let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
-        let asked = fallbacks.iter().find(|f| f.event.tags.contains(&format!("for:{}", a.key))).and_then(|f| f.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))).unwrap_or(&model).to_string();
+        let asked = asked_of(&fallbacks, &a.key).unwrap_or(&model).to_string();
         let last = last.get(&a.id);
         let why = last.map(|sat| k.why_failed(sat, &a.key)).transpose()?.flatten();
         let (state, waiting_for) = match last {
@@ -602,6 +637,190 @@ pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write a team, running or stopped, as a folder that gives the same team again: what it was made
+/// of, as the log has it, and nothing of what its agents did.
+pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Result<()> {
+    let me = k.session_as(&starter::resume_person(k, who)?)?;
+    let log = Log::read(k, &me)?;
+    log.has(team)?;
+    if !folder.file_name().is_some_and(|n| label_ok(&n.to_string_lossy())) {
+        return Err(bad(format!("a team is called what its folder is called, and \"{}\" cannot name one: {LABEL_RULE}", folder.display())));
+    }
+    if std::fs::read_dir(folder).map_or(folder.exists(), |mut all| all.next().is_some()) {
+        return Err(bad(format!("{} is there already: name a new folder", folder.display())));
+    }
+    let builtin = starter::builtin_spaces(k);
+    let fill = starter::fill_here(k, k.store.dir.parent().unwrap_or(folder), &builtin);
+    let mut places: HashMap<String, String> = builtin.into_iter().map(|(name, id)| (id, name)).collect();
+    let gates: HashMap<String, String> = k.gates()?.into_iter().map(|g| (g.space, g.check)).collect();
+    let (mut spaces, mut own, mut grants) = (Vec::new(), Vec::new(), Vec::new());
+    // what a person wrote in the kernel's space: few records, whatever the agents did
+    let by_people = Filter { spaces: vec![KERNEL_SPACE.into()], origin: Some(Origin::Person), ..Filter::default() };
+    for f in me.query(&by_people, &Cursor::default(), 10_000)?.0 {
+        match serde_json::from_str(&body_of(&me, &f)?)? {
+            Op::Space { name, rule, .. } => {
+                if let Some(name) = name.strip_prefix(&format!("{team}.")) {
+                    let check = gates.get(&f.event.id);
+                    let rule = if check.is_some() { json!("gated") } else if rule == Rule::Private { json!("private") } else { Value::Null };
+                    spaces.push(entry(&[("name", json!(name)), ("rule", rule), ("check", json!(check))]));
+                    own.push((f.event.id.clone(), name.to_string()));
+                    places.insert(f.event.id, name.to_string());
+                }
+            }
+            Op::Grant { to, what, space, pass, .. } => grants.push((to, what, space, pass)),
+            _ => {}
+        }
+    }
+    let mark = &log.marks[team];
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let (mut items, mut item_files) = (Vec::new(), BTreeMap::new());
+    for id in mark.refs.iter().filter(|id| !log.ever.iter().any(|a| a.id == **id)) {
+        let Item::Event(found) = me.fetch(id)? else { continue };
+        let file = found.event.tags.iter().find_map(|t| t.strip_prefix("file:")).unwrap_or(&id[..8]).to_string();
+        let tags: Vec<&String> = found.event.tags.iter().filter(|t| !["file:", "starter-item:", "starter-hash:"].iter().any(|own| t.starts_with(own))).collect();
+        items.push(entry(&[("space", json!(places.get(&found.event.space))), ("file", json!(file)), ("tags", some(json!(tags)))]));
+        files.insert(file.clone(), body_of(&me, &found)?);
+        item_files.insert(id.clone(), file);
+    }
+    let unfill = |text: &str| {
+        let text = own.iter().fold(text.to_string(), |t, (id, name)| t.replace(id.as_str(), &format!("{{space_id:{name}}}")));
+        fill.unapply(&item_files.iter().fold(text, |t, (id, file)| t.replace(id.as_str(), &format!("{{item_id:{file}}}"))))
+    };
+    let (mut agents, fallbacks) = (Vec::new(), fallbacks(&me)?);
+    for (name, a) in log.roles(team) {
+        let role = role_of(name);
+        let mine = || grants.iter().filter(|g| g.0 == a.key);
+        let places_of = |what: What| {
+            let mut all: Vec<&String> = Vec::new();
+            for place in mine().filter(|g| g.1 == what).filter_map(|g| places.get(g.2.as_ref()?)) {
+                if !all.contains(&place) {
+                    all.push(place);
+                }
+            }
+            some(json!(all))
+        };
+        let lead = mine().any(|g| g.1 == What::Spawn);
+        let pass = !lead && mine().any(|g| g.3);
+        // what it was asked to run on, and not what it fell back to
+        let (mut body, mut model) = (Some(a.body.clone()), a.model.clone());
+        if let Some(asked) = asked_of(&fallbacks, &a.key) {
+            let (b, m) = asked.split_once(':').map_or((asked, None), |(b, m)| (b, Some(m)));
+            (body, model) = (Some(b.to_string()), m.map(String::from));
+        }
+        if a.script.is_some() || mark.post.event.tags.contains(&format!("any:{name}")) {
+            body = None;
+        }
+        let script = a.script.as_ref().map(|id| json!({ "item_file": item_files.get(id), "interpreter": a.body }));
+        let seed = starter::stored_agent_seed(&me, &a.id).ok_or_else(|| bad(format!("the record of {name} cannot be read")))?;
+        let (mut file, mut value) = (Value::Null, Value::Null);
+        match unsaid(&seed)?.map(unfill) {
+            RawSeed::Json(v) => value = v,
+            RawSeed::Text(page) => {
+                let free = [format!("{role}.md"), format!("{role}.page.md")].into_iter().find(|f| !files.contains_key(f)).ok_or_else(|| bad(format!("two items are called as the page of {role} would be")))?;
+                file = json!(free);
+                files.insert(free, page);
+            }
+        }
+        let waits = Filter { spaces: vec![KERNEL_SPACE.into()], by: vec![a.key.clone()], tags: vec![kernel::agent::WAITS_FIRST.into()], ..Filter::default() };
+        let mut wakes_on = Value::Null;
+        if let Some(f) = me.query(&waits, &Cursor::default(), 1)?.0.first() {
+            if let Op::Subscribe { filter: Some(on), .. } = serde_json::from_str(&body_of(&me, f)?)? {
+                wakes_on = json!({ "space": on.spaces.first().and_then(|id| places.get(id)), "tags": on.tags });
+            }
+        }
+        let label = a.label.as_ref().and_then(|l| l.strip_prefix(&format!("{team}-"))).filter(|l| *l != role);
+        agents.push(entry(&[
+            ("name", json!(role)),
+            ("label", json!(label)),
+            ("lead", some(json!(lead))),
+            ("body", json!(body)),
+            ("model", json!(model)),
+            ("effort", json!(a.effort)),
+            ("writes", json!(a.writes)),
+            ("script", json!(script)),
+            ("seed", file),
+            ("seed_json", value),
+            ("wakes_on", wakes_on),
+            ("read", places_of(What::Read)),
+            ("write", places_of(What::Write)),
+            ("pass", some(json!(pass))),
+        ]));
+    }
+    // the post says what no other record does, a line for each watch at its end
+    let says = body_of(&me, &mark.post)?;
+    let mut says: Vec<&str> = says.lines().skip(1).collect();
+    let mut watches = Vec::new();
+    while let Some(mut watch) = says.last().and_then(|l| serde_json::from_str::<starter::WatchSpec>(l.strip_prefix(WATCHES)?).ok()) {
+        says.pop();
+        watch.space = role_of(&watch.space).to_string();
+        watches.insert(0, serde_json::to_string(&watch)?);
+    }
+    let whole = ["main", "work", "desk"];
+    let one_page = entry(&[("name", json!(LEAD)), ("lead", json!(true)), ("seed", json!("lead.md")), ("read", json!(whole)), ("write", json!(whole))]);
+    // a team of one page is that page
+    if agents != [one_page] || files.len() != 1 || spaces != [entry(&[("name", json!("desk"))])] || !says.is_empty() || !watches.is_empty() {
+        let mut parts = Vec::new();
+        if !says.is_empty() {
+            parts.push(format!("  \"description\": {}", json!(says.join("\n"))));
+        }
+        for (name, all) in [("spaces", spaces), ("items", items), ("watches", watches), ("agents", agents)] {
+            if !all.is_empty() {
+                parts.push(format!("  \"{name}\": [\n    {}\n  ]", all.join(",\n    ")));
+            }
+        }
+        files.insert("starter.json".into(), format!("{{\n{}\n}}\n", parts.join(",\n")));
+    }
+    for (file, text) in &files {
+        let path = folder.join(file);
+        std::fs::create_dir_all(path.parent().unwrap_or(folder))?;
+        std::fs::write(path, text)?;
+    }
+    println!("the team {team} is in {}: {}. `{NAME} team add` with the path of that folder adds it, here or in another project", folder.display(), files.into_keys().collect::<Vec<_>>().join(", "));
+    Ok(())
+}
+
+/// Nothing, for what a config leaves out: an empty list, or a `false`.
+fn some(value: Value) -> Value {
+    if value == json!([]) || value == json!(false) { Value::Null } else { value }
+}
+
+/// One entry of a config on a line of its own, without the fields that say nothing.
+fn entry(fields: &[(&str, Value)]) -> String {
+    let said: Vec<String> = fields.iter().filter(|(_, v)| !v.is_null()).map(|(name, v)| format!("\"{name}\": {v}")).collect();
+    format!("{{ {} }}", said.join(", "))
+}
+
+/// The text of an event, wherever it is kept.
+fn body_of(me: &Session<'_>, found: &Found) -> Result<String> {
+    match &found.event.body {
+        Body::Text(text) => Ok(text.clone()),
+        Body::Blob(b) => match me.fetch(&b.blob)? {
+            Item::Blob(bytes) => String::from_utf8(bytes).map_err(|_| bad("an item of the team is not text")),
+            Item::Event(_) => Err(bad("an item of the team cannot be read")),
+        },
+    }
+}
+
+/// A seed as its folder had it: without what an addition said to the lead (`say`).
+fn unsaid(seed: &str) -> Result<RawSeed> {
+    if let Ok(mut all) = serde_json::from_str::<Value>(seed) {
+        // one that was made from JSON, and not a page that happens to hold some
+        if !all.is_string() && serde_json::to_string(&all)? == seed {
+            if let Value::Object(all) = &mut all {
+                all.retain(|_, v| !v.as_str().is_some_and(|v| v.starts_with(ASKED) || v == AGAIN));
+            }
+            return Ok(RawSeed::Json(all));
+        }
+    }
+    let mut page = seed.to_string();
+    for said in [ASKED, AGAIN] {
+        if let Some((before, _)) = page.trim_end().rsplit_once("\n\n").filter(|(_, last)| last.starts_with(said)) {
+            page = format!("{before}\n");
+        }
+    }
+    Ok(RawSeed::Text(page))
 }
 
 #[cfg(test)]

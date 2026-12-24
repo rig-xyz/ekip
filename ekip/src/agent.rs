@@ -214,7 +214,7 @@ const NOT_UNTAKEN_FAILED: &str = "NOT EXISTS (
 )";
 
 /// The tag on the record of a subscription its agent waits for before its first session.
-pub(crate) const WAITS_FIRST: &str = "waits-first";
+pub const WAITS_FIRST: &str = "waits-first";
 
 /// A subscription that can still wake its writer.
 #[derive(Clone, Debug, PartialEq, Eq)]

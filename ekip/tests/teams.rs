@@ -1046,3 +1046,163 @@ fn a_draft_is_revised_after_the_editors_notes_and_the_final_piece_stands_alone()
     assert!(text(&drafts[1]).starts_with(&piece) && !text(&drafts[0]).starts_with(&piece), "{piece}");
     assert!(!piece.contains("---") && !piece.contains("CHANGELOG"), "{piece}");
 }
+
+impl Bench {
+    /// What `ekip team export` writes of a team: each file and what is in it.
+    fn exported(&self, team: &str, to: &str) -> (String, BTreeMap<String, String>) {
+        let folder = self.base.join("exported").join(to);
+        self.ok(&["team", "export", team, folder.to_str().unwrap()]);
+        (folder.display().to_string(), read_all(&folder, &folder))
+    }
+    /// The team's shape and the other swarm's, as the verifier's comparison (`teams/check/shape.py`)
+    /// has them.
+    fn shapes(&self, other: &Bench, team: &str) -> [Value; 2] {
+        let state = |b: &Bench| b.k().store.state.display().to_string();
+        let out = Command::new(self.base.join("bin/python3"))
+            .args(["-I", "-B", concat!(env!("CARGO_MANIFEST_DIR"), "/../teams/check/shape.py")])
+            .args([&self.dir, &other.dir])
+            .args(["--json", "--team", team, "--state-a", &state(self), "--state-b", &state(other)])
+            .output()
+            .unwrap();
+        let mut both: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        ["a", "b"].map(|side| {
+            // a watched script is under the node's state folder and the id of its space, which are
+            // each swarm's own: what counts is the name of the file
+            for word in both[side]["watches"].as_array_mut().unwrap().iter_mut().filter_map(|w| w["trigger"]["command"].as_array_mut()).flatten() {
+                let name = word.as_str().unwrap().rsplit('/').next().unwrap().to_string();
+                *word = json!(if name.len() == 64 { "the space" } else { &name });
+            }
+            both[side].take()
+        })
+    }
+}
+
+fn read_all(root: &Path, dir: &Path) -> BTreeMap<String, String> {
+    let mut all = BTreeMap::new();
+    for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        match path.is_dir() {
+            true => all.extend(read_all(root, &path)),
+            false => drop(all.insert(path.strip_prefix(root).unwrap().display().to_string(), std::fs::read_to_string(&path).unwrap())),
+        }
+    }
+    all
+}
+
+/// Every team of the index, written out and added to another swarm in another project, is the same
+/// team, and its pages are the ones it came from.
+#[test]
+fn every_team_of_the_index_survives_an_export() {
+    let (a, b) = (Bench::crew("export-from", &["codex", "agy"]), Bench::crew("export-to", &["codex", "agy"]));
+    let index = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teams");
+    let names: BTreeMap<String, String> = serde_json::from_str(&std::fs::read_to_string(index.join("index.json")).unwrap()).unwrap();
+    for team in names.keys() {
+        a.ok(&["team", "add", team]);
+        let (folder, files) = a.exported(team, team);
+        b.ok(&["team", "add", &folder]);
+        let [here, there] = a.shapes(&b, team);
+        assert_eq!(here, there, "{team}");
+        assert_eq!(b.exported(team, team).1, files, "{team}");
+        let from = read_all(&index.join(team), &index.join(team));
+        assert_eq!(files.keys().collect::<Vec<_>>(), from.keys().collect::<Vec<_>>(), "{team}");
+        for (file, text) in from.iter().filter(|(file, _)| *file != "starter.json") {
+            // a bare word is not told from the placeholder that stood for it
+            assert_eq!(files[file], text.replace("{main}", "main"), "{team}/{file}");
+        }
+        let config = |all: &BTreeMap<String, String>| serde_json::from_str::<Value>(&all["starter.json"]).unwrap();
+        let mut asked = config(&from);
+        asked.as_object_mut().unwrap().remove("name");
+        assert_eq!(config(&files), asked, "{team}");
+    }
+}
+
+/// A folder that uses everything a folder can: written out it is the same whether the team is new
+/// or was used, asked for something, stopped and added again; it holds what was asked for and not
+/// what stood in; and it needs nothing of the folder it came from.
+#[test]
+fn an_export_holds_what_was_asked_for_and_nothing_of_what_was_done() {
+    let (a, b) = (Bench::crew("export-used", &[]), Bench::crew("export-fresh", &[]));
+    a.stand_in("idle");
+    b.stand_in("idle");
+    for bench in [&a, &b] {
+        std::fs::create_dir_all(bench.dir.join("docs")).unwrap();
+    }
+    let page = |who: &str| format!("You are {who} of {{project}}.\n\nWrite in {{space_id:yard}} and tell {{main_id}}. Read {{item_id:pages/guide.md}}.\n");
+    let config = json!({
+        "description": "One of everything.\nOn two lines",
+        "spaces": [{ "name": "yard" }, { "name": "den", "rule": "private" }, { "name": "gate", "rule": "gated", "check": "lint" }],
+        "items": [
+            { "space": "yard", "file": "pages/guide.md", "tags": ["reference"] },
+            { "space": "work", "file": "look.py" },
+            { "space": "yard", "file": "clerk.md" }
+        ],
+        "watches": [
+            { "folder": "docs", "space": "yard" },
+            { "script": { "item_file": "look.py", "interpreter": "python" }, "every_ms": 5000, "space": "yard" }
+        ],
+        "agents": [
+            { "name": "boss", "lead": true, "seed": "boss.md", "read": ["main", "yard", "den"], "write": ["yard"] },
+            { "name": "clerk", "label": "desk-clerk", "body": "claude", "effort": "low", "writes": false, "seed": "hers.md", "wakes_on": { "space": "yard", "tags": ["a", "b"] }, "read": ["yard"], "write": ["yard"], "pass": true },
+            { "name": "far", "body": "absent", "model": "large", "seed": "far.md", "read": ["yard"] },
+            { "name": "free", "seed": "free.md", "read": ["yard"] },
+            { "name": "count", "script": { "item_file": "look.py", "interpreter": "python" }, "seed_json": { "in": "{space_id:yard}", "n": 3, "at": "{project}/x" }, "read": ["yard"], "write": ["yard"] }
+        ]
+    });
+    let long = "a long guide\n".repeat(1000);
+    let pages: Vec<(String, String)> = [("boss.md", "the boss"), ("hers.md", "the clerk"), ("far.md", "far"), ("free.md", "free")].map(|(f, who)| (f.to_string(), page(who))).into();
+    let mut files: Vec<(&str, &str)> = pages.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
+    files.extend([("pages/guide.md", long.as_str()), ("look.py", "print(1)\n"), ("clerk.md", "an item")]);
+    let folder = a.folder("all", &config, &files);
+    assert!(a.ok(&["team", "add", &folder, "--with", "boss=claude"]).contains("instead"));
+    let (_, new) = a.exported("all", "new");
+
+    let mut asked = config.clone();
+    asked["agents"][0]["body"] = json!("claude");
+    // the item has the name the clerk's page would have
+    asked["agents"][1]["seed"] = json!("clerk.page.md");
+    assert_eq!(serde_json::from_str::<Value>(&new["starter.json"]).unwrap(), asked);
+    assert_eq!(new["boss.md"], page("the boss"));
+    assert_eq!(new["clerk.page.md"], page("the clerk"));
+    assert_eq!((&new["pages/guide.md"], new["clerk.md"].as_str(), new.len()), (&long, "an item", 8));
+
+    // asked for something, run, stopped, and back with other words
+    let node = a.serve();
+    a.say("all.yard", "of no interest", "a");
+    until("the roles ran", || a.wakes("all.boss") > 0 && a.wakes("all.free") > 0);
+    drop(node);
+    a.ok(&["team", "stop", "all"]);
+    assert_eq!(a.exported("all", "stopped").1, new);
+    a.ok(&["team", "add", &folder, "do this", "--with", "boss=claude"]);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(a.exported("all", "again").1, new);
+
+    // sent to another project, under the team's own name
+    let sent = b.base.join("folders/all");
+    std::fs::create_dir_all(sent.parent().unwrap()).unwrap();
+    std::fs::rename(a.base.join("exported/again"), &sent).unwrap();
+    b.ok(&["team", "add", sent.to_str().unwrap()]);
+    assert_eq!(b.exported("all", "back").1, new);
+    // and what never was is said, with nothing written
+    for (team, to, why) in [("nosuch", "x", "no team \"nosuch\""), ("all", "new", "is there already"), ("all", "Not A Name", "cannot name one")] {
+        let to = a.base.join("exported").join(to);
+        let (ok, said) = a.run(&["team", "export", team, to.to_str().unwrap()]);
+        assert!(!ok && said.contains(why), "{said}");
+    }
+    assert!(!a.base.join("exported/x").exists());
+}
+
+/// A team that is one page of words is written out as that page.
+#[test]
+fn a_page_of_words_is_exported_as_one_page() {
+    let b = Bench::crew("export-words", &["orchestrator"]);
+    let page = "You keep the notes in {space_id:desk} of {project}.\n\nStop when they are tidy.\n";
+    write(&b.base.join("folders/scribe/page.md"), page);
+    b.ok(&["team", "add", b.base.join("folders/scribe").to_str().unwrap(), "tidy the notes"]);
+    let (folder, files) = b.exported("scribe", "notary");
+    assert_eq!(files, BTreeMap::from([("lead.md".to_string(), page.to_string())]));
+    b.ok(&["team", "add", &folder]);
+    assert_eq!(b.team("notary")["roles"][0]["role"], "lead");
+    // on a body of its own it needs a config to say so
+    b.ok(&["team", "stop", "scribe"]);
+    b.ok(&["team", "add", b.base.join("folders/scribe").to_str().unwrap(), "--with", "lead=claude"]);
+    assert!(b.exported("scribe", "other").1["starter.json"].contains("\"body\": \"claude\""));
+}

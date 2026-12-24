@@ -4839,6 +4839,21 @@ verdicts the playbook's own pulse passes over too. A record written by an agent 
 still counts in it, so a team that was stopped keeps its evidence. `scripts/test_quality_pulse.py`
 runs the playbook's scenarios through both.
 
+`ekip team export` writes a team, running or stopped, as a folder, from the log alone. The roles,
+their labels, bodies, models and seeds are in their `agent` records; what a role was asked for when it
+fell back is in the notice in `main`; what it reads, writes and whether it leads are the grants a person
+wrote; `wakes_on` is the subscription tagged `waits-first`; spaces and gates have their own records.
+What no record held is said since 0.2.3 by the write that adds the team, in tags and words and not in
+new records: an item carries `file:<name>`, and the post that marks the addition names the items in
+its refs, a role nobody named a body for as `any:<role>`, and in its body the folder's description and a line
+for each watch as the config has it, since a stop takes the watches out of the state folder. A page is
+given back by putting the placeholders where their values are: ids, the project's path, and the longer
+texts of `starter-fill.json`. A bare word such as `main` is left as it is, since it may be the page's
+own. The lines an addition put under the lead's page are taken off. Not kept: the folder's `name`,
+`budget`, `limits`, `tidy` and `create_spaces`, which are not applied to a team, the names of the pages (each is called as
+its role), and the form a folder had: an `orchestrator` comes back as the agent `lead`. A person's
+own watch into a team's space, and a grant on a space that is another team's, are left out.
+
 The teams that come with ekip are in `teams/`, with their list in `teams/index.json`, and are
 embedded in the binary. To add one, make its folder, a line in the list, and a line for each file in
 `FILES`; a test compares the three.

@@ -19,7 +19,7 @@ use kernel::agent::Give;
 use kernel::body;
 use kernel::node::{self, NodeLimits};
 use kernel::{Body, Cursor, Error, Filter, Item, Kernel, Op, Result, Rule, What};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -95,14 +95,17 @@ pub struct ItemSpec {
     pub tags: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchSpec {
     /// Relative path inside the project folder (e.g. `"."` or `"src"`). This, or a script.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     /// A script of this folder, run every `every_ms` in the project folder, unsealed, with the id
     /// of `space` as its one argument. What it prints is posted there, tagged `cmd`, when it changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub every_ms: Option<u64>,
     pub space: String,
 }
@@ -114,7 +117,7 @@ impl WatchSpec {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptSpec {
     /// Must match one of `items[].file` so the script is emitted into the log first.
@@ -281,7 +284,7 @@ fn label_ok(label: &str) -> bool {
 }
 
 /// Read the immutable `seed` stored on a live agent's `Op::Agent` log record, if available.
-fn stored_agent_seed(me: &kernel::Session<'_>, agent_id: &str) -> Option<String> {
+pub fn stored_agent_seed(me: &kernel::Session<'_>, agent_id: &str) -> Option<String> {
     let Item::Event(found) = me.fetch(agent_id).ok()? else { return None };
     let Body::Text(raw) = found.event.body else { return None };
     let Op::Agent { seed, .. } = serde_json::from_str(&raw).ok()? else { return None };
@@ -292,7 +295,7 @@ fn stored_agent_seed(me: &kernel::Session<'_>, agent_id: &str) -> Option<String>
 /// were replaced (a value may hold a later placeholder, such as `{work}`). The start keeps them in
 /// `<state>/starter-fill.json`, and a resume fills seeds with the same values, so that an unchanged
 /// folder reads as unchanged and an agent added on resume gets every documented placeholder.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fill(Vec<(String, String)>);
 
 const FILL_FILE: &str = "starter-fill.json";
@@ -304,6 +307,15 @@ impl Fill {
 
     pub fn apply(&self, raw: &str) -> String {
         self.0.iter().fold(raw.to_string(), |text, (from, to)| text.replace(from.as_str(), to))
+    }
+
+    /// The placeholders put back where their values are: the ids, paths and texts that are this
+    /// swarm's own. A bare word, such as `main`, may be the page's and is left.
+    pub fn unapply(&self, filled: &str) -> String {
+        let mut values: Vec<(String, &String)> = self.0.iter().enumerate().map(|(at, (from, to))| (Fill(self.0[at + 1..].to_vec()).apply(to), from)).collect();
+        values.retain(|(value, _)| value.len() >= 64 || value.contains(['/', ' ']));
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        values.iter().fold(filled.to_string(), |text, (value, from)| text.replace(value.as_str(), from))
     }
 
     pub fn save(&self, store: &kernel::store::Store) -> Result<()> {
@@ -766,6 +778,7 @@ impl LoadedStarter {
             if !tags.contains(&hash_tag) {
                 tags.push(hash_tag);
             }
+            tags.push(format!("file:{}", item.file));
             let ev = me.emit(sid, content.as_str(), &[], &tags, None, None)?;
             item_ids.insert(item.file.clone(), ev.id);
             report.items_emitted.push(item.file.clone());

@@ -719,6 +719,14 @@ enum TeamAction {
         #[arg(long = "as")]
         who: Option<String>,
     },
+    /// Write a team, running or stopped, as a folder of its own: its pages, its config with what each role was asked to run on, and its scripts, and nothing of what its agents did. `ekip team add <folder>` gives the same team, here or elsewhere
+    Export {
+        team: String,
+        /// A new folder. Its name is what the team is called when it is added
+        folder: PathBuf,
+        #[arg(long = "as")]
+        who: Option<String>,
+    },
 }
 
 /// The dials of a node, for `serve` and for `up`.
@@ -2779,6 +2787,7 @@ fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
         Command::Team { action: TeamAction::Add { .. } } => unreachable!("handled above"),
         Command::Team { action: TeamAction::Stop { team, who } } => team::stop(&k, who.as_deref(), team)?,
+        Command::Team { action: TeamAction::Export { team, folder, who } } => team::export(&k, who.as_deref(), team, folder)?,
         Command::Teams { json } => team::list(&k, *json)?,
         Command::Init { .. } | Command::Serve(_) | Command::Up { .. } | Command::Secret { .. } | Command::Login { .. } | Command::Harness { .. } => unreachable!("handled above"),
         Command::Pulse { .. } | Command::Map { .. } | Command::Topology { .. } | Command::Surface { .. } | Command::Share { .. } | Command::Join { .. } => unreachable!("handled above"),
