@@ -183,6 +183,33 @@ class Claims(unittest.TestCase):
         cell = self.properties(log)
         self.assertEqual((cell["state"], cell["why"], cell["evidence"]), ("found", "fix", "the red test"))
 
+    def test_a_second_confirmed_defect_does_not_erase_the_first(self) -> None:
+        def two() -> Log:
+            log = self.confirmed()
+            log.cell("billing", "properties", "claimed", by="second")
+            log.cell("billing", "properties", "found", by="checker", evidence="another red test")
+            return log
+
+        def dealt(log: Log) -> tuple:
+            cell = self.properties(log)
+            return cell["state"], cell["why"], cell.get("evidence")
+
+        # the finder of the first cannot withdraw it, whoever found the second
+        log = two()
+        log.cell("billing", "properties", "refuted", by="finder")
+        self.assertEqual(dealt(log), ("found", "fix", "the red test"))
+        self.assertIn(("billing", "properties", "fix"), log.dealt())
+        # each is closed on its own, by a fix or by someone who did not find it
+        for close in ("fixed", "refuted"):
+            log = two()
+            log.cell("billing", "properties", close, by="checker")
+            self.assertEqual(dealt(log), ("found", "fix", "another red test"), close)
+            log.cell("billing", "properties", "refuted", by="second")
+            self.assertEqual(dealt(log)[:2], ("found", "fix"), "nor can the finder of the second")
+            log.cell("billing", "properties", close, by="checker")
+            self.assertEqual(self.properties(log)["state"], close)
+            self.assertNotIn("properties", [p for _, p, _ in log.dealt()])
+
     def test_a_refuted_claim_is_done(self) -> None:
         log = Log()
         log.area("billing", ["pure"])
