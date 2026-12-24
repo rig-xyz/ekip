@@ -42,6 +42,7 @@ pub mod watch;
 pub mod worktree;
 
 pub use event::{At, Body, Event, Identity, Line, Origin, Stamp, Verdict, KERNEL_SPACE};
+pub use index::WaitingGrant;
 pub use kernel::{Content, Cursor, Filter, Found, Item, Kernel, Op, Rule, Session, Setup, What};
 
 /// The working name, taken from the package name in Cargo.toml and nowhere else.

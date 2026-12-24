@@ -163,6 +163,8 @@ pub enum Note {
     /// Step 6c: an agent's claims at a gate were refused so many times in a row that a refusal
     /// no longer wakes it. Said once each time it becomes so.
     Stuck { agent: String, gate: String, refused: u64 },
+    /// A tainted session passed a permission on: it gives nothing until a person admits it.
+    GrantWaits { agent: String, grant: String },
     /// So many wakes of this agent in a row failed before doing anything that the node no longer
     /// tries it again: it waits for a person. Said each time a wake leaves it so.
     GaveUp { agent: String, tries: u32 },
@@ -187,6 +189,7 @@ impl std::fmt::Display for Note {
             Note::Worktree { agent, what } => write!(f, "{agent} {what}"),
             Note::GaveUp { agent, tries } => write!(f, "{agent} failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why its last session failed (its harness's sign-in, its model's name), then wake it (`{} wake`)", crate::NAME),
             Note::Stuck { agent, gate, refused } => write!(f, "{agent} is stuck on the gate {gate}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it (`{} wake`)", crate::NAME),
+            Note::GrantWaits { agent, grant } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you approve it (`{0} holds` shows it, `{0} admit {grant}` gives it)", crate::NAME),
             Note::Scripts { opened, per_day } => write!(f, "script bodies opened {opened} sessions today, of {per_day} a day: no new one opens but one a person causes, until the day turns"),
             Note::Budget { used, per_day } => write!(f, "the day's budget is spent ({used} of {per_day} tokens, as the harnesses reported them): no new session opens but one a person causes, until the day turns or a person raises it (`{} budget <tokens>/day`)", crate::NAME),
             Note::Ceiling { spent, per_day } => write!(f, "the day's ceiling is all but spent ({spent} of {per_day} millionths of a dollar): no new session opens until the day turns or a person raises it (`{} ceiling`)", crate::NAME),
@@ -353,6 +356,8 @@ pub struct Node {
     told_scripts: Option<u64>,
     /// Step 6c: the agents and gates the node said were stuck, while they are.
     told_stuck: std::collections::HashSet<(String, String)>,
+    /// The grants waiting for a person that the node has said wait.
+    told_grants: std::collections::HashSet<String>,
     /// Step 4: each watched folder as last looked at, by folder and space, and when the next
     /// look is due.
     watched: HashMap<(PathBuf, String), crate::watch::Baseline>,
@@ -573,6 +578,7 @@ impl Node {
             told_budget: None,
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
+            told_grants: std::collections::HashSet::new(),
             watched: HashMap::new(),
             offline: HashMap::new(),
             gapped: HashSet::new(),
@@ -1088,6 +1094,11 @@ impl Node {
             }
         }
         self.told_stuck = stuck_now;
+        for g in self.k.waiting_grants(now)? {
+            if self.told_grants.insert(g.id.clone()) {
+                self.notes.push(Note::GrantWaits { agent: g.by, grant: g.id });
+            }
+        }
         // the day, as the log says it, under what open sessions spend and hold
         let day = self.k.day(now)?;
         self.ledger.set(day.ceiling, day.spent);

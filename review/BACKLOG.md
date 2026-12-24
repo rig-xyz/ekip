@@ -14,7 +14,6 @@ One line each. Picked up when a step touches that code, or before anything is sh
 | step-4 | The reservation does not see image references or server-side tools as work done elsewhere, and prices a cache write at the five-minute rate | `src/meter.rs` |
 | step-4 | The proxy writes its answer to a body in several pieces | `src/model.rs` |
 | step-5 part 1 | A handle's size, a query that matches on what it does not return, and the cursor leak a little about tainted events | `src/kernel.rs` |
-| step-5 part 1 | A grant written by a tainted session is obeyed with no hold | `src/kernel.rs` |
 | step-5 part 2 | A failed adapter write is final: nothing retries it | `src/adapter.rs` |
 | step-5 part 2 | Holds and claims re-read the whole log at every look | `src/outbox.rs`, `src/gate.rs` |
 | step-5 part 2 | Delay and expiry are constants, not set per kind of action | `src/holds.rs` |
@@ -24,7 +23,6 @@ One line each. Picked up when a step touches that code, or before anything is sh
 | step-5 part 2 | A person's admit of a blob event another node stamped leaves it unfetchable | `src/kernel.rs` |
 | step-5 part 2 | In a gated outbox the hold is decided before the gate runs, and a typo in `ekip gate` fixes a space's first gate for good | `src/node.rs`, `src/gate.rs` |
 | step-5 part 2 | A claim's size has no cap. (Two slow claims of one writer waiting together no longer fill both check slots; two already running still do until one ends) | `src/gate.rs`, `src/node.rs` |
-| step-5 part 2 | A grant written by a tainted session needs a hold before untrusted agents hold grants they can pass on | `src/kernel.rs` |
 | step-5 part 3 | A person cannot tighten a promoted kind except by a no or an undo of an action | `src/outbox.rs` |
 | step-5 part 3 | The page's promote loosens a kind on one click and takes any looser tier without a proposal | `src/surface.rs`, `src/surface/app.js` |
 | step-5 part 3 | The clean run counts actions, not distinct sessions or time | `src/holds.rs` |

@@ -491,6 +491,11 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
     for (by, tainted, outside, all) in tainted.into_iter().filter(|_| names.known).filter(|(by, ..)| names.kind(by) != "adapter") {
         eye.push(json!({ "kind": "tainted writer", "key": by, "name": names.key(&by), "tainted": tainted, "outside": outside, "events": all }));
     }
+    for g in k.waiting_grants(k.now())?.into_iter().filter(|_| names.known) {
+        let on = g.space.as_ref().map(|s| format!(" on {}", names.space(s))).unwrap_or_default();
+        eye.push(json!({ "kind": "a grant waits for you", "key": g.by, "name": names.key(&g.by), "grant": g.id,
+                         "why": format!("{}{on} to {}, asked for after reading outside content (`{} admit {}`)", g.what.as_str(), names.key(&g.to), crate::NAME, g.id) }));
+    }
     // step 6c: an agent stuck on a gate: a refusal no longer wakes it
     for agent in &agents {
         for (gate, refused) in k.stuck(&agent.key)? {

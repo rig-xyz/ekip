@@ -3823,9 +3823,8 @@ it would check); and checks are declared on a node by a person, not by an agent.
 - **Track record and promotion**: built in part 3, below.
 - **Model verifiers** and the `verdict` field, as above.
 - **Batches** of delayed actions: each leaves on its own deadline.
-- **Kernel records a tainted session writes** (a grant, a subscription, a lens, a spawn) are
-  obeyed as before, and nothing reads their stamp. A new grant is not an action in an outbox,
-  so it is not held. Left as it was.
+- **Kernel records a tainted session writes** (a subscription, a lens, a spawn) are obeyed as
+  before. A grant waits for a person since 0.2.3: "A grant from a tainted session" below.
 - **The repository service** with a batched queue and path leases: it can wait. Merges are not
   an agent's action; when they are, they are an outbox kind held for a person.
 
@@ -3902,7 +3901,31 @@ anything); the call-side checks in `answer`, `done` and `gate` (the index refuse
 record); the stand-in's refusal of a file name that is not an id (it is only ever given ids);
 and the command line's refusal of an outbox name that starts with a dot.
 
-Left for the backlog: a hold on grants and spawns written by a tainted session.
+Left for the backlog: a hold on grants and spawns written by a tainted session. (Grants: done
+in 0.2.3, next section. Spawns are not held: the child starts tainted.)
+
+### A grant from a tainted session (0.2.3)
+
+A grant this node reads as tainted or outside, and that no person wrote, is a valid record that
+**counts for nothing until a person gives the same**. No record is new and the format is as it
+was. `grant_waits` in `index.rs` decides it where the record is placed, live and in a rebuild
+alike; the index keeps it in the column `waits` (`SCHEMA` 20), and `HOLDS` leaves such a grant
+out, as it leaves out the grants of an undone agent. So no call acts on one, a line written
+around the kernel included, and what is a valid event is unchanged: an event already written on
+such a grant stays.
+
+- *Approving.* `ekip admit <grant>` by a person who holds root writes that person's own grant
+  with the same terms. An older build reads it as any grant. After 48 hours unanswered
+  (`holds::EXPIRY_MS`) it lapses. A spawn or root grant that comes from a sealed agent is not
+  approved this way: a person's grant would drop its limit to sealed agents.
+- *Not held.* A grant an agent gives itself (its journal, a space it made). And the grants a
+  tainted session hands a child as it spawns it: the child starts every session tainted, so
+  what it passes on to others waits in turn. Once a person admits the child's record it starts
+  clean and keeps those grants, so whoever admits it answers for them too.
+- *An older swarm.* A grant a tainted session passed to an agent that was not its own tainted
+  child stops counting when this build first opens the swarm, until a person gives it again.
+- *Not covered.* A line written around the kernel that rests on a waiting grant is a valid
+  event, outside and tainted, as one resting on an undone agent's grant is.
 
 ## Step 5, part 3: the track record and promotion
 

@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Security
+
+- A permission an agent passes on after reading outside content now gives nothing until you approve it: `ekip holds` lists it, `ekip admit <id>` gives it, and it lapses after 48 hours. An agent spawned in such a session still gets its permissions, and starts tainted as before. Grants already passed on this way in an existing swarm wait too.
+
 ### Fixed
 
 - The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was.

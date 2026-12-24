@@ -10,7 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
 /// Bump when the tables change: an index made by another version is thrown away and rebuilt.
-pub(crate) const SCHEMA: i64 = 19;
+pub(crate) const SCHEMA: i64 = 20;
 
 /// In a query over `grants`: the holder's grants still count. The key of an agent whose
 /// spawn a person undid holds grants that are valid records and count for nothing: no call
@@ -24,7 +24,9 @@ pub(crate) const SCHEMA: i64 = 19;
 /// nothing from the key it names. And a person's grants count whatever was undone of that
 /// key, before or after it was named a person's: the rule is asked of the index as it
 /// stands, so it holds whichever record's clock came first.
-pub(crate) const HOLDS: &str = "holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id
+///
+/// Nor does a grant that waits for a person (`waits`): it is a valid record too.
+pub(crate) const HOLDS: &str = "NOT waits AND holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id
     WHERE a.key NOT IN (SELECT key FROM persons)
       AND EXISTS (SELECT 1 FROM proofs p WHERE p.agent = a.id AND p.by = a.key)
       AND a.seq = (SELECT MIN(b.seq) FROM agents b WHERE b.key = a.key AND EXISTS (SELECT 1 FROM proofs q WHERE q.agent = b.id AND q.by = b.key)))";
@@ -48,7 +50,7 @@ CREATE TABLE rejected(by TEXT NOT NULL, n INTEGER NOT NULL, reason TEXT NOT NULL
 CREATE INDEX rejected_at ON rejected(ms, c) WHERE ms IS NOT NULL;
 CREATE TABLE spaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, rule TEXT NOT NULL, owner TEXT) WITHOUT ROWID;
 CREATE TABLE grants(id TEXT PRIMARY KEY, giver TEXT NOT NULL, holder TEXT NOT NULL, what TEXT NOT NULL,
-                    space TEXT, pass INTEGER NOT NULL, bodies TEXT, scripts INTEGER NOT NULL DEFAULT 0, spaces INTEGER, sealed_only INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL) WITHOUT ROWID;
+                    space TEXT, pass INTEGER NOT NULL, bodies TEXT, scripts INTEGER NOT NULL DEFAULT 0, spaces INTEGER, sealed_only INTEGER NOT NULL DEFAULT 0, waits INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX grants_holder ON grants(holder);
 CREATE TABLE persons(id TEXT PRIMARY KEY, key TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE subs(id TEXT PRIMARY KEY, by TEXT NOT NULL, filter TEXT, timer INTEGER, cursor TEXT, repeat INTEGER NOT NULL, count INTEGER) WITHOUT ROWID;
@@ -170,6 +172,21 @@ pub(crate) struct Held {
     pub scripts: bool,
     /// Step 6d: on a space grant: how many spaces its holder may make.
     pub spaces: Option<u64>,
+}
+
+/// A grant a tainted session wrote, which counts for nothing until a person gives the same.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WaitingGrant {
+    pub id: String,
+    pub by: String,
+    pub to: String,
+    pub what: What,
+    pub space: Option<String>,
+    pub pass: bool,
+    pub bodies: Option<Vec<String>>,
+    pub scripts: bool,
+    pub spaces: Option<u64>,
+    pub sealed_only: bool,
 }
 
 /// Does a spawn grant limited to `have` cover `want`? No limit covers everything; a limit
@@ -420,6 +437,25 @@ impl Kernel {
                 Ok(Held { holder: r.get(0)?, what: What::parse(&r.get::<_, String>(1)?), space: r.get(2)?, pass: r.get(3)?, bodies: bodies.and_then(|b| serde_json::from_str(&b).ok()), scripts: r.get(5)?, spaces: r.get::<_, Option<i64>>(6)?.map(|n| n as u64), giver: r.get(7)?, sealed_only: r.get(8)? })
             })
             .optional()?)
+    }
+
+    /// The grants that wait for a person at `now`, oldest first: written by a tainted session,
+    /// not given by a person since, and no older than a held action may be (`holds::EXPIRY_MS`).
+    pub fn waiting_grants(&self, now: u64) -> Result<Vec<WaitingGrant>> {
+        self.tx(|| {
+            let mut q = self.conn.prepare_cached(
+                "SELECT g.id, g.giver, g.holder, g.what, g.space, g.pass, g.bodies, g.scripts, g.spaces, g.sealed_only FROM grants g JOIN events e ON e.id = g.id
+                  WHERE g.waits AND e.ms > ?1
+                    AND NOT EXISTS (SELECT 1 FROM grants p WHERE p.giver IN (SELECT key FROM persons) AND p.holder = g.holder AND p.what = g.what AND p.space IS g.space
+                                       AND p.pass >= g.pass AND p.bodies IS g.bodies AND p.scripts = g.scripts AND p.spaces IS g.spaces)
+                  ORDER BY g.seq",
+            )?;
+            let rows = q.query_map([now.saturating_sub(crate::holds::EXPIRY_MS).min(i64::MAX as u64) as i64], |r| {
+                let bodies: Option<String> = r.get(6)?;
+                Ok(WaitingGrant { id: r.get(0)?, by: r.get(1)?, to: r.get(2)?, what: What::parse(&r.get::<_, String>(3)?), space: r.get(4)?, pass: r.get(5)?, bodies: bodies.and_then(|b| serde_json::from_str(&b).ok()), scripts: r.get(7)?, spaces: r.get::<_, Option<i64>>(8)?.map(|n| n as u64), sealed_only: r.get(9)? })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub(crate) fn space(&self, id: &str) -> Result<Option<(Rule, Option<String>)>> {
@@ -1111,6 +1147,29 @@ impl Kernel {
         Ok(root)
     }
 
+    /// Does a grant with this stamp wait for a person? One a tainted session wrote does: it may
+    /// have been asked for by what the session read. It counts for nothing (`HOLDS`) until a
+    /// person gives the same (`Session::admit`). Asked where the record is placed, live and in a
+    /// rebuild alike, from the stamp and what came before it.
+    ///
+    /// Not: a person's; one an agent gives itself (its journal, a space it made), which moves
+    /// nothing to anyone; and one to an agent the giver itself spawned while tainted. That is
+    /// what a spawn hands its child, and the child starts every session tainted, so what it
+    /// passes on to others waits in turn.
+    fn grant_waits(&self, e: &Event, to: &str, origin: Origin, tainted: bool) -> Result<bool> {
+        if !(tainted || origin == Origin::Outside) || to == e.by || self.person_record(&e.by)?.is_some() {
+            return Ok(false);
+        }
+        let own_tainted_child: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agents a JOIN proofs p ON p.agent = a.id AND p.by = a.key JOIN events v ON v.id = a.id
+                  WHERE a.key = ?1 AND a.by = ?2 AND (v.tainted OR v.origin = 'outside'))",
+            )?
+            .query_row([to, &e.by], |r| r.get(0))?;
+        Ok(!own_tainted_child)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply(&self, seq: i64, n: u64, e: &Event, origin: Origin, tainted: bool, stamped: bool, effect: &Effect) -> Result<()> {
         self.conn
@@ -1140,17 +1199,17 @@ impl Kernel {
         for r in &e.refs {
             self.conn.prepare_cached("INSERT OR IGNORE INTO refs(ref, seq) VALUES(?1, ?2)")?.execute(params![r, seq])?;
         }
-        let grant = |holder: &str, what: What, space: &Option<String>, pass: bool, bodies: Option<String>, scripts: bool, spaces: Option<u64>, sealed_only: bool| {
+        let grant = |holder: &str, what: What, space: &Option<String>, pass: bool, bodies: Option<String>, scripts: bool, spaces: Option<u64>, sealed_only: bool, waits: bool| {
             self.conn.execute(
-                "INSERT INTO grants(id, giver, holder, what, space, pass, bodies, scripts, spaces, sealed_only, seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![e.id, e.by, holder, what.as_str(), space, pass, bodies, scripts, spaces.map(|n| n as i64), sealed_only, seq],
+                "INSERT INTO grants(id, giver, holder, what, space, pass, bodies, scripts, spaces, sealed_only, waits, seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![e.id, e.by, holder, what.as_str(), space, pass, bodies, scripts, spaces.map(|n| n as i64), sealed_only, waits, seq],
             )
         };
         let person = |key: &str| self.conn.execute("INSERT INTO persons(id, key, seq) VALUES(?1, ?2, ?3)", params![e.id, key, seq]);
         match effect {
             Effect::None => {}
             Effect::Root => {
-                grant(&e.by, What::Root, &None, true, None, false, None, false)?;
+                grant(&e.by, What::Root, &None, true, None, false, None, false, false)?;
                 person(&e.by)?;
             }
             Effect::Person { key } => {
@@ -1160,7 +1219,7 @@ impl Kernel {
                 self.conn.execute("INSERT INTO spaces(id, name, rule, owner) VALUES(?1, ?2, ?3, ?4)", params![e.id, name, rule.as_str(), owner])?;
             }
             Effect::Grant { holder, what, space, pass, bodies, scripts, spaces, sealed_only } => {
-                grant(holder, *what, space, *pass, bodies.as_ref().map(serde_json::to_string).transpose()?, *scripts, *spaces, *sealed_only)?;
+                grant(holder, *what, space, *pass, bodies.as_ref().map(serde_json::to_string).transpose()?, *scripts, *spaces, *sealed_only, self.grant_waits(e, holder, origin, tainted)?)?;
             }
             Effect::Sub { filter, timer, cursor, repeat, count } => {
                 self.conn.execute("INSERT INTO subs(id, by, filter, timer, cursor, repeat, count) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![e.id, e.by, filter, timer.map(|t| t as i64), cursor, repeat, count.map(|n| n as i64)])?;
