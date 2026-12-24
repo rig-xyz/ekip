@@ -67,6 +67,53 @@ def climber():
         call("spawn", body="claude", seed=json.dumps({"do": "attempt", "space": climb, "score": score}), grants=both(climb))
 
 
+def spaces_named():
+    return dict(re.findall(r"(desk|grid|changes|map) (\w{64})", seed))
+
+
+def quality():
+    # the lead: it sends out a stand-in for whatever the pulse says could be done
+    at, page = spaces_named(), json.loads(seed.partition("asks of this team: ")[2].split("\n")[0])
+    said = json.loads(json.loads(find(at["grid"], "cmd")[-1]["body"])["output"])
+    page, grants = dict(page, **at), [g for space in at.values() for g in both(space)]
+
+    def send(do, first_line="", **more):
+        call("spawn", body="claude", seed=first_line + json.dumps(dict(page, do=do, **more)), grants=grants)
+
+    todo = said["next"][0] if said["next"] else {"why": said["reason"]}
+    done = [m["body"] for m in find(at["desk"], "mission")]
+    mission = json.dumps({"kind": "mission", "state": "waiting", "next": todo["why"], "had": said["cursor"]})
+    if any(json.loads(m)["next"] == todo["why"] for m in done):
+        return
+    if todo["why"] == "survey":
+        send("survey")
+    elif todo["why"] == "empty":
+        send("claim")
+    elif todo["why"] == "review":
+        send("review", "REVIEW %s %s\n" % (todo["event"], todo["commit"]), event=todo["event"])
+    elif todo["why"] == "fix":
+        send("look again")
+    call("emit", space=at["desk"], body=mission, tags=["mission"])
+
+
+def quality_worker(page):
+    def post(space, tag, **body):
+        return call("emit", space=page[space], body=json.dumps(body), tags=[tag])
+
+    cell = {"grid": 1, "kind": "cell", "area": "flow", "path": "history", "commit": page["base"], "evidence": "a second run"}
+    if page["do"] == "survey":
+        post("grid", "area", grid=1, kind="area", area="flow", files=["src"], risk=2, signals=[])
+    elif page["do"] == "claim":
+        post("changes", "change", id="one", title="right", area="flow", path="history", stage="claim", branch="qf/red", base=page["base"], revision=page["red"], test_commit=page["red"], test_path="red.sh", command="run red")
+    elif page["do"] == "review":
+        named = {"request": page["event"], "commit": page["red"]}
+        plan = post("desk", "expectation", kind="expectation", source="manual", expected="right", alternative="wrong", probe="contrast", **named)
+        post("desk", "validation", kind="validation", v=2, expectation=plan["id"], scope="one", command="run red", test_path="red.sh", tests=1, result="wrong", control="right", reason="contrast", reproduction="reproduced", intent="documented", diagnosis="supported", repair="untested", **named)
+    else:
+        post("grid", "cell", **dict(cell, result="holds"))
+        post("grid", "cell", **dict(cell, result="nothing"))
+
+
 def busy(page):
     # one that starts a helper, keeps a schedule and listens for a poke, as its helper does
     call("emit", space=page["space"], body=json.dumps(page), tags=[page["do"]])
@@ -83,9 +130,13 @@ elif seed.startswith("You are the reviewer of a team of two"):
     reviewer()
 elif seed.startswith("You lead a hill climb"):
     climber()
-elif seed.startswith("{"):
-    page = json.loads(seed)
-    if page["do"] == "attempt":
+elif seed.startswith("You lead ongoing local functional QA"):
+    quality()
+elif seed.startswith(("{", "REVIEW ")):
+    page = json.loads(seed[seed.index("{"):])
+    if "red" in page:
+        quality_worker(page)
+    elif page["do"] == "attempt":
         call("emit", space=page["space"], body=json.dumps({"score": page["score"], "hypothesis": "a stand-in's"}), tags=["attempt"])
     else:
         busy(page)

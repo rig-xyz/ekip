@@ -235,6 +235,13 @@ impl Bench {
         let orchestrator = k.agent_of(&k.store.load_agent_key("orchestrator").unwrap().id()).unwrap();
         format!("{:?} {:?} {orchestrator:?}", k.budget().unwrap(), kernel::node::read_limits(&k.store).unwrap())
     }
+    /// The project as a git repository, with one commit on `main`.
+    fn git(&self, args: &[&str]) -> String {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@users.noreply.github.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        let out = Command::new("git").args(who).args(args).current_dir(&self.dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
     fn say(&self, space: &str, line: &str, tag: &str) -> String {
         let k = self.k();
         let space = k.space_id(space).unwrap();
@@ -585,4 +592,52 @@ fn a_team_watches_a_command_and_stop_takes_it_out() {
     b.ok(&["team", "add", &b.folder("look", &watching("python", "look.py", "yard"), &[("look.py", script)])]);
     until("it is back", || b.events("look.yard", &["cmd"]).len() == 3);
     assert_eq!(watches().len(), 1);
+}
+
+/// The quality team: its own lead, woken by its pulse; and a defect that was found by one and
+/// reproduced by another stays to be fixed when a third says all holds.
+#[test]
+fn the_quality_team_keeps_a_confirmed_defect_and_leaves_the_orchestrator_alone() {
+    let b = Bench::crew("quality", &["orchestrator"]);
+    b.git(&["init", "-q", "-b", "main"]);
+    b.git(&["add", "src"]);
+    b.git(&["commit", "-qm", "base"]);
+    let base = b.git(&["rev-parse", "HEAD"]);
+    b.git(&["checkout", "-qb", "qf/red"]);
+    write(&b.dir.join("red.sh"), "exit 1\n");
+    b.git(&["add", "red.sh"]);
+    b.git(&["commit", "-qm", "red"]);
+    let red = b.git(&["rev-parse", "HEAD"]);
+    b.git(&["checkout", "-q", "main"]);
+    let before = b.dials();
+    let _node = b.serve();
+    let folder = b.copy_of("quality", "quality", |m| m["watches"][0]["every_ms"] = json!(1000));
+    b.ok(&["team", "add", &folder, &json!({ "base": base, "red": red }).to_string()]);
+
+    let pulses = || b.events("quality.grid", &["cmd"]).iter().map(|f| serde_json::from_str::<Value>(serde_json::from_str::<Value>(&text(f)).unwrap()["output"].as_str().unwrap()).unwrap()).collect::<Vec<_>>();
+    until("a third looked again and the pulse saw it", || {
+        let looked = b.events("quality.grid", &["cell"]);
+        looked.len() == 2 && pulses().last().is_some_and(|p| p["unreadable"][0] == json!(looked[0].event.id))
+    });
+    let next = |p: &Value| p["next"][0]["why"].as_str().unwrap_or("survey").to_string();
+    let mut seen: Vec<String> = pulses().iter().map(next).collect();
+    seen.dedup();
+    assert_eq!(seen, ["survey", "empty", "review", "fix"]);
+    let last = pulses().pop().unwrap();
+    assert_eq!((last["next"][0]["commit"].as_str(), last["next"][0]["event"].as_str()), (Some(red.as_str()), Some(b.events("quality.changes", &["change"])[0].event.id.as_str())));
+    let k = b.k();
+    let lead = k.store.load_agent_key("quality.lead").unwrap().id();
+    assert_eq!(b.events("quality.desk", &["mission"])[0].event.by, lead);
+    let index = rusqlite::Connection::open(k.store.index_path()).unwrap();
+    let early: i64 = index.query_row("SELECT (SELECT MIN(w.seq) FROM wakes w JOIN agents a ON a.id = w.agent WHERE a.key = ?1) - (SELECT seq FROM events WHERE id = ?2)", [&lead, &b.events("quality.grid", &["cmd"])[0].event.id], |r| r.get(0)).unwrap();
+    assert!(early > 0, "the lead woke before its pulse");
+    assert_eq!(before, b.dials(), "the swarm's orchestrator and its dials are as they were");
+
+    // stopped and added again, what was confirmed is still there to be fixed
+    b.ok(&["team", "stop", "quality"]);
+    assert!(kernel::watch::cmd_watches(&k.store.state).unwrap().is_empty());
+    b.ok(&["team", "add", &folder, &json!({ "base": base, "red": red }).to_string()]);
+    until("its lead looked at what was left", || b.wakes("quality.lead") > 0);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(next(&pulses().pop().unwrap()), "fix");
 }

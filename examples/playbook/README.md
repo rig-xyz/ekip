@@ -1,5 +1,9 @@
 # Quality playbook
 
+This is now a team: `ekip team add quality` in your project, with no launcher ([teams](../../docs/teams.md)).
+The folder stays for what the team leaves out: a separate checkout, the exports for HQ, the handoff
+from an older factory, recovery, and the two inactive paths (advisories and permissions).
+
 Give Ekip a local repository with a `main` branch. The survey traces what a person wants to
 do, the evidence for that promise and what would distinguish plausible interpretations.
 The lead chooses which questions to pursue in parallel. Each retained change gets an independent
