@@ -64,8 +64,8 @@ impl Outcome {
         self.reason == Reason::PolicyRefusal
     }
 
-    /// A rate limit that says when it is over. The agent is tried again then, and it does not
-    /// count towards `EMPTY_WAKES_MAX`.
+    /// A rate limit that says when it is over. The provider asked for a wait, so the agent waits
+    /// and is tried again, without end: it does not count towards `EMPTY_WAKES_MAX`.
     fn limited(self) -> bool {
         self.reason == Reason::RateLimited && self.retry_at_ms.is_some()
     }
