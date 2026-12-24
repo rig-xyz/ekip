@@ -1,6 +1,6 @@
 {
   "name": "reviewer",
-  "description": "A builder, and a cold reviewer on another model that reads each change the builder posts",
+  "description": "A builder takes a change and a cold reviewer reads it. What they read is what is uncommitted in this folder, or else a branch ahead of the main one; the outcome comes in #main. If there is no change yet, ask for one: ekip wake reviewer.builder \"...\" --in main --as <you>",
   "spaces": [{ "name": "desk" }],
   "agents": [
     {
