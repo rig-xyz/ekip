@@ -1,0 +1,439 @@
+//! Teams (0.2.3): `ekip team add`, `ekip team stop`, `ekip teams`.
+//!
+//! A team is a starter folder added under a name. Its agents and spaces are named
+//! `<team>.<name>`, and that is all that says what belongs to it, with what the log says each of
+//! its agents started: there is no list of teams and no record of one. A folder that holds only
+//! a page of words is one lead with that page as its seed.
+
+use crate::starter::{self, AgentSpec, ApplyReport, LoadedStarter, Manifest, OrchestratorSpec, RawSeed};
+use crate::{prompt, NAME, WORK_SPACE};
+use kernel::agent::{label_ok, Agent, LABEL_RULE};
+use kernel::body::{self, Spec};
+use kernel::{Cursor, Error, Filter, Kernel, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// The index: `teams/` at the top of the repository, in the binary with its scripts.
+const INDEX: &str = include_str!("../../teams/index.json");
+const FILES: &[(&str, &str, &str)] = &[
+    ("reviewer", "starter.json", include_str!("../../teams/reviewer/starter.json")),
+    ("reviewer", "builder.md", include_str!("../../teams/reviewer/builder.md")),
+    ("reviewer", "reviewer.md", include_str!("../../teams/reviewer/reviewer.md")),
+    ("hillclimb", "starter.json", include_str!("../../teams/hillclimb/starter.json")),
+    ("hillclimb", "lead.md", include_str!("../../teams/hillclimb/lead.md")),
+    ("hillclimb", "scoreboard.py", include_str!("../../teams/hillclimb/scoreboard.py")),
+];
+
+const LEAD: &str = "lead";
+const AGAIN: &str = "This team ran here before and was stopped. First read what is already in your spaces: go on from it, finish what was left unfinished, and do nothing twice.";
+
+fn bad(why: impl Into<String>) -> Error {
+    Error::Bad(why.into())
+}
+
+/// Each team of the index, on a line of its own.
+fn index() -> String {
+    let all: BTreeMap<String, String> = serde_json::from_str(INDEX).expect("the index is a list of names, each with a line");
+    all.iter().map(|(name, what)| format!("  {name}: {what}\n")).collect()
+}
+
+/// A team read and checked, before anything is written.
+pub struct Team {
+    name: String,
+    loaded: LoadedStarter,
+    /// What a person asked for on the command line: a role, and `body` or `body:model`.
+    with: BTreeMap<String, String>,
+}
+
+impl Team {
+    /// A team by its name in the index, or by the path of a folder.
+    pub fn find(given: &str, words: &[String], with: &[String], project: &Path) -> Result<Team> {
+        let files: Vec<_> = FILES.iter().filter(|f| f.0 == given).collect();
+        if files.is_empty() {
+            let dir = std::fs::canonicalize(given).ok().filter(|d| d.is_dir()).ok_or_else(|| bad(format!("\"{given}\" is no folder here and no team of the index. The index:\n{}", index().trim_end())))?;
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Team::read(&name, &dir, words, with, project);
+        }
+        // the files of the index are read as any folder's are
+        let dir = std::env::temp_dir().join(format!("{NAME}-team-{given}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let team = files.iter().try_for_each(|(_, file, text)| std::fs::write(dir.join(file), text)).map_err(Error::from).and_then(|()| Team::read(given, &dir, words, with, project));
+        let _ = std::fs::remove_dir_all(&dir);
+        team
+    }
+
+    fn read(name: &str, dir: &Path, words: &[String], with: &[String], project: &Path) -> Result<Team> {
+        if !label_ok(name) {
+            return Err(bad(format!("a team is called what its folder is called, and \"{name}\" cannot name one: {LABEL_RULE}")));
+        }
+        let root = std::fs::canonicalize(dir)?;
+        let mut manifest = match std::fs::read(root.join("starter.json")) {
+            Ok(raw) => serde_json::from_slice(&raw).map_err(|e| bad(format!("{}: {e}", root.join("starter.json").display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => only_a_page(&root)?,
+            Err(e) => return Err(e.into()),
+        };
+        let own: Vec<String> = manifest.spaces.iter().map(|s| s.name.clone()).collect();
+        prefix(&mut manifest, name, &own, root.join("orchestrator.md").is_file())?;
+        // a role with no body gets one when the team is added: here only that it needs one
+        for a in manifest.agents.iter_mut().filter(|a| a.script.is_none() && a.body.is_none()) {
+            a.body = Some(String::new());
+        }
+        let mut loaded = LoadedStarter::check(root, manifest, &std::fs::canonicalize(project)?)?;
+        for seed in loaded.agent_seeds.values_mut() {
+            *seed = seed.map(|text| own.iter().fold(text.to_string(), |t, s| t.replace(&format!("{{space_id:{s}}}"), &format!("{{space_id:{name}.{s}}}"))));
+        }
+        let agents = &loaded.manifest.agents;
+        let Some(first) = agents.iter().find(|a| a.lead).or(agents.first()) else { return Err(bad(format!("the team \"{name}\" has no agent"))) };
+        if !words.is_empty() {
+            say(loaded.agent_seeds.get_mut(&first.name).expect("every agent has a seed"), "asked", &format!("What the person asks of this team: {}", words.join(" ")));
+        }
+        let with = with
+            .iter()
+            .map(|pair| {
+                let (role, what) = pair.split_once('=').filter(|(_, what)| !what.is_empty()).ok_or_else(|| bad(format!("--with is <role>=<body> or <role>=<body>:<model>, and \"{pair}\" is not")))?;
+                let agent = format!("{name}.{role}");
+                match agents.iter().any(|a| a.name == agent && a.script.is_none()) {
+                    true => Ok((agent, what.to_string())),
+                    false => Err(bad(format!("the team \"{name}\" has no role \"{role}\" that runs on a model. Its roles: {}", agents.iter().map(|a| role_of(&a.name)).collect::<Vec<_>>().join(", ")))),
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(Team { name: name.to_string(), loaded, with })
+    }
+
+    /// Add the team to the swarm in `folder`, its node running or not: all of it in one write.
+    pub fn add(mut self, folder: &Path, who: Option<&str>) -> Result<()> {
+        let k = Kernel::open(folder)?;
+        let person = starter::resume_person(&k, who)?;
+        let mut spaces = starter::builtin_spaces(&k);
+        self.loaded.check_builtins_present(&spaces)?;
+        // the folder the swarm is in, wherever below it this was typed
+        let project = k.store.dir.parent().unwrap_or(folder).to_path_buf();
+        let fill = starter::fill_here(&k, &project, &spaces);
+        let me = k.session_as(&person)?;
+        let mut report = ApplyReport::default();
+        let mut replaced = Vec::new();
+        let (mut fell_back, mut added) = (Vec::new(), false);
+        let done = starter::whole(&k, &mut report, |report| {
+            let before = Log::read(&k)?;
+            let ran = before.roles(&self.name);
+            if ran.iter().any(|(_, a)| before.live.contains(&a.id)) {
+                return Ok(());
+            }
+            added = true;
+            fell_back = self.choose_bodies(&body::bodies(&k.store)?)?;
+            self.loaded.check_seed_sizes(|raw| fill.apply(raw))?;
+            if !ran.is_empty() {
+                // stopped: the roles are made afresh under the names they had
+                end(&k, &me, &before, &self.name)?;
+                for (agent, _) in &ran {
+                    replaced.push((agent.to_string(), k.store.load_agent_key(agent)?));
+                    k.store.remove_agent_key(agent)?;
+                }
+                self.loaded.agent_seeds.values_mut().for_each(|seed| say(seed, "again", AGAIN));
+            }
+            let items = self.loaded.apply_spaces_and_items(&k, &person, &mut spaces, report)?;
+            self.loaded.apply_rest(&k, &person, &spaces, &items, |raw| fill.apply(raw), true, report)?;
+            for a in self.loaded.manifest.agents.iter().filter(|_| !ran.is_empty()) {
+                // what a role waits for may have been posted before the stop: it looks once
+                if let Some(on) = &a.wakes_on {
+                    let filter = Filter { spaces: vec![spaces[&on.space].clone()], tags: on.tags.clone(), ..Filter::default() };
+                    k.session(k.store.load_agent_key(&a.name)?).subscribe_from(&filter, None, &Cursor::default())?;
+                }
+            }
+            for f in &fell_back {
+                if let (Some(main), Ok(key)) = (spaces.get(prompt::FIRST_SPACE), k.store.load_agent_key(&f.agent)) {
+                    me.emit(main, f.says(&self.name), &[], &["team".into(), "fallback".into(), f.agent.clone(), format!("asked:{}", f.asked), format!("for:{}", key.id())], None, None)?;
+                }
+            }
+            Ok(())
+        });
+        if done.is_err() {
+            for (agent, key) in replaced.iter().filter(|(agent, _)| k.store.load_agent_key(agent).is_err()) {
+                k.store.save_agent_key(agent, key)?;
+            }
+        }
+        done?;
+        if !added {
+            println!("the team {} is running already, and nothing was changed: to tell a role something, `{NAME} wake {0}.<role> \"...\" --as <you>`; to start it over, `{NAME} team stop {0}` first", self.name);
+            return Ok(());
+        }
+        report.say_missing_checks();
+        for f in &fell_back {
+            println!("{}", prompt::for_terminal(&f.says(&self.name)));
+        }
+        print(&[one(&k, &Log::read(&k)?, &self.name)?]);
+        Ok(())
+    }
+
+    /// Give each role the body asked for, or another when it is not ready here: one no other
+    /// role of the team runs on, when there is one.
+    fn choose_bodies(&mut self, all: &BTreeMap<String, Spec>) -> Result<Vec<FellBack>> {
+        let ready: Vec<&String> = all.iter().filter(|(_, spec)| spec.check_on_disk().is_ok()).map(|(name, _)| name).collect();
+        let workers: Vec<&String> = ready.iter().copied().filter(|b| *b != "orchestrator").collect();
+        let Some(any) = workers.first().or(ready.first()) else { return Err(bad(format!("no body is ready on this machine, so no agent can run: `{NAME} harness` says what each harness still needs"))) };
+        let agents = &mut self.loaded.manifest.agents;
+        let mut wanting = Vec::new();
+        for a in agents.iter_mut().filter(|a| a.script.is_none()) {
+            let asked = self.with.get(&a.name).cloned();
+            if let Some(asked) = &asked {
+                let (body, model) = asked.split_once(':').map_or((asked.as_str(), None), |(b, m)| (b, Some(m.to_string())));
+                (a.body, a.model) = (Some(body.to_string()), model);
+            }
+            let body = a.body.clone().unwrap_or_default();
+            if body.is_empty() && a.lead && ready.iter().any(|b| *b == "orchestrator") {
+                a.body = Some("orchestrator".into());
+            } else if !ready.contains(&&body) {
+                let model = a.model.take().map(|m| format!(":{m}")).unwrap_or_default();
+                wanting.push((a.name.clone(), format!("{body}{model}")));
+                a.body = None;
+            }
+        }
+        let mut out = Vec::new();
+        for (agent, asked) in wanting {
+            let taken: HashSet<String> = agents.iter().filter_map(|a| a.body.clone()).collect();
+            let used = workers.iter().find(|w| !taken.contains(**w)).unwrap_or(any).to_string();
+            agents.iter_mut().find(|a| a.name == agent).expect("it is one of them").body = Some(used.clone());
+            if !asked.is_empty() {
+                let model = all[&used].model.clone().filter(|m| *m != used).map(|m| format!(" ({m})")).unwrap_or_default();
+                out.push(FellBack { agent, asked, used: format!("{used}{model}") });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A role that does not run on what was asked for.
+struct FellBack {
+    agent: String,
+    asked: String,
+    used: String,
+}
+
+impl FellBack {
+    fn says(&self, team: &str) -> String {
+        format!("team {team}: {} was asked to run on {}, which is not ready here, and runs on {} instead", role_of(&self.agent), self.asked, self.used)
+    }
+}
+
+/// The manifest of a folder that holds one page and nothing else to go by.
+fn only_a_page(root: &Path) -> Result<Manifest> {
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(root)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "md" || e == "txt")).collect();
+    let (Some(page), true) = (pages.pop(), pages.is_empty()) else {
+        return Err(bad(format!("{} is not a team: it holds neither a starter.json nor just one page of words (.md or .txt)", root.display())));
+    };
+    let mut manifest: Manifest = serde_json::from_value(json!({ "spaces": [{ "name": "desk" }] }))?;
+    manifest.orchestrator = Some(OrchestratorSpec { seed: page.file_name().map(|n| n.to_string_lossy().into_owned()), spaces: None, create_spaces: None });
+    Ok(manifest)
+}
+
+/// Put the team's name before its agents and its own spaces, and turn a folder's orchestrator
+/// into the team's own lead: the swarm's is never touched.
+fn prefix(manifest: &mut Manifest, team: &str, own: &[String], page: bool) -> Result<()> {
+    let named = |name: &str| format!("{team}.{name}");
+    let place = |space: &mut String| {
+        if own.contains(space) {
+            *space = named(space);
+        }
+    };
+    let lead = manifest.orchestrator.take();
+    if let Some(seed) = lead.as_ref().and_then(|o| o.seed.clone()).or(page.then(|| "orchestrator.md".to_string())) {
+        let mut spaces = vec![prompt::FIRST_SPACE.to_string(), WORK_SPACE.to_string()];
+        spaces.extend(lead.and_then(|o| o.spaces).unwrap_or_else(|| own.to_vec()).into_iter().filter(|s| own.contains(s)));
+        let lead: AgentSpec = serde_json::from_value(json!({ "name": LEAD, "seed": seed, "lead": true, "read": spaces, "write": spaces }))?;
+        manifest.agents.insert(0, lead);
+    }
+    manifest.spaces.iter_mut().for_each(|s| s.name = named(&s.name));
+    manifest.items.iter_mut().for_each(|i| place(&mut i.space));
+    for w in &mut manifest.watches {
+        place(&mut w.space);
+        if !w.space.starts_with(&named("")) {
+            // stopping the team stops the watches that write into its spaces
+            return Err(bad(format!("the team \"{team}\" watches \"{}\" into \"{}\": a team's watch writes into a space of its own", w.folder, w.space)));
+        }
+    }
+    for a in &mut manifest.agents {
+        a.label = Some(format!("{team}-{}", a.label.as_ref().unwrap_or(&a.name)));
+        a.name = named(&a.name);
+        a.read.iter_mut().chain(&mut a.write).chain(a.wakes_on.as_mut().map(|w| &mut w.space)).for_each(place);
+    }
+    Ok(())
+}
+
+/// Add a paragraph to a seed: at the end of a page, or as a member of a seed that is JSON.
+fn say(seed: &mut RawSeed, member: &str, text: &str) {
+    match seed {
+        RawSeed::Text(page) => *page = format!("{}\n\n{text}\n", page.trim_end()),
+        RawSeed::Json(Value::Object(all)) => drop(all.insert(member.into(), text.into())),
+        RawSeed::Json(_) => {}
+    }
+}
+
+fn role_of(agent: &str) -> &str {
+    agent.split_once('.').map_or(agent, |(_, role)| role)
+}
+
+/// What names and the log say of agents, read once.
+struct Log {
+    /// Every agent there ever was, each after the one that started it.
+    ever: Vec<Agent>,
+    /// The records of those that were not undone.
+    live: HashSet<String>,
+    /// The name of each agent's key on this node.
+    names: HashMap<String, String>,
+}
+
+impl Log {
+    fn read(k: &Kernel) -> Result<Log> {
+        let names = k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
+        Ok(Log { ever: k.agents_ever()?, live: k.agents()?.into_iter().map(|a| a.id).collect(), names })
+    }
+    /// The roles of a team, running or not, by the names of their keys.
+    fn roles(&self, team: &str) -> Vec<(&str, &Agent)> {
+        self.ever.iter().filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).filter(|(name, _)| name.split_once('.').is_some_and(|(t, _)| t == team)).collect()
+    }
+    fn teams(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.ever.iter().filter_map(|a| self.names.get(&a.key)?.split_once('.')).map(|(team, _)| team.to_string()).filter(|t| label_ok(t)).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+    /// The roles, everything they started, and everything that started, that still runs.
+    fn running(&self, team: &str) -> Vec<&Agent> {
+        let mut mine: HashSet<&str> = self.roles(team).iter().map(|(_, a)| a.key.as_str()).collect();
+        for a in &self.ever {
+            if mine.contains(a.by.as_str()) {
+                mine.insert(&a.key);
+            }
+        }
+        self.ever.iter().filter(|a| mine.contains(a.key.as_str()) && self.live.contains(&a.id)).collect()
+    }
+}
+
+/// The team's own spaces: their ids and names.
+fn spaces_of(k: &Kernel, team: &str) -> Result<HashMap<String, String>> {
+    let all = kernel::views::Names::of(k, true)?.all_spaces();
+    Ok(all.into_iter().filter(|(_, name)| name.split_once('.').is_some_and(|(t, _)| t == team)).collect())
+}
+
+/// End what a team runs, inside a write. An undone agent is not woken, its open session is ended
+/// by the node, and what it subscribed to and was waiting for goes with it.
+fn end(k: &Kernel, me: &kernel::Session<'_>, log: &Log, team: &str) -> Result<usize> {
+    let running = log.running(team);
+    for agent in &running {
+        me.undo(&agent.id)?;
+    }
+    let spaces = spaces_of(k, team)?;
+    let (mut folders, mut commands) = (kernel::watch::watches(&k.store.state)?, kernel::watch::cmd_watches(&k.store.state)?);
+    let before = folders.len() + commands.len();
+    folders.retain(|w| !spaces.contains_key(&w.space));
+    commands.retain(|w| !spaces.contains_key(&w.space));
+    let watches = before - folders.len() - commands.len();
+    if watches > 0 {
+        kernel::watch::set_watches(&k.store.state, &folders)?;
+        kernel::watch::set_cmd_watches(&k.store.state, &commands)?;
+    }
+    Ok(running.len() + watches)
+}
+
+pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
+    let me = k.session_as(&starter::resume_person(k, who)?)?;
+    let ended = k.batch(|| {
+        let log = Log::read(k)?;
+        if log.roles(team).is_empty() {
+            return Err(bad(format!("there is no team \"{team}\" here (there is: {})", log.teams().join(", "))));
+        }
+        end(k, &me, &log, team)
+    })?;
+    match ended {
+        0 => println!("the team {team} is stopped already, and nothing was changed"),
+        _ => println!("the team {team} is stopped: its agents, what they started, their schedules and its watches. Its spaces and what is written in them stay, and `{NAME} team add` brings it back"),
+    }
+    Ok(())
+}
+
+/// One team, as `ekip teams --json` prints it.
+fn one(k: &Kernel, log: &Log, team: &str) -> Result<Value> {
+    let bodies = body::bodies(&k.store)?;
+    let spaces = spaces_of(k, team)?;
+    let me = k.session_as(&starter::resume_person(k, None)?)?;
+    let fallbacks = me.query(&Filter { tags: vec!["team".into(), "fallback".into()], ..Filter::default() }, &Cursor::default(), 10_000)?.0;
+    let mut roles = Vec::new();
+    for (name, a) in log.roles(team) {
+        let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
+        let asked = fallbacks.iter().find(|f| f.event.tags.contains(&format!("for:{}", a.key))).and_then(|f| f.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))).unwrap_or(&model).to_string();
+        let last = k.last_wake(&a.id)?;
+        let waits = spaces.iter().fold(k.waits_for(a)?, |said, (id, name)| said.replace(id, name)).trim_start_matches("waits for ").to_string();
+        let (state, waiting_for) = match last {
+            _ if !log.live.contains(&a.id) => ("stopped", None),
+            Some(wake) if wake.closed.is_none() => ("working", None),
+            None if k.live_subs(&a.key)?.is_empty() => ("starting", Some("its first session".to_string())),
+            _ => ("waiting", Some(waits)),
+        };
+        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "waiting_for": waiting_for }));
+    }
+    // a reviewer on what the builder runs on is not the second pair of eyes its name promises
+    let runs = |r: &Value| (r["body"].clone(), r["model"].clone());
+    let other = roles.iter().find(|r| r["role"] == "builder").map(|r| (r["role"].clone(), runs(r)));
+    if let Some((builder, on)) = other {
+        for r in roles.iter_mut().filter(|r| r["role"] == "reviewer" && runs(r) == on) {
+            r["same_model_as"] = builder.clone();
+        }
+    }
+    let live = roles.iter().filter(|r| r["state"] != "stopped").count();
+    Ok(json!({ "team": team, "state": if live > 0 { "running" } else { "stopped" }, "helpers": log.running(team).len() - live, "roles": roles }))
+}
+
+fn print(teams: &[Value]) {
+    let text = |v: &Value| prompt::for_terminal(v.as_str().unwrap_or_default());
+    for t in teams {
+        let helpers = t["helpers"].as_u64().filter(|n| *n > 0).map(|n| format!(", with {n} helpers")).unwrap_or_default();
+        println!("{}: {}{helpers}", text(&t["team"]), text(&t["state"]));
+        for r in t["roles"].as_array().into_iter().flatten() {
+            let model = if r["model"] == r["body"] { String::new() } else { format!(" ({})", text(&r["model"])) };
+            let asked = if r["asked_model"] == r["model"] { String::new() } else { format!(", asked for {}", text(&r["asked_model"])) };
+            let same = if r["same_model_as"].is_null() { "" } else { ", the builder's own model: not an independent review" };
+            let waits = r["waiting_for"].as_str().map(|w| format!(": {}", prompt::for_terminal(w))).unwrap_or_default();
+            println!("  {:<12} {}{model}{asked}{same} · {}{waits}", text(&r["role"]), text(&r["body"]), text(&r["state"]));
+        }
+    }
+}
+
+pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
+    let log = Log::read(k)?;
+    let teams = log.teams().iter().map(|team| one(k, &log, team)).collect::<Result<Vec<_>>>()?;
+    match as_json {
+        true => println!("{}", crate::terminal_json(&serde_json::to_string_pretty(&teams)?)),
+        false if teams.is_empty() => print!("no team is here. To add one: `{NAME} team add <name>`, or the path of a folder. The index:\n{}", index()),
+        false => print(&teams),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The binary carries every file of `teams/`, and the list names every folder of it.
+    #[test]
+    fn the_index_is_the_folder() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teams");
+        let folders: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+        let listed: BTreeMap<String, String> = serde_json::from_str(INDEX).unwrap();
+        assert_eq!(listed.into_keys().collect::<HashSet<_>>(), folders.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect());
+        let mut count = 0;
+        for file in folders.iter().flat_map(|p| std::fs::read_dir(p).unwrap()).map(|e| e.unwrap().path()) {
+            let rel = file.strip_prefix(&root).unwrap().display().to_string();
+            assert!(FILES.iter().any(|(team, name, text)| rel == format!("{team}/{name}") && *text == std::fs::read_to_string(&file).unwrap()), "{rel} is not in the binary");
+            count += 1;
+        }
+        assert_eq!(count, FILES.len());
+        for team in folders.iter().map(|p| p.file_name().unwrap().to_str().unwrap()) {
+            let sizes: Vec<usize> = FILES.iter().filter(|f| f.0 == team).map(|f| f.2.len()).collect();
+            assert!(sizes.len() <= 10 && sizes.iter().sum::<usize>() <= 64 * 1024, "{team} is too large");
+        }
+        // one scoreboard, in two places
+        assert_eq!(include_str!("../../teams/hillclimb/scoreboard.py"), crate::SCOREBOARD);
+    }
+}

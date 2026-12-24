@@ -1,0 +1,24 @@
+{
+  "name": "reviewer",
+  "description": "A builder, and a cold reviewer on another model that reads each change the builder posts",
+  "spaces": [{ "name": "desk" }],
+  "agents": [
+    {
+      "name": "builder",
+      "body": "claude",
+      "seed": "builder.md",
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    },
+    {
+      "name": "reviewer",
+      "body": "codex",
+      "effort": "high",
+      "writes": false,
+      "seed": "reviewer.md",
+      "wakes_on": { "space": "desk", "tags": ["ready"] },
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    }
+  ]
+}

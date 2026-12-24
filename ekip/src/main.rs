@@ -21,6 +21,7 @@ mod tools;
 mod config_outbox;
 mod starter;
 mod steering;
+mod team;
 mod tui;
 
 #[derive(Parser)]
@@ -383,9 +384,25 @@ enum Command {
         /// Step 6h: skip spawning the built-in tidy agent (the periodic look-over) alongside the orchestrator. `--no-tidy` is the old name and still works.
         #[arg(long = "no-tidy", alias = "no-gardener")]
         no_tidy: bool,
+        /// Start with this team, or add it to the swarm that is here: a name from the index, or a folder. The words after it are what you ask of the team. See `ekip team add`.
+        #[arg(long, value_name = "TEAM", conflicts_with_all = ["harness", "starter", "mode"])]
+        team: Option<String>,
+        /// With --team: the body for one of its roles, as role=body or role=body:model. Repeatable.
+        #[arg(long, value_name = "ROLE=BODY", requires = "team")]
+        with: Vec<String>,
         /// In place of --harness: the command of the first agent's body, and its arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with = "harness")]
         command: Vec<String>,
+    },
+    /// Add a team to the swarm, or stop one, while its node runs or not
+    Team {
+        #[command(subcommand)]
+        action: TeamAction,
+    },
+    /// The teams here: their roles, what each runs on, and what each is doing or waiting for
+    Teams {
+        #[arg(long)]
+        json: bool,
     },
     /// Create an agent: a key, a journal, grants no wider than yours, a seed. A running node wakes it.
     Spawn {
@@ -681,6 +698,27 @@ enum Command {
     Verify,
     /// The swarm in a few lines
     Status,
+}
+
+#[derive(Subcommand)]
+enum TeamAction {
+    /// Add a team: a name from the index (`ekip teams` lists it), or a folder with a starter.json or just one page of words. With no swarm here, one is started with it. A stopped team comes back and goes on; one that is running is left as it is.
+    Add {
+        team: String,
+        /// What you ask of the team, in plain words. Its lead, or its first role, is told
+        words: Vec<String>,
+        /// The body for one of its roles, as role=body or role=body:model, such as reviewer=codex. Repeatable. When it is not ready here, the role runs on another and the team says so
+        #[arg(long, value_name = "ROLE=BODY")]
+        with: Vec<String>,
+        #[arg(long = "as")]
+        who: Option<String>,
+    },
+    /// Stop a team: its agents and everything they started, its schedules, watches and queued wakes. Its spaces and what is written in them stay
+    Stop {
+        team: String,
+        #[arg(long = "as")]
+        who: Option<String>,
+    },
 }
 
 /// The dials of a node, for `serve` and for `up`.
@@ -2597,11 +2635,39 @@ fn run(cli: &Cli) -> Result<()> {
     if let Command::Serve(args) = &cli.command {
         return serve(&folder, options_here(&folder, args)?);
     }
-    if let Command::Up { serve: args, who, harness, acp, name, label, read, starter, mode, orchestrator, no_tidy, make, energy, command } = &cli.command {
+    if let Command::Team { action: TeamAction::Add { team, words, with, who } } = &cli.command {
+        let Some(dir) = kernel::store::find(&folder) else {
+            // no swarm here: the same as `up --team`
+            let mut args = vec![NAME.to_string(), "--dir".into(), folder.display().to_string(), "up".into(), format!("--team={team}")];
+            args.extend(who.iter().map(|who| format!("--as={who}")).chain(with.iter().map(|with| format!("--with={with}"))));
+            if !words.is_empty() {
+                args.push("--".into());
+                args.extend(words.iter().cloned());
+            }
+            return run(&Cli::parse_from(args));
+        };
+        team::Team::find(team, words, with, dir.parent().unwrap_or(&folder))?.add(&folder, who.as_deref())?;
+        if !Kernel::open(&folder)?.store.is_served() {
+            println!("no node is running here: `{NAME} up` starts it, and the team with it");
+        }
+        return Ok(());
+    }
+    if let Command::Up { serve: args, who, harness, acp, name, label, read, starter, mode, orchestrator, no_tidy, team, with, make, energy, command } = &cli.command {
         if energy.is_some() {
             return Err(Error::Bad("energy is not built yet: it is a later step, and a ceiling that is accepted and not kept would say something untrue. What bounds a session today is its body's own caps (`body --turns --ms`: its turns, and how long it may stall) and `--session-cap`".into()));
         }
+        // read and checked before anything is made. The words after it are for the team
+        let team = team.as_deref().map(|team| team::Team::find(team, command, with, kernel::store::find(&folder).as_deref().and_then(std::path::Path::parent).unwrap_or(&folder))).transpose()?;
+        let command: &[String] = if team.is_some() { &[] } else { command };
         if kernel::store::find(&folder).is_some() {
+            if let Some(team) = team {
+                if !read.is_empty() || orchestrator.is_some() || *no_tidy {
+                    return Err(Error::Bad("--read, --orchestrator and --no-tidy are for a new swarm, and this folder has one".into()));
+                }
+                let opts = options_here(&folder, args)?;
+                team.add(&folder, who.as_deref())?;
+                return if *make { Ok(()) } else { serve_talking(&folder, opts, false) };
+            }
             let is_starter_dir = starter.as_deref().is_some_and(|p| p.is_dir());
             if is_starter_dir {
                 if harness.is_some() || !command.is_empty() || label.is_some() || !read.is_empty() || mode.is_some() || orchestrator.is_some() || *no_tidy {
@@ -2636,6 +2702,9 @@ fn run(cli: &Cli) -> Result<()> {
                 max_mentions: options.caps.mentions,
             };
             starter_up(&folder, who.as_deref(), read, starter.as_deref(), mode.unwrap_or_default(), orchestrator.as_deref(), *no_tidy, options.profile, caps)?;
+            if let Some(team) = team {
+                team.add(&folder, who.as_deref())?;
+            }
         } else {
             if !read.is_empty() || starter.is_some() || mode.is_some() || orchestrator.is_some() || *no_tidy {
                 return Err(Error::Bad("--read, --starter, --mode, --orchestrator and --no-tidy are for the starter, which `up` makes when no harness and no command is named".into()));
@@ -2712,6 +2781,9 @@ fn run(cli: &Cli) -> Result<()> {
     }
     let k = Kernel::open(&folder)?;
     match &cli.command {
+        Command::Team { action: TeamAction::Add { .. } } => unreachable!("handled above"),
+        Command::Team { action: TeamAction::Stop { team, who } } => team::stop(&k, who.as_deref(), team)?,
+        Command::Teams { json } => team::list(&k, *json)?,
         Command::Init { .. } | Command::Serve(_) | Command::Up { .. } | Command::Secret { .. } | Command::Login { .. } | Command::Harness { .. } => unreachable!("handled above"),
         Command::Pulse { .. } | Command::Map { .. } | Command::Topology { .. } | Command::Surface { .. } | Command::Share { .. } | Command::Join { .. } => unreachable!("handled above"),
         Command::Spawn { seed, body: runs, script, interpreter, name, label, grants, lens, sealed, no_writes, who } => {
