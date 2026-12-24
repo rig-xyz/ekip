@@ -4777,3 +4777,38 @@ seeds with those same values, so an unchanged folder raises no seed warning and 
 resume gets every documented placeholder. Nothing in the log changes, and no older build reads the
 file. A swarm started before the file was kept falls back to the placeholders a resume can find
 again: `{project}`, the three spaces and their ids.
+
+0.2.3: a resume is one write (`starter::whole`), so a node that is running sees all of the folder
+or none of it. Folder watches go last, since they are in a file and not in the log. An agent may
+also have `wakes_on: {"space", "tags"}`, a standing subscription signed with the agent's own key in
+the write that makes it; `writes: false`; and `lead: true`, which gives it spawn on the worker
+bodies and spaces it may make. An agent that never ran and holds a live subscription is not woken
+by its spawn (`triggers_seen`): its first wake is what it waits for.
+
+### Teams (`team.rs`, 0.2.3)
+
+A team is a starter folder added under a name, the folder's own. `ekip team add <folder>` puts that
+name before everything the folder declares: the space `desk` of the team `reviewer` is
+`reviewer.desk`, its agent `builder` has the key name `reviewer.builder` and the label
+`reviewer-builder` (a label takes no dot). `main`, `work` and `config` stay the swarm's. Seeds name
+spaces as the folder does (`{space_id:desk}`). The folder's `orchestrator` becomes the team's own
+`lead`, and the swarm's is not touched. The folder's budget and limits are not applied: there is
+one budget. A folder with no `starter.json` and one page (`.md` or `.txt`) is a lead with that page
+as its seed and one space, `desk`. Words after the name go to the lead, or else to the first agent.
+
+There is no list of teams, and no record of one. What belongs to a team is what carries its name,
+and every agent those started, by who signed each `agent` record. A stop undoes them all in one
+write and takes out the watches that write into the team's spaces, which is why a team's watch may
+write nowhere else. An undone agent stays undone, so adding the team again makes each role afresh,
+with a new key under the old name, in the same spaces. Its lead is told that it ran before, and a
+role with `wakes_on` looks once at what was posted while it was away.
+
+A role runs on the body its folder names, or the one given with `--with role=body[:model]`. When
+that body is not ready on this machine, it runs on one that no other role of the team has, if there
+is one. That is a line on screen and an event in `main` tagged `team` and `fallback`. Whether a
+harness takes a model's name is only known when a session starts, so a wrong model is not a
+fallback: it is a failed session.
+
+The teams that come with ekip are in `teams/`, with their list in `teams/index.json`, and are
+embedded in the binary. To add one, make its folder, a line in the list, and a line for each file in
+`FILES`; a test compares the three.

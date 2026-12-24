@@ -19,8 +19,18 @@ Format: 4 (opens 2, 3, 4).
 
 **A new on-disk format in a patch release, as an exception.** The rule in `docs/releasing.md` moves the minor number for a new format. The owner chose to ship this one in 0.2.3. A swarm you already have still opens, and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
 
+### Added
+
+- `ekip team add <name or folder> [words]` adds a team to a swarm while it runs, with its own agents and spaces, and starts a swarm when there is none. `ekip up --team` starts with one. A folder with one page of words is a team of one lead.
+- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there.
+- `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for. It says so when a reviewer runs on the builder's own model.
+- `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready runs on another, and says so on screen and in `#main`.
+- Two teams come with ekip: `reviewer`, a builder and a cold reviewer on another model, and `hillclimb`, the hill-climbing mode as a team.
+- An agent in a starter folder can say what wakes it (`wakes_on`), that it only reads the project (`writes: false`), and that it leads (`lead: true`).
+
 ### Changed
 
+- An agent given a subscription before its first session now waits for it, instead of running once as soon as it is made.
 - When a swarm was written by a newer ekip than yours, the refusal now says to install the latest release, and how.
 
 ### Security
@@ -30,6 +40,8 @@ Format: 4 (opens 2, 3, 4).
 
 ### Fixed
 
+- A starter folder applied to a running swarm appears all at once. Its first agents could wake before its last agents and its watches were there.
+- Watches added at the same moment by two commands are all kept. One could be lost.
 - `ekip undo` of a first dollar ceiling, set through a `configure` request, takes it away again. It used to say it was undone and leave the ceiling. In a swarm started before 0.2.3 the ceiling cannot be taken away: that undo now fails, says so, and leaves everything else the request changed as it is.
 - `ekip undo` of an older change to the budget or the dollar ceiling leaves a newer one in place. It used to put the old value back over it. (A change made by an older build is still undone the old way.)
 - The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was. The first open with this version can change it once more: see the top of this section.
