@@ -1265,3 +1265,15 @@ fn two_scripts_of_a_team_are_both_kept() {
         until(file, || b.events("both.yard", &["cmd"]).iter().any(|f| text(f).contains(&format!("from {file}"))));
     }
 }
+
+/// With every harness signed out, `ekip up --team` fails and leaves neither a swarm nor its state.
+#[test]
+fn a_swarm_made_for_a_team_that_cannot_run_is_not_left_behind() {
+    let b = Bench::new("nobody", &["claude", "codex"]);
+    write(&b.base.join("bin/node"), &format!("#!/bin/sh\nexec '{}' unsigned\n", env!("CARGO_BIN_EXE_fake-acp")));
+    let (ok, said) = b.run(&["up", "--make", "--as", "ada", "--team", "reviewer"]);
+    assert!(!ok && said.contains("no harness is ready") && said.contains("sign in to claude"), "{said}");
+    assert!(!b.dir.join(".ekip").exists());
+    let left: Vec<_> = std::fs::read_dir(&b.state).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir() && std::fs::read_dir(p).unwrap().next().is_some()).collect();
+    assert_eq!(left, Vec::<PathBuf>::new());
+}

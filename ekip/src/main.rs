@@ -2707,7 +2707,15 @@ fn run(cli: &Cli) -> Result<()> {
             };
             starter_up(&folder, who.as_deref(), read, starter.as_deref(), mode.unwrap_or_default(), orchestrator.as_deref(), *no_tidy, options.profile, caps)?;
             if let Some(team) = team {
-                team.add(&folder, who.as_deref())?;
+                if let Err(why) = team.add(&folder, who.as_deref()) {
+                    // the swarm was made for this team a moment ago, and nothing of it stays
+                    let store = Kernel::open(&folder)?.store;
+                    [&store.dir, &store.state, &store.habitats()].map(std::fs::remove_dir_all).into_iter().for_each(drop);
+                    return Err(why);
+                }
+                if !*make {
+                    println!("{NAME} was started here for it, in this terminal: leave it open. Ctrl-C stops it, and `{NAME} up` brings it back. All agents together may use {} million tokens a day: `{NAME} budget` shows and changes that", UP_BUDGET / 1_000_000);
+                }
             }
         } else {
             if !read.is_empty() || starter.is_some() || mode.is_some() || orchestrator.is_some() || *no_tidy {
