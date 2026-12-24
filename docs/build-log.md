@@ -3921,11 +3921,13 @@ line written around the kernel included, and what is a valid event is unchanged:
 written on such a grant stays.
 
 - *Where a person sees it.* `ekip holds`, Pulse and the page list it with the `ekip grant` command
-  that gives the same (`WaitingGrant::command`), and the cockpit says so once. The session that
-  wrote it is told the command too. It is listed until a person has given the same terms or its
-  receiver is undone. Whoever may give that grant may run it: there is no other approval. A spawn
-  or root grant from a sealed agent is limited to sealed agents, and a person's is not: `holds`
-  says so beside the command.
+  that gives exactly the same (`WaitingGrant::command`), and the cockpit says so once. The session
+  that wrote it is told the same. It is listed until a person has given the same terms or its
+  receiver is undone. Whoever may give that grant may run it: there is no other approval.
+- *Two terms the command cannot say*, so none is shown, and words say what to do instead
+  (`WaitingGrant::how`). A spawn grant that allows no body: with no `--body` a grant allows every
+  one. A spawn or root grant from a sealed agent, which makes only sealed agents: a person's is not
+  so limited. For a receiver that is itself recorded sealed the command is exact, and shown.
 - *Two that count.* A grant an agent gives itself (its journal, a space it made): without it a
   tainted session could not use the space it makes, nor its child keep a journal. And the grants a
   tainted session hands a child as it spawns it, without which it could not delegate at all: the

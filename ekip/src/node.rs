@@ -189,7 +189,7 @@ impl std::fmt::Display for Note {
             Note::Worktree { agent, what } => write!(f, "{agent} {what}"),
             Note::GaveUp { agent, tries } => write!(f, "{agent} failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why its last session failed (its harness's sign-in, its model's name), then wake it (`{} wake`)", crate::NAME),
             Note::Stuck { agent, gate, refused } => write!(f, "{agent} is stuck on the gate {gate}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it (`{} wake`)", crate::NAME),
-            Note::GrantWaits { agent, .. } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you give it yourself (`{} holds` shows it, and the command)", crate::NAME),
+            Note::GrantWaits { agent, .. } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you give it yourself (`{} holds` shows it, and what to do)", crate::NAME),
             Note::Scripts { opened, per_day } => write!(f, "script bodies opened {opened} sessions today, of {per_day} a day: no new one opens but one a person causes, until the day turns"),
             Note::Budget { used, per_day } => write!(f, "the day's budget is spent ({used} of {per_day} tokens, as the harnesses reported them): no new session opens but one a person causes, until the day turns or a person raises it (`{} budget <tokens>/day`)", crate::NAME),
             Note::Ceiling { spent, per_day } => write!(f, "the day's ceiling is all but spent ({spent} of {per_day} millionths of a dollar): no new session opens until the day turns or a person raises it (`{} ceiling`)", crate::NAME),

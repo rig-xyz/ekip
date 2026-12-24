@@ -34,8 +34,8 @@ pub mod tool {
 pub const SHAPED: &str = "Refused: this session started clean and has since read outside content. A lens or a repeating subscription set now would shape your later sessions, which start clean. Set it before you read outside content, or in your next session. A one-shot subscribe is allowed.";
 
 /// Said to the session whose grant counts for nothing.
-pub fn grant_waits(command: &str) -> String {
-    format!("This session has read outside content, so this grant gives nothing. If it is needed, ask a person to give it: `{command}` (`{} holds` shows them the same).", crate::NAME)
+pub fn grant_waits(how: &str) -> String {
+    format!("This session has read outside content, so this grant gives nothing. If it is needed, ask a person: {how} (`{} holds` shows them the same.)", crate::NAME)
 }
 
 pub const RESERVE: &str = "The day's spending is all but used up. Wrap up: write what you did, what you are waiting on and what comes next in your journal, subscribe for your next wake, and end. Until the day turns or a person raises the ceiling you may write only in your journal, and you may not spawn.";

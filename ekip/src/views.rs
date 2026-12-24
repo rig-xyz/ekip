@@ -495,7 +495,7 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
     for g in k.waiting_grants()?.into_iter().filter(|_| names.known) {
         let on = g.space.as_ref().map(|s| format!(" on {}", names.space(s))).unwrap_or_default();
         eye.push(json!({ "kind": "a grant waits for you", "key": g.by, "name": names.key(&g.by), "grant": g.id,
-                         "why": format!("{}{on} to {}, asked for after reading outside content, gives nothing until you give it yourself (`{}`)", g.what.as_str(), names.key(&g.to), g.command()) }));
+                         "why": format!("{}{on} to {}, asked for after reading outside content, gives nothing until a person gives it: {}", g.what.as_str(), names.key(&g.to), g.how()) }));
     }
     // step 6c: an agent stuck on a gate: a refusal no longer wakes it
     for agent in &agents {

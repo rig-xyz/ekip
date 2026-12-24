@@ -662,7 +662,7 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
             let id = session.give_with(&a.to, &give)?.id;
             let mut reply = json!({ "id": id });
             if let Some(g) = session.k.waiting_grants()?.iter().find(|g| g.id == id) {
-                reply["waiting"] = json!(crate::prompt::grant_waits(&g.command()));
+                reply["waiting"] = json!(crate::prompt::grant_waits(&g.how()));
             }
             Ok(reply)
         }

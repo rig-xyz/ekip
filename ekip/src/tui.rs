@@ -4199,7 +4199,7 @@ impl NodeNote {
                 alert: true,
                 notify: true,
                 agent: Some(agent.clone()),
-                said: "passed a permission on after reading outside content: it gives nothing until you give it yourself. `ekip holds` shows it, and the command".into(),
+                said: "passed a permission on after reading outside content: it gives nothing until you give it yourself. `ekip holds` shows it, and what to do".into(),
                 quoted: None,
             },
             Note::GaveUp { agent, tries } => NodeNote {

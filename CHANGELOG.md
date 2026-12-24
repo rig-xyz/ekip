@@ -26,7 +26,7 @@ Format: 4 (opens 2, 3, 4).
 ### Security
 
 - A record that makes a script agent, written into the log around ekip, is refused unless it shows that its writer could read the script. For swarms started with this version.
-- A permission an agent passes on after reading outside content now gives nothing. `ekip holds` lists it with the `ekip grant` command to run if you want it given: your own grant is what counts. An agent spawned in such a session still gets its permissions, and starts tainted as before. This holds for permissions already passed on this way in an existing swarm too.
+- A permission an agent passes on after reading outside content now gives nothing. `ekip holds` lists it with the `ekip grant` command that gives exactly the same, if you want it given: your own grant is what counts. Where no command can (a grant that allows no body, or one limited to sealed agents), it says so and what to do instead. An agent spawned in such a session still gets its permissions, and starts tainted as before. This holds for permissions already passed on this way in an existing swarm too.
 
 ### Fixed
 

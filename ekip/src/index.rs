@@ -188,18 +188,25 @@ pub struct WaitingGrant {
     pub bodies: Option<Vec<String>>,
     pub scripts: bool,
     pub spaces: Option<u64>,
+    /// Limited to sealed agents, for a receiver that is not sealed itself: a grant from a person
+    /// has no such limit.
     pub sealed_only: bool,
 }
 
 impl WaitingGrant {
-    /// What a person runs to give the same. Every word is an id, a number or a body's name.
-    pub fn command(&self) -> String {
+    /// What a person runs to give the same, or none when `ekip grant` cannot say these terms.
+    /// Every word is an id, a number or a body's name.
+    pub fn command(&self) -> Option<String> {
+        if !self.not_said().is_empty() {
+            return None;
+        }
         let mut line = format!("{} grant {} --to {}", crate::NAME, self.what.as_str(), self.to);
         if let Some(space) = &self.space {
             line += &format!(" --in {space}");
         }
         for body in self.bodies.iter().flatten() {
-            line += &format!(" --body {body}");
+            // with `=`, since the name of a body may start with a dash
+            line += &format!(" --body={body}");
         }
         if let Some(cap) = self.spaces {
             line += &format!(" --cap {cap}");
@@ -207,7 +214,31 @@ impl WaitingGrant {
         for (_, flag) in [(self.scripts, " --scripts"), (self.pass, " --pass")].iter().filter(|f| f.0) {
             line += flag;
         }
-        line + " --as <you>"
+        Some(line + " --as <you>")
+    }
+
+    /// What to tell a person who wants it given: the command, or why there is none and what to
+    /// do instead.
+    pub fn how(&self) -> String {
+        match self.command() {
+            Some(command) => format!("to give the same, a person runs `{command}`"),
+            None => format!("`{} grant` cannot give it as asked. {}", crate::NAME, self.not_said().join(" ")),
+        }
+    }
+
+    /// The terms `ekip grant` has no words for. Leaving one out would give more than was asked.
+    fn not_said(&self) -> Vec<String> {
+        let mut why = Vec::new();
+        if self.bodies.as_ref().is_some_and(Vec::is_empty) {
+            why.push(match self.scripts {
+                true => "It allows script agents and no body, and a grant that names no body allows every body. Instead, a person can choose the bodies to allow and name each with --body, beside --scripts.".to_string(),
+                false => "It allows no body, so it would let nothing be spawned, and a grant that names no body allows every body. It can be left as it is. To allow some, a person names each with --body.".to_string(),
+            });
+        }
+        if self.sealed_only && matches!(self.what, What::Spawn | What::Root) {
+            why.push(format!("It is limited to sealed agents, and a person's grant to this agent is not. Instead, a person can spawn a sealed agent (`{} spawn --sealed`) and give it the right: all it spawns is sealed.", crate::NAME));
+        }
+        why
     }
 }
 
@@ -481,7 +512,12 @@ impl Kernel {
                 let bodies: Option<String> = r.get(6)?;
                 Ok(WaitingGrant { id: r.get(0)?, by: r.get(1)?, to: r.get(2)?, what: What::parse(&r.get::<_, String>(3)?), space: r.get(4)?, pass: r.get(5)?, bodies: bodies.and_then(|b| serde_json::from_str(&b).ok()), scripts: r.get(7)?, spaces: r.get::<_, Option<i64>>(8)?.map(|n| n as u64), sealed_only: r.get(9)? })
             })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut waiting: Vec<WaitingGrant> = rows.collect::<rusqlite::Result<_>>()?;
+            for g in waiting.iter_mut().filter(|g| g.sealed_only) {
+                // a sealed receiver spawns only sealed agents on any grant
+                g.sealed_only = !self.sealed_key(&g.to)?;
+            }
+            Ok(waiting)
         })
     }
 

@@ -3297,10 +3297,9 @@ fn run(cli: &Cli) -> Result<()> {
             }
             for g in k.waiting_grants()? {
                 if *json {
-                    println!("{}", terminal_json(&json!({ "waiting_grant": g, "command": g.command() }).to_string()));
+                    println!("{}", terminal_json(&json!({ "waiting_grant": g, "command": g.command(), "how": g.how() }).to_string()));
                 } else {
-                    let limit = if g.sealed_only && matches!(g.what, What::Spawn | What::Root) { ". Its giver is sealed, so it was limited to sealed agents: given by you it is not" } else { "" };
-                    println!("{} grant gives nothing, tainted by {}: to give it yourself, `{}`{limit}", g.id, &g.by[..12], g.command());
+                    println!("{} grant gives nothing, tainted by {}: {}", g.id, &g.by[..12], g.how());
                 }
             }
             for card in k.cards(now_ms())? {

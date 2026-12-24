@@ -6,7 +6,7 @@ mod common;
 mod world;
 
 use common::*;
-use kernel::agent::{Agent, Give};
+use kernel::agent::{Agent, Give, Narrow};
 use kernel::{Error, Identity, Op, Refusal, What, KERNEL_SPACE};
 use serde_json::json;
 use world::*;
@@ -87,39 +87,156 @@ fn a_grant_from_a_tainted_session_waits_for_a_person() {
     assert!(writes(&w, "helper"));
 }
 
-/// Whatever the terms, the command shown gives the same: nothing is left waiting, and what the
-/// person gave says what the tainted session's grant said.
-#[test]
-fn the_command_a_person_is_shown_gives_the_same_terms() {
-    let w = world("waiting-terms");
-    let (lead, helper) = lead_and_helper(&w);
-    w.ada().give_with(&lead.key, &Give { what: What::Spawn, space: None, pass: true, bodies: None, scripts: true }).unwrap();
-    let spaces = w.ada().grant_spaces_passable(&lead.key, None, true).unwrap().id;
-    let session = w.as_agent("lead");
-    session.taint();
-    let bodies = Some(vec!["stand-in".to_string(), "other".to_string()]);
-    let terms = |e: &kernel::Event| match &e.body {
-        kernel::Body::Text(t) => serde_json::from_str::<serde_json::Value>(t).unwrap(),
-        _ => panic!(),
-    };
-    let capped = serde_json::to_string(&Op::Grant { to: helper.key.clone(), what: What::Space, space: None, pass: false, bodies: None, scripts: None, spaces: Some(3) }).unwrap();
-    let asked = [
-        session.grant(&helper.key, What::Read, Some(&w.board), true).unwrap(),
-        session.give_with(&helper.key, &Give { what: What::Spawn, space: None, pass: true, bodies, scripts: true }).unwrap(),
-        session.give_with(&helper.key, &Give::new(What::Spawn, None, false)).unwrap(),
-        session.give_with(&helper.key, &Give::new(What::Space, None, true)).unwrap(),
-        // no call lets an agent name a cap, and the record can say one
-        forge(&w.node.k, &w.node.k.store.load_agent_key("lead").unwrap(), KERNEL_SPACE, Some(&spaces), &capped, &[], None, None),
+/// What the holder of a name may do now, found by trying: what it reads, writes, spawns (each
+/// body, a script, open or sealed), how many spaces it makes, and what it passes on.
+fn may(w: &World, name: &str) -> Vec<String> {
+    let s = w.as_agent(name);
+    let third = Identity::generate().id();
+    let mut can = Vec::new();
+    let mut tried = |what: &str, yes: bool| can.extend(yes.then(|| what.to_string()));
+    let there = w.ada().emit(&w.board, "there", &[], &[], None, None).unwrap().id;
+    tried("read", s.fetch(&there).is_ok());
+    tried("write", s.emit(&w.board, "hello", &[], &[], None, None).is_ok());
+    let gives = [
+        Give::new(What::Root, None, false),
+        Give::new(What::Read, Some(&w.board), false),
+        Give::new(What::Write, Some(&w.board), false),
+        Give::new(What::Space, None, false),
+        Give::new(What::Spawn, None, false),
+        Give { bodies: Some(vec!["stand-in".into()]), ..Give::new(What::Spawn, None, false) },
+        Give { scripts: true, ..Give::new(What::Spawn, None, false) },
+        Give { bodies: Some(vec!["--pass".into()]), scripts: true, ..Give::new(What::Spawn, None, false) },
     ];
-    let waiting = w.node.k.waiting_grants().unwrap();
-    assert_eq!(waiting.iter().map(|g| &g.id).collect::<Vec<_>>(), asked.iter().map(|e| &e.id).collect::<Vec<_>>());
-    for (g, e) in waiting.iter().zip(&asked) {
-        person_types(&w, &g.command());
-        assert!(!w.node.k.waiting_grants().unwrap().iter().any(|left| left.id == g.id), "still waits after `{}`", g.command());
-        let last = lines(&w.node.k, &w.ada().id()).last().map(|l| serde_json::from_str::<kernel::Line>(l).unwrap().event).unwrap();
-        assert_eq!(terms(&last), terms(e));
+    for give in &gives {
+        tried(&format!("pass on {give:?}"), s.give_with(&third, give).is_ok());
     }
-    assert!(w.node.k.waiting_grants().unwrap().is_empty());
+    for body in ["stand-in", "--pass", "other"] {
+        if let Ok(child) = s.spawn(None, "", body, &[], None) {
+            tried(&format!("spawn {body}, sealed {}", child.sealed), true);
+        }
+    }
+    let script = w.ada().emit(&w.board, "true", &[], &[], None, None).unwrap().id;
+    w.ada().give_with(&s.id(), &Give::new(What::Read, Some(&w.board), false)).unwrap();
+    tried("spawn a script", s.spawn_script(None, None, "", "sh", &script, &[], None).is_ok());
+    let spaces = (0..10).filter(|n| s.create_space(&format!("{name}-{n}"), kernel::Rule::Open, None).is_ok()).count();
+    tried(&format!("make {spaces} spaces"), true);
+    can
+}
+
+/// A lead that may pass everything on, sealed or not.
+fn able_lead(w: &World, sealed: bool) -> Agent {
+    let sh = kernel::body::Interpreter { path: "/bin/sh".into(), read: vec![] };
+    kernel::body::set_interpreters(&w.node.k.store, &[("sh".to_string(), sh)].into()).unwrap();
+    let gives = [Give::new(What::Root, None, true), Give { scripts: true, ..Give::new(What::Spawn, None, true) }];
+    let narrow = Narrow { sealed, writes: None };
+    w.ada().spawn_narrowed(Some("lead"), None, "", "stand-in", None, None, narrow, &gives, None).unwrap()
+}
+
+/// Every kind of grant with every restriction it can carry: the command shown gives those terms
+/// and no others. The receiver may then do what a twin may that a person gave the same terms
+/// directly, and the request is no longer listed.
+#[test]
+fn the_command_a_person_is_shown_gives_exactly_what_was_asked() {
+    let bodies = |names: &[&str]| Some(strings(names));
+    let mut cases = Vec::new();
+    for pass in [false, true] {
+        cases.extend([What::Root, What::Read, What::Write].map(|what| (what, None, false, None, pass)));
+        cases.extend([None, Some(1), Some(3), Some(9)].map(|cap| (What::Space, None, false, cap, pass)));
+        for scripts in [false, true] {
+            // the name of a body may look like a flag
+            cases.extend([None, bodies(&["stand-in"]), bodies(&["stand-in", "--pass"])].map(|b| (What::Spawn, b, scripts, None, pass)));
+        }
+    }
+    for (n, (what, bodies, scripts, cap, pass)) in cases.into_iter().enumerate() {
+        let w = world(&format!("waiting-exact-{n}"));
+        let lead = able_lead(&w, false);
+        let [helper, twin] = ["helper", "twin"].map(|name| w.ada().spawn(Some(name), "", "stand-in", &[], None).unwrap());
+        let op = |to: &Agent| Op::Grant { to: to.key.clone(), what, space: what.on_a_space().then(|| w.board.clone()), pass, bodies: bodies.clone(), scripts: scripts.then_some(true), spaces: cap };
+        // written as a record: no call lets an agent name a cap
+        let spaces = w.ada().grant_spaces_passable(&lead.key, Some(9), true).unwrap().id;
+        let via = if what == What::Space { spaces } else { grant_to(&w, &lead.key, if what == What::Spawn { what } else { What::Root }) };
+        let refs: Vec<String> = what.on_a_space().then(|| w.board.clone()).into_iter().collect();
+        let asked = forge(&w.node.k, &w.node.k.store.load_agent_key("lead").unwrap(), KERNEL_SPACE, Some(&via), &serde_json::to_string(&op(&helper)).unwrap(), &refs, None, None);
+        let waiting = w.node.k.waiting_grants().unwrap();
+        assert_eq!(waiting.iter().map(|g| &g.id).collect::<Vec<_>>(), [&asked.id], "{:?}", w.node.k.rejected());
+        let command = waiting[0].command().unwrap_or_else(|| panic!("{:?}: {}", op(&helper), waiting[0].how()));
+        person_types(&w, &command);
+        assert!(w.node.k.waiting_grants().unwrap().is_empty(), "still waits after `{command}`");
+        let given = lines(&w.node.k, &w.ada().id()).last().map(|l| serde_json::from_str::<kernel::Line>(l).unwrap().event).unwrap();
+        let kernel::Body::Text(given) = given.body else { panic!() };
+        assert_eq!(given, serde_json::to_string(&op(&helper)).unwrap(), "`{command}`");
+        match what {
+            What::Space => w.ada().grant_spaces_passable(&twin.key, cap, pass).unwrap(),
+            _ => w.ada().give_with(&twin.key, &Give { what, space: what.on_a_space().then(|| w.board.clone()), pass, bodies: bodies.clone(), scripts }).unwrap(),
+        };
+        assert_eq!(may(&w, "helper"), may(&w, "twin"), "`{command}`");
+    }
+}
+
+/// The record of the grant of `what` that `to` holds from a person.
+fn grant_to(w: &World, to: &str, what: What) -> String {
+    let given = lines(&w.node.k, &w.ada().id()).into_iter().map(|l| serde_json::from_str::<kernel::Line>(&l).unwrap().event);
+    let is = |e: &kernel::Event| matches!(&e.body, kernel::Body::Text(t) if matches!(serde_json::from_str(t), Ok(Op::Grant { to: t, what: w, .. }) if t == to && w == what));
+    given.into_iter().find(is).unwrap().id
+}
+
+/// No command is shown where it would give more than was asked, in any of the places that show
+/// one: they say so in words.
+fn has_no_command(w: &World, says: &[&str]) {
+    let waiting = w.node.k.waiting_grants().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].command(), None);
+    let pulse = kernel::views::pulse(&w.node.k, 10).unwrap();
+    let eye = pulse["eye"].as_array().unwrap().iter().find(|e| e["grant"] == json!(waiting[0].id)).unwrap()["why"].as_str().unwrap().to_string();
+    let held = String::from_utf8(ekip(w, &["holds"]).stdout).unwrap();
+    let told = kernel::prompt::grant_waits(&waiting[0].how());
+    for said in [eye, held, told] {
+        assert!(!said.contains("grant spawn") && !said.contains("grant root"), "a broader command: {said}");
+        assert!(says.iter().all(|s| said.contains(s)), "{said}");
+    }
+    let line = String::from_utf8(ekip(w, &["holds", "--json"]).stdout).unwrap();
+    let line: serde_json::Value = line.lines().map(|l| serde_json::from_str(l).unwrap()).find(|v: &serde_json::Value| v.get("waiting_grant").is_some()).unwrap();
+    assert!(line["command"].is_null() && line["how"] == json!(waiting[0].how()), "{line}");
+}
+
+/// `ekip grant` with no `--body` allows every body, so it cannot say "none".
+#[test]
+fn a_spawn_grant_that_allows_no_body_is_shown_with_no_command() {
+    for (n, (scripts, pass)) in [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate() {
+        let w = world(&format!("waiting-no-body-{n}"));
+        able_lead(&w, false);
+        let helper = w.ada().spawn(Some("helper"), "", "stand-in", &[], None).unwrap();
+        let lead = w.as_agent("lead");
+        lead.taint();
+        lead.give_with(&helper.key, &Give { what: What::Spawn, space: None, pass, bodies: Some(vec![]), scripts }).unwrap();
+        has_no_command(&w, &["cannot give it as asked", "allows every body", if scripts { "beside --scripts" } else { "can be left as it is" }]);
+    }
+}
+
+/// What a sealed agent passes on makes only sealed agents, and a person's grant is not so
+/// limited, unless its receiver is sealed too.
+#[test]
+fn a_grant_limited_to_sealed_agents_has_a_command_only_for_a_sealed_receiver() {
+    for (n, what) in [What::Spawn, What::Root].into_iter().enumerate() {
+        for sealed in [false, true] {
+            let mut w = world(&format!("waiting-sealed-{n}-{sealed}"));
+            able_lead(&w, true);
+            let helper = w.ada().spawn_narrowed(Some("helper"), None, "", "stand-in", None, None, Narrow { sealed, writes: None }, &[], None).unwrap();
+            w.advance(SETTLE);
+            let lead = w.as_agent("lead");
+            lead.taint();
+            lead.give_with(&helper.key, &Give::new(what, None, true)).unwrap();
+            if !sealed {
+                has_no_command(&w, &["cannot give it as asked", "limited to sealed agents", "ekip spawn --sealed"]);
+                continue;
+            }
+            let command = w.node.k.waiting_grants().unwrap()[0].command().unwrap();
+            person_types(&w, &command);
+            assert!(w.node.k.waiting_grants().unwrap().is_empty());
+            let kid = w.as_agent("helper").spawn(Some("kid"), "", "stand-in", &[], None).unwrap();
+            assert!(kid.sealed, "`{command}` gave more than was asked");
+        }
+    }
 }
 
 /// Nobody is asked about a grant to an agent that is no more.
