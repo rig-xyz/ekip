@@ -4800,10 +4800,13 @@ spaces as the folder does (`{space_id:desk}`). The folder's `orchestrator` becom
 one budget, and the addition says so. A folder with no `starter.json` and one page (`.md` or `.txt`) is a lead with that page
 as its seed and one space, `desk`. Words after the name go to the lead, or else to the first agent.
 
-There is no list of teams, and no record of one. What belongs to a team is what carries its name,
-and every agent those started, by who signed each `agent` record. A stop undoes them all in one
-write and takes out the watches that write into the team's spaces, which is why a team's watch may
-write nowhere else. An undone agent stays undone, so adding the team again makes each role afresh,
+There is no list of teams and no new record for one. In the write that makes the agents, `team add`
+posts one line in `main` as the person, tagged `team`, `added` and `team:<name>`, with the agents'
+records in refs and `watch:<key>` for each watch it put in. The latest such post by a person says
+which agents are the team's roles and which watches are its own. A name with a dot says nothing: an
+agent called `legacy.bot` is no team, and neither is a watch a person put into a team's space. What
+the roles started is found by who signed each `agent` record. A stop undoes them all in one write
+and takes out those watches. An undone agent stays undone, so adding the team again makes each role afresh,
 with a new key under the old name, in the same spaces. Its lead is told that it ran before, and a
 role with `wakes_on` looks once at what was posted while it was away.
 

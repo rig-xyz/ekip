@@ -1,15 +1,16 @@
 //! Teams (0.2.3): `ekip team add`, `ekip team stop`, `ekip teams`.
 //!
 //! A team is a starter folder added under a name. Its agents and spaces are named
-//! `<team>.<name>`, and that is all that says what belongs to it, with what the log says each of
-//! its agents started: there is no list of teams and no record of one. A folder that holds only
-//! a page of words is one lead with that page as its seed.
+//! `<team>.<name>` for people to read. What says that an agent is a role of a team is the post in
+//! which the person's addition names it (`Mark`), written with the agents themselves; the rest is
+//! what the log says each of them started. A folder that holds only a page of words is one lead
+//! with that page as its seed.
 
 use crate::starter::{self, AgentSpec, ApplyReport, LoadedStarter, Manifest, OrchestratorSpec, RawSeed};
 use crate::{prompt, NAME, WORK_SPACE};
 use kernel::agent::{label_ok, Agent, LABEL_RULE};
 use kernel::body;
-use kernel::{Cursor, Error, Filter, Kernel, Result};
+use kernel::{Cursor, Error, Filter, Kernel, Origin, Result, Session};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ const FILES: &[(&str, &str, &str)] = &[
     ("hillclimb", "scoreboard.py", include_str!("../../teams/hillclimb/scoreboard.py")),
 ];
 
+/// The tags of the post that says a person added a team, with `team:<name>`.
+const ADDED: [&str; 2] = ["team", "added"];
 const LEAD: &str = "lead";
 const AGAIN: &str = "This team ran here before and was stopped. First read what is already in your spaces: go on from it, finish what was left unfinished, and do nothing twice.";
 
@@ -133,18 +136,21 @@ impl Team {
         let mut report = ApplyReport::default();
         let mut replaced = Vec::new();
         let (mut fell_back, mut added) = (Vec::new(), false);
-        let before = Log::read(&k)?;
+        let before = Log::read(&k, &me)?;
         if !before.roles(&self.name).iter().any(|(_, a)| before.live.contains(&a.id)) {
             // before the write: a harness is asked whether it takes the model a role names
             fell_back = self.choose_bodies(&k, &project)?;
         }
         let done = starter::whole(&k, &mut report, |report| {
-            let before = Log::read(&k)?;
+            let before = Log::read(&k, &me)?;
             let ran = before.roles(&self.name);
             if ran.iter().any(|(_, a)| before.live.contains(&a.id)) {
                 return Ok(());
             }
             added = true;
+            if let Some(a) = self.loaded.manifest.agents.iter().find(|a| k.store.has_any(&a.name) && !ran.iter().any(|(name, _)| *name == a.name)) {
+                return Err(bad(format!("\"{}\" is here already and is no part of a team \"{}\": give the team's folder another name", a.name, self.name)));
+            }
             self.loaded.check_seed_sizes(|raw| fill.apply(raw))?;
             if !ran.is_empty() {
                 // stopped: the roles are made afresh under the names they had
@@ -164,6 +170,7 @@ impl Team {
                     k.session(k.store.load_agent_key(&a.name)?).subscribe_from(&filter, None, &Cursor::default())?;
                 }
             }
+            self.mark(&k, &me, &spaces, report)?;
             for f in &fell_back {
                 if let (Some(main), Ok(key)) = (spaces.get(prompt::FIRST_SPACE), k.store.load_agent_key(&f.agent)) {
                     me.emit(main, json!({ "role": role_of(&f.agent), "asked_model": f.asked, "used_model": f.used, "says": f.says(&self.name) }).to_string(), &[], &["team".into(), "fallback".into(), f.agent.clone(), format!("asked:{}", f.asked), format!("for:{}", key.id())], None, None)?;
@@ -188,7 +195,22 @@ impl Team {
         for f in &fell_back {
             println!("{}", prompt::for_terminal(&f.says(&self.name)));
         }
-        print(&[one(&k, &Log::read(&k)?, &self.name)?]);
+        print(&[one(&k, &me, &Log::read(&k, &me)?, &self.name)?]);
+        Ok(())
+    }
+
+    /// Say in the main space that a person added this team, and which agents and watches it is.
+    fn mark(&self, k: &Kernel, me: &Session<'_>, spaces: &BTreeMap<String, String>, report: &ApplyReport) -> Result<()> {
+        let names = &report.agents_spawned;
+        let place = spaces.get(prompt::FIRST_SPACE).or_else(|| spaces.get(&self.loaded.manifest.spaces.first()?.name));
+        let place = place.ok_or_else(|| bad("a team needs a space: this swarm has no main space and the folder declares none"))?;
+        let keys: HashSet<String> = names.iter().map(|name| Ok(k.store.load_agent_key(name)?.id())).collect::<Result<_>>()?;
+        let refs: Vec<String> = k.agents()?.into_iter().filter(|a| keys.contains(&a.key)).map(|a| a.id).collect();
+        let mut tags: Vec<String> = ADDED.map(String::from).into();
+        tags.push(format!("team:{}", self.name));
+        tags.extend(report.watch_keys.iter().map(|key| format!("watch:{key}")));
+        let roles: Vec<&str> = names.iter().map(|name| role_of(name)).collect();
+        me.emit(place, format!("The team {} was added: {}.", self.name, roles.join(", ")), &refs, &tags, None, None)?;
         Ok(())
     }
 
@@ -322,8 +344,17 @@ fn role_of(agent: &str) -> &str {
     agent.split_once('.').map_or(agent, |(_, role)| role)
 }
 
-/// What names and the log say of agents, read once.
+/// What the latest addition of a team says it is.
+struct Mark {
+    /// The records of its roles.
+    roles: HashSet<String>,
+    /// The names of the keys its watches write with.
+    watches: HashSet<String>,
+}
+
+/// What the log says of teams and agents, read once.
 struct Log {
+    marks: BTreeMap<String, Mark>,
     /// Every agent there ever was, each after the one that started it.
     ever: Vec<Agent>,
     /// The records of those that were not undone.
@@ -333,19 +364,26 @@ struct Log {
 }
 
 impl Log {
-    fn read(k: &Kernel) -> Result<Log> {
+    fn read(k: &Kernel, me: &Session<'_>) -> Result<Log> {
         let names = k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
-        Ok(Log { ever: k.agents_ever()?, live: k.agents()?.into_iter().map(|a| a.id).collect(), names })
+        // a person's own words only: an agent cannot make a team of another agent
+        let filter = Filter { tags: ADDED.map(String::from).into(), origin: Some(Origin::Person), ..Filter::default() };
+        let mut marks = BTreeMap::new();
+        for post in me.query(&filter, &Cursor::default(), 10_000)?.0 {
+            let tagged = |what: &str| post.event.tags.iter().filter_map(|t| t.strip_prefix(what)).map(String::from).collect::<Vec<_>>();
+            for team in tagged("team:") {
+                marks.insert(team, Mark { roles: post.event.refs.iter().cloned().collect(), watches: tagged("watch:").into_iter().collect() });
+            }
+        }
+        Ok(Log { marks, ever: k.agents_ever()?, live: k.agents()?.into_iter().map(|a| a.id).collect(), names })
     }
     /// The roles of a team, running or not, by the names of their keys.
     fn roles(&self, team: &str) -> Vec<(&str, &Agent)> {
-        self.ever.iter().filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).filter(|(name, _)| name.split_once('.').is_some_and(|(t, _)| t == team)).collect()
+        let Some(mark) = self.marks.get(team) else { return Vec::new() };
+        self.ever.iter().filter(|a| mark.roles.contains(&a.id)).filter_map(|a| Some((self.names.get(&a.key)?.as_str(), a))).collect()
     }
-    fn teams(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.ever.iter().filter_map(|a| self.names.get(&a.key)?.split_once('.')).map(|(team, _)| team.to_string()).filter(|t| label_ok(t)).collect();
-        out.sort();
-        out.dedup();
-        out
+    fn teams(&self) -> Vec<&str> {
+        self.marks.keys().map(String::as_str).filter(|team| !self.roles(team).is_empty()).collect()
     }
     /// The roles, everything they started, and everything that started, that still runs.
     fn running(&self, team: &str) -> Vec<&Agent> {
@@ -359,24 +397,18 @@ impl Log {
     }
 }
 
-/// The team's own spaces: their ids and names.
-fn spaces_of(k: &Kernel, team: &str) -> Result<HashMap<String, String>> {
-    let all = kernel::views::Names::of(k, true)?.all_spaces();
-    Ok(all.into_iter().filter(|(_, name)| name.split_once('.').is_some_and(|(t, _)| t == team)).collect())
-}
-
 /// End what a team runs, inside a write. An undone agent is not woken, its open session is ended
 /// by the node, and what it subscribed to and was waiting for goes with it.
-fn end(k: &Kernel, me: &kernel::Session<'_>, log: &Log, team: &str) -> Result<usize> {
+fn end(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<usize> {
     let running = log.running(team);
     for agent in &running {
         me.undo(&agent.id)?;
     }
-    let spaces = spaces_of(k, team)?;
+    let not_its = |key: &String| !log.marks[team].watches.contains(key);
     let (mut folders, mut commands) = (kernel::watch::watches(&k.store.state)?, kernel::watch::cmd_watches(&k.store.state)?);
     let before = folders.len() + commands.len();
-    folders.retain(|w| !spaces.contains_key(&w.space));
-    commands.retain(|w| !spaces.contains_key(&w.space));
+    folders.retain(|w| not_its(&w.key));
+    commands.retain(|w| not_its(&w.key));
     let watches = before - folders.len() - commands.len();
     if watches > 0 {
         kernel::watch::set_watches(&k.store.state, &folders)?;
@@ -388,7 +420,7 @@ fn end(k: &Kernel, me: &kernel::Session<'_>, log: &Log, team: &str) -> Result<us
 pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
     let me = k.session_as(&starter::resume_person(k, who)?)?;
     let ended = k.batch(|| {
-        let log = Log::read(k)?;
+        let log = Log::read(k, &me)?;
         if log.roles(team).is_empty() {
             return Err(bad(format!("there is no team \"{team}\" here (there is: {})", log.teams().join(", "))));
         }
@@ -435,11 +467,10 @@ fn waits(k: &Kernel, a: &Agent, names: &HashMap<String, String>) -> Result<Strin
 }
 
 /// One team, as `ekip teams --json` prints it.
-fn one(k: &Kernel, log: &Log, team: &str) -> Result<Value> {
+fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
     let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
-    let me = k.session_as(&starter::resume_person(k, None)?)?;
-    let fallbacks = me.query(&Filter { tags: vec!["team".into(), "fallback".into()], ..Filter::default() }, &Cursor::default(), 10_000)?.0;
+    let fallbacks = me.query(&Filter { tags: vec!["team".into(), "fallback".into()], origin: Some(Origin::Person), ..Filter::default() }, &Cursor::default(), 10_000)?.0;
     let mut roles = Vec::new();
     for (name, a) in log.roles(team) {
         let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
@@ -491,8 +522,9 @@ fn print(teams: &[Value]) {
 }
 
 pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
-    let log = Log::read(k)?;
-    let teams = log.teams().iter().map(|team| one(k, &log, team)).collect::<Result<Vec<_>>>()?;
+    let me = k.session_as(&starter::resume_person(k, None)?)?;
+    let log = Log::read(k, &me)?;
+    let teams = log.teams().iter().map(|team| one(k, &me, &log, team)).collect::<Result<Vec<_>>>()?;
     match as_json {
         true => println!("{}", crate::terminal_json(&serde_json::to_string_pretty(&teams)?)),
         false if teams.is_empty() => print!("no team is here. To add one: `{NAME} team add <name>`, or the path of a folder. The index:\n{}", index()),

@@ -22,7 +22,7 @@ Format: 4 (opens 2, 3, 4).
 ### Added
 
 - `ekip team add <name or folder> [words]` adds a team to a swarm while it runs, with its own agents and spaces, and starts a swarm when there is none. `ekip up --team` starts with one. A folder with one page of words is a team of one lead.
-- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there.
+- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Only what `team add` made belongs to a team, whatever other agents are called.
 - `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for. It says so when a reviewer runs on the builder's own model.
 - `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready runs on another, and says so on screen and in `#main`.
 - Four teams come with ekip: `reviewer`, a builder and a cold reviewer on another model; `hillclimb`, the hill-climbing mode as a team; `quality`, the quality playbook as a team, with no launcher; and `build`, a coordinator, an implementer, a verifier and a reviewer, each on its own harness. [How teams work](docs/teams.md).

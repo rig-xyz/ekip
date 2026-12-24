@@ -757,3 +757,48 @@ fn a_refused_folder_leaves_no_watch_behind() {
     b.ok(&["team", "add", &late]);
     assert_eq!((kernel::watch::watches(&state).unwrap().len(), kernel::watch::cmd_watches(&state).unwrap().len()), (2, 1));
 }
+
+/// What makes an agent a role of a team is that a person's `team add` made it: an agent whose name
+/// has a dot, a watch a person put into a team's space, and a post in which an agent says that
+/// another is a team are none of a team's.
+#[test]
+fn only_what_an_addition_made_belongs_to_a_team() {
+    let b = Bench::crew("belongs", &[]);
+    let agent = |name: &str| json!({ "name": name, "label": "bot", "body": "claude", "seed_json": {}, "read": ["main"], "write": ["main"] });
+    b.ok(&["up", "--make", "--as", "ada", "--starter", &b.folder("plain", &json!({ "agents": [agent("legacy.bot"), agent("busy.other")] }), &[])]);
+    let live = |name: &str| {
+        let k = b.k();
+        k.agent_of(&k.store.load_agent_key(name).unwrap().id()).unwrap()
+    };
+    assert!(b.teams().is_empty());
+    let (ok, said) = b.run(&["team", "stop", "legacy", "--as", "ada"]);
+    assert!(!ok && said.contains("no team \"legacy\""), "{said}");
+    // an agent does not make a team of another by saying so
+    let bot = live("legacy.bot").unwrap();
+    {
+        let k = b.k();
+        let main = k.space_id("main").unwrap();
+        let tags = ["team", "added", "team:legacy"].map(String::from);
+        k.session(k.store.load_agent_key("busy.other").unwrap()).emit(&main, "mine", &[], &tags, None, None).unwrap();
+    }
+    assert!(b.teams().is_empty());
+
+    let folder = |name: &str| b.folder(name, &json!({ "spaces": [{ "name": "yard" }], "watches": [{ "folder": "src", "space": "yard" }], "agents": [agent("worker")] }), &[]);
+    b.ok(&["team", "add", &folder("busy")]);
+    assert_eq!(b.team("busy")["roles"].as_array().unwrap().len(), 1);
+    // a person's own watch into the team's space stays when the team goes
+    std::fs::create_dir_all(b.dir.join("more")).unwrap();
+    b.ok(&["watch", "more", "--in", "busy.yard", "--as", "ada"]);
+    b.ok(&["team", "stop", "busy"]);
+    let left: Vec<PathBuf> = kernel::watch::watches(&b.k().store.state).unwrap().into_iter().map(|w| w.folder).collect();
+    assert_eq!(left, [std::fs::canonicalize(b.dir.join("more")).unwrap()]);
+    assert_eq!((live("legacy.bot"), live("busy.worker")), (Some(bot), None));
+    assert!(live("busy.other").is_some());
+
+    // and a team cannot take over an agent that is there
+    let records = b.records();
+    let taken = b.folder("legacy", &json!({ "agents": [agent("bot")] }), &[]);
+    let (ok, said) = b.run(&["team", "add", &taken]);
+    assert!(!ok && said.contains("another name"), "{said}");
+    assert_eq!(records, b.records());
+}
