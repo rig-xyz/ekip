@@ -23,6 +23,7 @@ Format: 4 (opens 2, 3, 4).
 
 ### Security
 
+- A record that makes a script agent, written into the log around ekip, is refused unless it shows that its writer could read the script. For swarms started with this version.
 - A permission an agent passes on after reading outside content now gives nothing until you approve it: `ekip holds` lists it, `ekip admit <id>` gives it, and it lapses after 48 hours. An agent spawned in such a session still gets its permissions, and starts tainted as before. Grants already passed on this way in an existing swarm wait too.
 
 ### Fixed

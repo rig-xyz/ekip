@@ -532,7 +532,11 @@ impl Session<'_> {
                 return bad("sealed is a field of format 3, and this swarm is of format 2");
             }
             let op = Op::Agent { key: key.id(), body: body.to_string(), seed: seed.to_string(), label: label.map(String::from), script: script.map(String::from), model: model.map(String::from), effort: effort.map(String::from), sealed: sealed.then_some(true), writes: narrow.writes };
-            let record = self.record(Some(via), &op, &[])?.id;
+            let rests_on = match script {
+                Some(item) if k.format()? >= 4 => k.script_refs(&me, item)?.ok_or(Refusal::RefNotFetchable)?,
+                _ => Vec::new(),
+            };
+            let record = self.record(Some(via), &op, &rests_on)?.id;
             // what the new key signs here was chosen by the caller: it carries the caller's taint
             let child = k.session(key.clone());
             if self.tainted() {

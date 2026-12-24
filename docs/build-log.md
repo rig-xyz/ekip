@@ -4721,6 +4721,13 @@ canonical form, the tags and the stamp are as they were.
   grant in `refs`, as for `ceiling`). From there to the next `ceiling` in the merged order there
   is none. Undo of the first ceiling writes it. In an older swarm that undo fails and says the
   ceiling stays, and the action's card reads as not taken back.
+- *A script agent's record* (`agent` with `script`) names in `refs` the item, an event that is the
+  item or carries it (as its body, or in its own `refs`), and a grant of the writer's, root or
+  read, on that event's space. When the item is the event, it is named once. A line that does not
+  is not valid, so the index asks what the call asks. Two things only the call checks, as they
+  are this node's to know and nodes must agree on what is valid: that this node stamped the
+  carrying event, and that the grant still counts (`HOLDS`). In an older swarm the record is as
+  it was, with no refs and no such rule.
 - `tests/format4.rs` opens `tests/fixtures/format3.txt`, lines written by the library of 0.2.2.
 
 ### Undo of a budget or a ceiling (0.2.3)

@@ -32,7 +32,6 @@ One line each. Picked up when a step touches that code, or before anything is sh
 | step-6a | A check that starts a process in a session of its own can leave the node's reader thread blocked on the pipe; the node itself waits half a second at most | `src/gate.rs` |
 | stage A | A seed is at most 4096 bytes, and a flow for one kind of work fills most of it. A playbook longer than that needs to be a file or a stored item the orchestrator reads | `starter/` |
 | stage A | The starter's orchestrator reads the builder's notes and writes the outward action itself, so taint from a refusal's output reaches the action. A shipper that reads only admitted artifacts would keep delayed kinds from being held | `ekip-live/stage-a/starter.md` |
-| step-6d | A script's item is checked as fetchable at the call, not in the index: put the item in the record's `refs` so a forged line is held to the same rule | `src/index.rs` |
 
 ## From the owner
 

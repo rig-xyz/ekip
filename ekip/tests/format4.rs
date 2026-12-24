@@ -7,7 +7,7 @@ use kernel::agent::Give;
 use kernel::body::Interpreter;
 use kernel::meter::Ceiling;
 use kernel::store::{self, Store};
-use kernel::{Identity, Item, Kernel, Line, Setup, What, KERNEL_SPACE};
+use kernel::{Identity, Item, Kernel, Line, Rule, Setup, What, KERNEL_SPACE};
 use std::collections::BTreeMap;
 
 /// The lines a build of 0.2.2 (`main` at 2a024c8, format 3) wrote: a person, a script agent, a
@@ -87,4 +87,63 @@ fn only_a_root_person_lifts_the_ceiling_and_only_in_format_4() {
     old.rebuild().unwrap();
     assert!(old.rejected().unwrap()[0].2.contains("format 4"), "{:?}", old.rejected());
     assert_eq!(old.ceiling().unwrap().unwrap().per_day, 20_000_000);
+}
+
+/// The refs of the agent record with this id.
+fn refs_of(k: &Kernel, id: &str) -> Vec<String> {
+    let Item::Event(found) = k.session_as("ada").unwrap().fetch(id).unwrap() else { panic!("an event") };
+    found.event.refs
+}
+
+#[test]
+fn a_forged_script_item_is_refused_on_replay() {
+    let k = Kernel::init(&folder("format-4-script"), "ada").unwrap();
+    let ada = k.session_as("ada").unwrap();
+    let board = ada.create_space("board", Rule::Open, None).unwrap();
+    let secret = ada.create_space("secret", Rule::Open, None).unwrap();
+    kernel::body::set_interpreters(&k.store, &BTreeMap::from([("sh".to_string(), Interpreter { path: "/bin/sh".into(), read: vec![] })])).unwrap();
+    let maker = Identity::generate();
+    k.store.save_key("maker", &maker).unwrap();
+    let read = ada.grant(&maker.id(), What::Read, Some(&board), false).unwrap().id;
+    let mut scripts = Give::new(What::Spawn, None, false);
+    scripts.scripts = true;
+    let spawn = ada.give_with(&maker.id(), &scripts).unwrap().id;
+    let small = ada.emit(&board, "echo small", &[], &[], None, None).unwrap().id;
+    let large = ada.emit(&board, "echo large # ".repeat(1000).as_str(), &[], &[], None, None).unwrap();
+    let blob = large.body.blob().unwrap().to_string();
+    let hidden = ada.emit(&secret, "echo hidden", &[], &[], None, None).unwrap().id;
+
+    // the call names what the record rests on, and the rebuilt index takes it: an event, a blob,
+    // and for a person who holds root
+    let by_maker = k.session_as("maker").unwrap();
+    let one = by_maker.spawn_script(Some("one"), None, "", "sh", &small, &[], None).unwrap();
+    assert_eq!(refs_of(&k, &one.id), [small.clone(), read.clone()]);
+    let two = by_maker.spawn_script(Some("two"), None, "", "sh", &blob, &[], None).unwrap();
+    assert_eq!(refs_of(&k, &two.id), [blob.clone(), large.id.clone(), read.clone()]);
+    ada.spawn_script(Some("three"), None, "", "sh", &hidden, &[], None).unwrap();
+    assert!(by_maker.spawn_script(Some("four"), None, "", "sh", &hidden, &[], None).is_err());
+    let live = k.dump().unwrap();
+    k.rebuild().unwrap();
+    assert_eq!(k.dump().unwrap(), live);
+    assert!(k.rejected().unwrap().is_empty(), "{:?}", k.rejected());
+
+    // written around the kernel: naming nothing, naming the item alone, with a grant on another
+    // space, and with an event that does not carry it
+    let forged = |item: &str, refs: &[&String]| {
+        let op = serde_json::json!({ "op": "agent", "key": Identity::generate().id(), "body": "sh", "seed": "", "script": item }).to_string();
+        let refs: Vec<String> = refs.iter().map(|r| r.to_string()).collect();
+        forge(&k, &maker, KERNEL_SPACE, Some(&spawn), &op, &refs, None, None);
+    };
+    forged(&small, &[]);
+    forged(&hidden, &[&hidden]);
+    forged(&hidden, &[&hidden, &read]);
+    forged(&hidden, &[&hidden, &small, &read]);
+    k.rebuild().unwrap();
+    let rejected = k.rejected().unwrap();
+    assert_eq!(rejected.len(), 4, "{rejected:?}");
+    assert!(rejected.iter().all(|(by, _, why)| *by == maker.id() && why.contains("names in refs the item")), "{rejected:?}");
+    // the same with everything named is the record the call writes
+    forged(&small, &[&small, &read]);
+    k.rebuild().unwrap();
+    assert_eq!(k.rejected().unwrap().len(), 4);
 }

@@ -669,10 +669,11 @@ impl Kernel {
             || (matches!(op, Op::Undo { .. }) && e.via.is_none())
             // open by default, slice 3
             || matches!(op, Op::Agent { sealed: Some(_), .. } | Op::Agent { writes: Some(_), .. });
-        if step5 && self.root_format()? < 3 {
+        let format = self.root_format()?;
+        if step5 && format < 3 {
             return Err(Refusal::Malformed("a record of format 3, in a swarm of format 2").into());
         }
-        if matches!(op, Op::NoCeiling {}) && self.root_format()? < 4 {
+        if matches!(op, Op::NoCeiling {}) && format < 4 {
             return Err(Refusal::Malformed("a record of format 4, in an older swarm").into());
         }
         match op {
@@ -841,6 +842,11 @@ impl Kernel {
                 }
                 if script.as_ref().is_some_and(|item| !is_hash(item)) {
                     return Err(Refusal::Malformed("a script is named by the hash of a stored item").into());
+                }
+                if let Some(item) = script.as_ref().filter(|_| format >= 4) {
+                    if !self.script_named(e, item)? {
+                        return Err(Refusal::Malformed("a script agent's record names in refs the item, an event that carries it, and the grant its writer reads that event with").into());
+                    }
                 }
                 if !is_hash(&key) || !crate::agent::name_ok(&body) || seed.len() > crate::kernel::INLINE_MAX {
                     return Err(Refusal::Malformed("an agent names a key and a body, and its seed fits in a line").into());
@@ -1115,6 +1121,31 @@ impl Kernel {
                 Ok(Effect::Judged { claim, gate, admitted: false, why: Some(why), output, score: None })
             }
         }
+    }
+
+    /// Format 4: do the `refs` of a script agent's record show that its writer could fetch the
+    /// item? They name it, an event that is it or carries it (its body, or in its own `refs`),
+    /// and a grant of the writer's to read that event's space. By what is named alone, so every
+    /// node judges it the same; whose stamp the event has is this node's to know, and no rule.
+    fn script_named(&self, e: &Event, item: &str) -> Result<bool> {
+        if !e.refs.iter().any(|r| r == item) {
+            return Ok(false);
+        }
+        let mut held = Vec::new();
+        for id in &e.refs {
+            held.extend(self.grant(id)?.filter(|g| g.holder == e.by));
+        }
+        for id in &e.refs {
+            let space: Option<String> = self
+                .conn
+                .prepare_cached("SELECT v.space FROM events v WHERE v.id = ?1 AND (v.id = ?2 OR v.blob = ?2 OR EXISTS(SELECT 1 FROM refs r WHERE r.ref = ?2 AND r.seq = v.seq))")?
+                .query_row([id.as_str(), item], |r| r.get(0))
+                .optional()?;
+            if space.is_some_and(|space| held.iter().any(|g| g.what == What::Root || (g.what == What::Read && g.space.as_ref() == Some(&space)))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// An admit or a refuse names in refs a claim in its gate's space, and the gate.

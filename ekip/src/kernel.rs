@@ -812,6 +812,29 @@ impl Kernel {
         Ok(self.conn.prepare_cached(&sql)?.query_row([hash, who], |r| r.get(0))?)
     }
 
+    /// Format 4: what a script agent's record names in `refs`, so that whoever reads the log can
+    /// check that its writer could fetch the item (`index.rs`): the item, the first event that
+    /// lets `who` fetch it as `fetchable` says, and the grant `who` reads that event's space with.
+    /// None when `who` cannot fetch it.
+    pub(crate) fn script_refs(&self, who: &str, item: &str) -> Result<Option<Vec<String>>> {
+        let carriers: Vec<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT e.id, e.space FROM events e WHERE e.id = ?1 OR (e.stamped AND (e.blob = ?1 OR EXISTS(SELECT 1 FROM refs r WHERE r.ref = ?1 AND r.seq = e.seq)))
+                  ORDER BY e.id != ?1, e.seq",
+            )?
+            .query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (carrier, space) in carriers {
+            if let Some(grant) = self.grant_for(who, What::Read, Some(&space), false)? {
+                let mut refs = vec![item.to_string(), carrier, grant];
+                refs.dedup();
+                return Ok(Some(refs));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn strings(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
         let mut q = self.conn.prepare_cached(sql)?;
         let rows = q.query_map(params_from_iter(args.iter()), |r| r.get(0))?;
