@@ -94,7 +94,7 @@ Read `inspect` with `{"scope":"agents"}`. Each agent has a nullable `last_signal
 | --- | --- |
 | open, ended, failed, capped, lost | Kernel lifecycle outcome. None authorizes switching providers. |
 | policy_refusal | A structured refusal reported by the harness or observed in a provider response. Stop for review. |
-| authentication_required | The harness reports sign-in required or the provider returned 401. Retried with the ordinary backoff. |
+| authentication_required | The harness reports sign-in required or the provider returned 401. Retried with the ordinary backoff, up to 13 unused failures in a row. |
 | rate_limited | Upstream 429. Observe the provider wait window. |
 | provider_unavailable | Every model call of a failed session got a complete upstream 502, 503, 504 or 529, without a proxy denial or pending charge. |
 | unknown or unavailable evidence | Retain work for investigation. |
@@ -105,7 +105,7 @@ The existing close record points to a trace blob. Its optional `observed.outcome
 
 `no_work` requires a failed close with explicit zero turns, zero tool calls and no events written by the worker during the wake. It cannot certify the absence of arbitrary external effects. Restrict this path to replayable work. A partially completed task needs reconciliation and independent verification.
 
-An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. The proxy interprets Retry-After seconds relative to close time, in Unix milliseconds. Other header forms, such as a date, conservatively prevent a handoff. The node holds an agent on a provider's word for an hour at most, then tries again. The ordinary local backoff may extend a wait. Observe both `held` and `retry_at_ms`.
+An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. After 13 unused failures in a row, about 24 minutes of retries, the agent waits for a person as after a refusal: `needs_review` is true in `inspect` and Pulse, `ekip schedules` shows `needs_review` as its attention, and the cockpit says so. Put the cause right, then wake it with `ekip wake <agent> --as <you>`. The count is read from the log, so a restart keeps it, and a session that does something ends it. A rate limit that gives its own retry time is not counted. The proxy interprets Retry-After seconds relative to close time, in Unix milliseconds. Other header forms, such as a date, conservatively prevent a handoff. The node holds an agent on a provider's word for an hour at most, then tries again. The ordinary local backoff may extend a wait. Observe both `held` and `retry_at_ms`.
 
 ## Register dedicated workers
 

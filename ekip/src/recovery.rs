@@ -1,9 +1,16 @@
 //! Typed, bounded outcomes for an individual wake. Never infer a provider decision
 //! from an agent message, stderr, an HTTP error page, or the absence of a reply.
 use crate::agent::{did_nothing, How, Sat};
+use crate::wake::Trigger;
 use crate::{Kernel, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// After this many wakes in a row that failed before the model did anything, an agent waits for
+/// a person. The first and twelve retries, which the node's backoff spreads over some 24 minutes:
+/// a short outage passes by itself, and a missing sign-in or a wrong model name does not reopen
+/// the agent for ever.
+pub const EMPTY_WAKES_MAX: u32 = 13;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,10 +58,16 @@ pub struct Signal {
 }
 
 impl Outcome {
-    /// Only a refusal waits for a person. A missing sign-in and a rate limit pass by
-    /// themselves, and the ordinary backoff finds out when they have.
+    /// Only a refusal waits for a person at once. A missing sign-in and a rate limit may pass by
+    /// themselves, and the ordinary backoff finds out when they have, up to `EMPTY_WAKES_MAX`.
     pub(crate) fn review(self) -> bool {
         self.reason == Reason::PolicyRefusal
+    }
+
+    /// A rate limit that says when it is over. The agent is tried again then, and it does not
+    /// count towards `EMPTY_WAKES_MAX`.
+    fn limited(self) -> bool {
+        self.reason == Reason::RateLimited && self.retry_at_ms.is_some()
     }
 
     fn ordinary(how: Option<How>) -> Self {
@@ -117,6 +130,48 @@ impl Outcome {
 }
 
 impl Kernel {
+    /// Does this agent wait for a person before it wakes again? It does when its last wake was
+    /// refused, or when too many in a row failed before doing anything. Read from the log, so a
+    /// restart changes nothing. `sessions` is what `Kernel::sessions` gave.
+    pub(crate) fn needs_review(&self, sessions: &[Sat], agent: &str, key: &str) -> Result<bool> {
+        let mut empty = 0;
+        for (back, sat) in sessions.iter().rev().filter(|s| s.agent == agent).enumerate() {
+            let Signal { outcome, no_work, .. } = self.session_signal(sat, key)?;
+            if !no_work || (back == 0 && outcome.limited()) {
+                return Ok(false);
+            }
+            if back == 0 && outcome.review() {
+                return Ok(true);
+            }
+            if !outcome.limited() {
+                empty += 1;
+            }
+            if empty >= EMPTY_WAKES_MAX {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Of what would wake an agent that waits for a person, keep what a person wrote after its
+    /// last wake. What that wake was already shown can still match, when a subscription with a
+    /// cursor of its own was not spent, and would open it again at once for ever.
+    pub(crate) fn keep_a_persons_news(&self, agent: &str, triggers: &mut Vec<Trigger>) -> Result<()> {
+        let mut news = Vec::new();
+        for t in triggers.drain(..) {
+            let Trigger::Event { id, person: true } = &t else { continue };
+            let after: bool = self
+                .conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE id = ?1 AND seq > (SELECT COALESCE(MAX(seq), 0) FROM wakes WHERE agent = ?2 AND by = ?3))")?
+                .query_row(rusqlite::params![id, agent, self.own], |r| r.get(0))?;
+            if after {
+                news.push(t);
+            }
+        }
+        *triggers = news;
+        Ok(())
+    }
+
     /// The signed close already references a content-addressed trace. An old or
     /// absent trace gives only the original close disposition, never a handoff.
     pub(crate) fn session_signal(&self, sat: &Sat, key: &str) -> Result<Signal> {

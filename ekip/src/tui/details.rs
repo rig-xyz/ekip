@@ -173,7 +173,7 @@ impl Panel {
                 let now = snap.schedules_at_ms;
                 let offset = local_offset_s(now);
                 let alerts = snap.schedules.iter().filter(|s| s.attention(now).is_some()).count();
-                let severe = snap.schedules.iter().any(|s| matches!(s.attention(now), Some("failed" | "lost" | "stopped")));
+                let severe = snap.schedules.iter().any(|s| matches!(s.attention(now), Some("failed" | "lost" | "stopped" | "needs_review")));
                 let mut header = vec![Span::styled(
                     format!("OWED  ·  {} repeating", snap.schedules.len()),
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -193,7 +193,7 @@ impl Panel {
                     let mut ordered: Vec<&kernel::agent::Schedule> = snap.schedules.iter().collect();
                     ordered.sort_by_key(|s| {
                         let prio = match s.attention(now) {
-                            Some("failed" | "lost" | "stopped") => 0u8,
+                            Some("failed" | "lost" | "stopped" | "needs_review") => 0u8,
                             Some("capped" | "overdue") => 1u8,
                             _ => 2u8,
                         };
@@ -208,6 +208,7 @@ impl Panel {
                         };
                         let (badge, badge_color) = match s.attention(now) {
                             Some("stopped") => ("! STOPPED (unarmed)".to_string(), Color::Red),
+                            Some("needs_review") => ("! NEEDS REVIEW".to_string(), Color::Red),
                             Some("failed") => ("! FAILED".to_string(), Color::Red),
                             Some("lost") => ("! LOST".to_string(), Color::Red),
                             Some("capped") => ("! CAPPED".to_string(), Color::Yellow),
@@ -238,6 +239,8 @@ impl Panel {
                         };
                         let next = if s.stopped {
                             "stopped by agent".into()
+                        } else if s.needs_review {
+                            "after a person's wake".into()
                         } else if s.last_how.as_deref() == Some("open") {
                             "running now".into()
                         } else if let Some(over) = s.overdue_ms(now) {

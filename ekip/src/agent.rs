@@ -268,23 +268,30 @@ pub struct Schedule {
     /// subscriptions (cleared if a person stops the schedule or undoes the agent).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// True when the node does not wake its agent again until a person does: its model refused,
+    /// or too many wakes in a row failed before doing anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_review: bool,
 }
 
 impl Schedule {
     /// Milliseconds past due when this repeating timer should already have fired (after
     /// `OVERDUE_GRACE_MS` so healthy timers never flicker while waiting for the next node tick).
     pub fn overdue_ms(&self, now_ms: u64) -> Option<u64> {
-        if self.stopped || self.last_how.as_deref() == Some("open") {
+        if self.stopped || self.needs_review || self.last_how.as_deref() == Some("open") {
             return None;
         }
         self.next.and_then(|n| now_ms.checked_sub(n).filter(|&d| d >= OVERDUE_GRACE_MS))
     }
 
-    /// Short attention status when a standing subscription stopped itself, is overdue, or ended
-    /// abnormally.
+    /// Short attention status when a standing subscription stopped itself, waits for a person, is
+    /// overdue, or ended abnormally.
     pub fn attention(&self, now_ms: u64) -> Option<&'static str> {
         if self.stopped {
             return Some("stopped");
+        }
+        if self.needs_review {
+            return Some("needs_review");
         }
         match self.last_how.as_deref() {
             Some("failed") => return Some("failed"),
@@ -768,7 +775,9 @@ impl Kernel {
     /// `wakes`, `closes`, and `agents` records.
     pub fn schedules(&self, floor_ms: u64) -> Result<Vec<Schedule>> {
         self.tx(|| {
-            let live_agents: HashSet<String> = self.agents()?.into_iter().map(|a| a.key).collect();
+            let live_agents: HashMap<String, String> = self.agents()?.into_iter().map(|a| (a.key, a.id)).collect();
+            // read once, and only when some agent's last wake failed
+            let mut sessions: Option<Vec<Sat>> = None;
             let by: Vec<String> = self.conn.prepare_cached("SELECT DISTINCT by FROM subs WHERE repeat ORDER BY by")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut wake_q = self.conn.prepare_cached(
                 "SELECT we.ms, (SELECT c.how FROM closes c WHERE c.wake = w.id AND c.by = w.by ORDER BY c.seq LIMIT 1)
@@ -784,7 +793,7 @@ impl Kernel {
             )?;
             let mut out = Vec::new();
             for key in by {
-                let is_live_agent = live_agents.contains(&key);
+                let is_live_agent = live_agents.contains_key(&key);
                 let is_person = !is_live_agent && self.person_record(&key)?.is_some();
                 // Undone agents are never woken again and must not stay overdue forever.
                 if !is_live_agent && !is_person {
@@ -793,6 +802,15 @@ impl Kernel {
                 let label = self.clean_label(&key)?;
                 let subs = self.live_subs(&key)?;
                 let mut had_live_repeat = false;
+                let mut needs_review = false;
+                if let Some(id) = live_agents.get(&key) {
+                    if self.last_wake(id)?.is_some_and(|w| w.closed.as_deref() == Some(How::Failed.as_str())) {
+                        if sessions.is_none() {
+                            sessions = Some(self.sessions()?);
+                        }
+                        needs_review = self.needs_review(sessions.as_deref().unwrap_or_default(), id, &key)?;
+                    }
+                }
                 for s in subs.iter().filter(|s| s.repeat) {
                     had_live_repeat = true;
                     let next = s.timer.map(|t| s.armed().saturating_add(t.max(floor_ms)));
@@ -812,6 +830,7 @@ impl Kernel {
                         last_fired,
                         last_how,
                         stopped: false,
+                        needs_review,
                     });
                 }
                 // Standing agent stopped its own repeating schedule and now holds nothing armed.
@@ -838,6 +857,7 @@ impl Kernel {
                             last_fired,
                             last_how,
                             stopped: true,
+                            needs_review,
                         });
                     }
                 }

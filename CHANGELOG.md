@@ -16,6 +16,8 @@ A pull request that changes what a person or an agent sees adds one line under "
 ### Fixed
 
 - The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was.
+- An agent whose wakes keep failing before the model does anything (its harness is signed out, its model name is wrong) stops after 13 in a row, about 24 minutes, and waits for you. The cockpit says so, and `ekip schedules` and `inspect` show `needs_review`. Wake it with `ekip wake` once the cause is put right. A rate limit's own retry time is still waited out. This closes the first known issue of 0.2.2.
+- An agent that waits for you after its model refused is no longer opened again by a message it was already shown.
 
 ## [0.2.2] - 2026-12-24
 

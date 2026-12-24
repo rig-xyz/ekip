@@ -3856,7 +3856,7 @@ fn print_schedules_table(rows: &[kernel::agent::Schedule], now: u64) {
     }
     let mut ordered: Vec<&kernel::agent::Schedule> = rows.iter().collect();
     ordered.sort_by_key(|s| match s.attention(now) {
-        Some("failed" | "lost" | "stopped") => 0u8,
+        Some("failed" | "lost" | "stopped" | "needs_review") => 0u8,
         Some("capped" | "overdue") => 1u8,
         _ => 2u8,
     });
@@ -3882,6 +3882,8 @@ fn print_schedules_table(rows: &[kernel::agent::Schedule], now: u64) {
             let outcome = s.last_how.as_deref().unwrap_or("—").to_string();
             let next_due = if s.stopped {
                 "stopped".into()
+            } else if s.needs_review {
+                "after a person's wake".into()
             } else if s.last_how.as_deref() == Some("open") {
                 "running".into()
             } else if let Some(over) = s.overdue_ms(now) {
@@ -3892,7 +3894,7 @@ fn print_schedules_table(rows: &[kernel::agent::Schedule], now: u64) {
                 "—".into()
             };
             let status = match s.attention(now) {
-                Some(a) => format!("! {}", a.to_ascii_uppercase()),
+                Some(a) => format!("! {}", a.to_ascii_uppercase().replace('_', " ")),
                 None if s.last_how.as_deref() == Some("open") => "running".into(),
                 None => "ok".into(),
             };

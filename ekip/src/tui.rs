@@ -2437,7 +2437,7 @@ fn header_lines(app: &App, width: u16, wide: bool, medium: bool) -> Vec<Line<'st
     let failed = app.snap.threads.iter().filter(|t| t.state == AgentState::Unarmed && t.last_failed.is_some()).count();
     let unarmed = app.snap.threads.iter().filter(|t| t.collapsed()).count();
     let owed_alerts = app.snap.schedules.iter().filter(|s| s.attention(app.snap.schedules_at_ms).is_some()).count();
-    let owed_severe = app.snap.schedules.iter().any(|s| matches!(s.attention(app.snap.schedules_at_ms), Some("failed" | "lost" | "stopped")));
+    let owed_severe = app.snap.schedules.iter().any(|s| matches!(s.attention(app.snap.schedules_at_ms), Some("failed" | "lost" | "stopped" | "needs_review")));
 
     let dot_style = if active > 0 {
         Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
@@ -4195,6 +4195,13 @@ impl NodeNote {
                 said: format!("is stuck on the gate {}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it", &gate[..gate.len().min(8)]),
                 quoted: None,
             },
+            Note::GaveUp { agent, tries } => NodeNote {
+                alert: true,
+                notify: true,
+                agent: Some(agent.clone()),
+                said: format!("failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why (its harness's sign-in, its model's name), then wake it"),
+                quoted: None,
+            },
             Note::Ceiling { .. } | Note::Budget { .. } | Note::Scripts { .. } => plain(true, true),
             Note::Worktree { agent, what } => NodeNote { alert: what.contains("could not"), notify: false, agent: None, said: format!("{agent} {what}"), quoted: None },
             Note::Opened { .. } | Note::Unarmed { .. } | Note::Moved(_) | Note::Judged { admitted: true, .. } => plain(false, false),
@@ -5828,6 +5835,7 @@ mod tests {
         assert!(NodeNote::of(&Note::Scripts { opened: 5, per_day: 5 }).notify);
         assert!(NodeNote::of(&Note::Stuck { agent: id.clone(), gate: id.clone(), refused: 3 }).notify);
         assert!(NodeNote::of(&Note::CannotRun { agent: id.clone(), why: "missing body".into() }).notify);
+        assert!(NodeNote::of(&Note::GaveUp { agent: id.clone(), tries: 13 }).notify);
 
         assert!(!NodeNote::of(&Note::Closed { agent: id.clone(), wake: id.clone(), how: How::Failed, detail: "boom".into() }).notify);
         assert!(!NodeNote::of(&Note::Judged { claim: id.clone(), admitted: false, why: Some("fail".into()) }).notify);
@@ -6315,6 +6323,7 @@ mod tests {
                 last_fired: Some(now - 3_000_000),
                 last_how: Some("ended".into()),
                 stopped: false,
+                needs_review: false,
             },
             kernel::agent::Schedule {
                 sub: "s2".into(),
@@ -6326,6 +6335,7 @@ mod tests {
                 last_fired: Some(now - 720_000),
                 last_how: Some("ended".into()),
                 stopped: false,
+                needs_review: false,
             },
             kernel::agent::Schedule {
                 sub: "s3".into(),
@@ -6337,6 +6347,7 @@ mod tests {
                 last_fired: Some(now - 600_000),
                 last_how: Some("failed".into()),
                 stopped: false,
+                needs_review: false,
             },
         ];
 
