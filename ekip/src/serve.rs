@@ -213,6 +213,14 @@ impl Serving {
                 node.cap_by(Arc::new(move || began.elapsed().as_millis() as u64));
                 let _ = ready_tx.send(Ok(()));
                 let mut last_error = String::new();
+                // the notes are handed over and gone: a node that runs for months keeps none
+                let tell = |node: &mut Node| {
+                    for note in std::mem::take(&mut node.notes) {
+                        if let Some(on_note) = &on_note {
+                            on_note(&note);
+                        }
+                    }
+                };
                 loop {
                     let mut stop = false;
                     let mut handle = |msg: Msg, node: &mut Node| match msg {
@@ -228,15 +236,14 @@ impl Serving {
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                     while let Ok(msg) = rx.try_recv() {
+                        // what the last message made the node note is told before the next is
+                        // answered: who asks after the fact has been told of it
+                        tell(&mut node);
                         handle(msg, &mut node);
                     }
                     if stop {
                         node.cancel_on_shutdown();
-                        for note in std::mem::take(&mut node.notes) {
-                            if let Some(on_note) = &on_note {
-                                on_note(&note);
-                            }
-                        }
+                        tell(&mut node);
                         break;
                     }
                     // a turn of the wake loop after every message, and at least every interval
@@ -247,12 +254,7 @@ impl Serving {
                             last_error = text;
                         }
                     }
-                    // the notes are handed over and gone: a node that runs for months keeps none
-                    for note in std::mem::take(&mut node.notes) {
-                        if let Some(on_note) = &on_note {
-                            on_note(&note);
-                        }
-                    }
+                    tell(&mut node);
                 }
             })
             .map_err(io)?;
