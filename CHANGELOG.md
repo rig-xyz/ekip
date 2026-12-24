@@ -13,32 +13,34 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-24
+
 Format: 4 (opens 2, 3, 4).
 
-**Check your limits after upgrading.** This version reads the files of a swarm in the order a running node always used. An index built again by an older version could use another. So the first time you open an existing swarm, its daily budget, its dollar ceiling or a permission can differ from what you saw before, and a limit can be higher. Run `ekip budget` and `ekip ceiling` after upgrading, and set them again if they are not what you want. Check permissions too before you let the swarm go on: `ekip holds` lists the grants that now wait for you.
-
-**A new on-disk format in a patch release, as an exception.** The rule in `docs/releasing.md` moves the minor number for a new format. The owner chose to ship this one in 0.2.3. A swarm you already have still opens, and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
+Teams: ask for a known shape of multi-agent work by name, and it runs. Try `ekip team add reviewer "look at my change"` in a project with a change you have not committed. If you already have a swarm, read "Upgrading" below first.
 
 ### Added
 
 - `ekip team add <name or folder> [words]` adds a team to a swarm while it runs, with its own agents and spaces, and starts a swarm when there is none. `ekip up --team` starts with one. The words may be a page long. A folder with one page of words is a team of one lead.
+- Eight teams come with ekip. [How teams work](docs/teams.md), and how to write your own.
+  - `reviewer`: a builder and a cold reviewer, on another harness when you have one.
+  - `build`: a coordinator, an implementer, a verifier and a reviewer, spread over the harnesses you have.
+  - `quality`: the quality playbook as a team, with no launcher.
+  - `hillclimb`: the hill-climbing mode as a team.
+  - `fanout`: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes when all are in.
+  - `mesh`: three specialists with no lead, who ask each other directly until they agree.
+  - `debate`: two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you.
+  - `content`: a writer drafts from the project's own material, an editor sends it back or passes it, and the finished piece comes in `#main`. It publishes nothing.
+- `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for, in words. A role whose last session failed is shown as failed, with why. It says so when two roles share a model, and when a reviewer runs on the builder's own.
+- `--with reviewer=codex` chooses what a role runs on. When its body is not ready, is signed out, or does not take the model (one you named, or the default), the role runs on another, the one the fewest other roles of the team are on, and ekip says so on screen and in `#main`. When no harness is ready nothing is added, and no swarm is left behind. Sealed bodies are not asked.
 - `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Only what `team add` made belongs to a team, whatever other agents are called and whatever is posted.
-- `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for. A role whose last session failed is shown as failed, with why. It says so when a reviewer runs on the builder's own model.
-- `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready, or is installed and signed out, runs on another, the one the fewest other roles of the team are on, and says so on screen and in `#main`.
-- Four teams come with ekip: `reviewer`, a builder and a cold reviewer, on another harness when you have one; `hillclimb`, the hill-climbing mode as a team; `quality`, the quality playbook as a team, with no launcher; and `build`, a coordinator, an implementer, a verifier and a reviewer, spread over the harnesses you have. [How teams work](docs/teams.md).
-- The `fanout` team: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes when all are in.
-- The `mesh` team: three specialists with no lead, who ask each other directly until they agree.
-- The `debate` team: two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you.
-- The `content` team: a writer drafts from the project's own material, an editor sends it back or passes it, and the finished piece comes in `#main`. It publishes nothing.
 - `ekip team export <name> <folder>` writes a team, running or stopped, as a folder of its own: its pages, its scripts, and a config with what each role was asked to run on. Each role has the permissions the team was added with. What you added since is left out, and it says so. Adding that folder, here or in another project, gives the same team.
-- A model that its harness does not take is found when the team is added, whether you named it or it is the default, and the role runs on another. When no harness is ready nothing is added, and no swarm is left behind. Sealed bodies are not asked.
-- `ekip teams` says when any two roles share a model, and what each role waits for in words.
-- The error for a machine with no harness says how to install one, sign in and try again.
 - A starter folder can watch a command: `watches` takes a script of the folder, with an interpreter this node has and how often to run it.
 - An agent in a starter folder can say what it waits for, before its first session too (`wakes_on`), that it only reads the project (`writes: false`), and that it leads (`lead: true`).
 
 ### Changed
 
+- The error for a machine with no harness says how to install one, sign in and try again.
 - When a swarm was written by a newer ekip than yours, the refusal now says to install the latest release, and how.
 
 ### Security
@@ -48,23 +50,34 @@ Format: 4 (opens 2, 3, 4).
 
 ### Fixed
 
-- The quality playbook's pulse keeps a confirmed defect when its author uses the defect's id again. The defect disappeared from the work to do.
-- A starter folder applied to a running swarm appears all at once. Its first agents could wake before its last agents and its watches were there.
-- A starter folder that is refused leaves nothing behind. A folder to watch that was too large was found only after the watches before it had been added, and on a new swarm after the swarm was made.
-- The hill-climbing scoreboard counts only the attempts made for its goal. A second goal in the same project was stopped at once by the best score of the first.
-- Watches added at the same moment by two commands are all kept. One could be lost.
 - `ekip undo` of a first dollar ceiling, set through a `configure` request, takes it away again. It used to say it was undone and leave the ceiling. In a swarm started before 0.2.3 the ceiling cannot be taken away: that undo now fails, says so, and leaves everything else the request changed as it is.
 - `ekip undo` of an older change to the budget or the dollar ceiling leaves a newer one in place. It used to put the old value back over it. (A change made by an older build is still undone the old way.)
-- The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was. The first open with this version can change it once more: see the top of this section.
+- The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was. The first open with this version can change it once more: see "Upgrading" below.
 - An agent whose wakes keep failing before the model does anything (its harness is signed out, its model name is wrong) stops after 13 in a row, about 24 minutes, and waits for you. The cockpit says so, and `ekip schedules` and `inspect` show `needs_review`. Wake it with `ekip wake` once the cause is put right. Only ordinary failures count: when the provider says when to try again, the agent waits until then, an hour at most, and tries again, however often that happens. This closes the first known issue of 0.2.2.
+- An agent that waits for you after its model refused is no longer opened again by a message it was already shown.
 - `ekip grant space --pass` lets the receiver pass the right on. It used to drop `--pass` without a word.
 - The two-tier recipe agents are given says what its grants do, and to give a new sub-lead its permissions when it is spawned.
-- An agent that waits for you after its model refused is no longer opened again by a message it was already shown.
-- The quality playbook keeps offering a confirmed defect until it is fixed or refuted. A later run of the same path that said "holds" used to drop it, and so did a second confirmed defect in the same cell: now each is offered in turn.
+- A starter folder applied to a running swarm appears all at once. Its first agents could wake before its last agents and its watches were there.
+- A starter folder that is refused leaves nothing behind. A folder to watch that was too large was found only after the watches before it had been added, and on a new swarm after the swarm was made. This closes the second known issue of 0.2.2.
+- Watches added at the same moment by two commands are all kept. One could be lost.
+- The hill-climbing scoreboard counts only the attempts made for its goal. A second goal in the same project was stopped at once by the best score of the first.
+- The quality playbook keeps offering a confirmed defect until it is fixed or refuted. It used to drop one when a later run of the same path said "holds", when a second defect was confirmed in the same cell, or when its author used its id again.
+
+### Upgrading
+
+**Check your limits after upgrading.** This version reads the files of a swarm in the order a running node always used. An index built again by an older version could use another. So the first time you open an existing swarm, its daily budget, its dollar ceiling or a permission can differ from what you saw before, and a limit can be higher. Run `ekip budget` and `ekip ceiling` after upgrading, and set them again if they are not what you want. Check permissions too before you let the swarm go on: `ekip holds` lists the grants that now wait for you.
+
+**A new on-disk format in a patch release, as an exception.** Two of the fixes above change what the log may say: a record that takes a dollar ceiling away, and what a script agent's record must name. An older ekip does not know them, so the format number moves. The rule in `docs/releasing.md` would make that 0.3.0. The owner chose to ship them now, in 0.2.3, and not hold two fixes back for a minor version. A swarm you already have still opens, and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
 
 ### Known issues
 
 - A record dated ahead can make ekip read all of the swarm's files again on writes that fall before it, so those writes are slower, most of all in a large swarm. Local writes normally catch up with an accepted record once it is within five minutes. A new space or a promotion that ekip refused, from a writer who may make them, can slow writes right up to its own time. A timer takes no permission, so a writer who holds none can cause it, as can a machine whose clock is wrong. Nothing is lost, and the timer itself grants no permission. But what refers to it, and what the same writer does next, is counted as after it, so an older change of a limit can win over a newer one. If writes turn slow, check the clocks of the machines that write, then `ekip budget`, `ekip ceiling` and `ekip holds`.
+- If a node stops or crashes between writing a shared room post and saving its cursor, that post can be delivered twice when the bridge starts again.
+- In an outbox that is also gated, how long an action is held is decided before the gate's check has run. Do not rely on a gate to stop an action from leaving: hold that kind for approval.
+- The page of `ekip surface` asks for its cookie to answer, undo or loosen, and not to read. Any program or person with an account on the same machine can read the cards of held actions while it runs. Keep private drafts off a shared machine.
+- The lead of a `fanout` team is woken by the number of reports, so a helper that reports twice can wake it before another is done. It checks that each piece has a report, and starts its answer with "Incomplete:" when one is missing.
+- When a harness accepts a model as the team is added and refuses it at work, `ekip teams` shows the role as failed, and the exact reason only in the terminal where ekip runs.
+- On Linux, a team that needs Python (`quality`) is refused when Python came with the system. Run `ekip up --make`, then `ekip interpreter python /usr/bin/python3`, and add it again. `hillclimb` has no scoreboard there, since script agents run sealed and sealing needs macOS: its lead keeps the score. Do not run it in a swarm where you declared Python, or it will wait for a scoreboard that cannot run.
 
 ## [0.2.2] - 2026-12-24
 

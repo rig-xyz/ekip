@@ -38,7 +38,15 @@ export PATH="$HOME/.local/bin:$PATH"
 ekip --version
 ```
 
-For the built-in adapters, install Node.js 22 or newer with npm. Sign in to Claude Code or Codex, then run `ekip harness install`. In a trusted project run the following command.
+For the built-in adapters, install Node.js 22 or newer with npm. Sign in to Claude Code or Codex, then run `ekip harness install`. In a trusted project with a change you have not committed yet, run the following command.
+
+```sh
+ekip team add reviewer "look at my change"
+```
+
+A builder hands your change over, and a reviewer that has seen nothing of how it was made says what is wrong, on another harness when you have one. [Teams](docs/teams.md) lists the seven others that come with ekip, and how to make your own.
+
+To start with no team and let an orchestrator pick a shape, run `ekip up`.
 
 ```sh
 ekip up --max-sessions 3 --max-agents 3

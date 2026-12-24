@@ -63,7 +63,7 @@ Not sure? Start with `reviewer`. Add any of them the same way, and say what you 
 ekip team add debate "should the queue be a file or a table?"
 ```
 
-You can have several at once. `build` and `quality` need a git repository, and `quality` needs Python 3. Stopping a team and adding it again gives it new agents: they read what was left in the team's spaces, and work that was given to one agent by name has to be given again. For a second debate, stop the team first, then add it again with the new question.
+You can have several at once. `build` and `quality` need a git repository, and `quality` needs Python 3. On Linux, tell ekip where Python is before you add it: `ekip up --make`, then `ekip interpreter python /usr/bin/python3`. Stopping a team and adding it again gives it new agents: they read what was left in the team's spaces, and work that was given to one agent by name has to be given again. For a second debate, stop the team first, then add it again with the new question.
 
 ## Make a team your own
 
