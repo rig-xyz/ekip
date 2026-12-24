@@ -4829,6 +4829,10 @@ on this node. It becomes an ordinary command watch. The script is kept in the st
 `watch-scripts/<space id>/`, since the folder it came from may go, and runs unsealed in the project
 folder with the space's id as its one argument.
 
+The scoreboard of a hill climb counts an attempt for the goal it names in `refs`, or else for the
+last goal posted before it, and takes the goal's id in its seed (`goal`). Without one it keeps score
+for the last goal in the space, and with no goal there at all it counts every attempt, as before.
+
 The quality team is `examples/playbook` without its launcher. Its pulse is one file that reads the
 log, writes nothing, and names no list of its own; it does not use `grid.py`, whose claims and
 verdicts the playbook's own pulse passes over too. A record written by an agent that was undone

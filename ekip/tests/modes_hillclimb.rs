@@ -229,6 +229,20 @@ events2 = [
 res2 = mod.evaluate(events2, {"direction": "lower", "baseline": 40.0, "target": 10.0, "plateau": 2, "max_attempts": 10})
 assert res2["attempts"] == 3 and res2["best"] == 30.0 and res2["plateau_streak"] == 2, res2
 assert res2["stop"] and "stalled" in res2["stop"], res2
+
+# 5. An attempt counts for the goal it names, or else for the last one posted before it
+def event(id, tag, refs=(), **body):
+    return {"event": {"id": id, "by": "w", "tags": [tag], "refs": list(refs), "body": json.dumps(body)}}
+two = [
+    event("g1", "goal"), event("o1", "attempt", score=5.0), event("o2", "attempt", ["g1"], score=4.0),
+    event("g2", "goal"), event("late", "attempt", ["g1"], score=3.0), event("n1", "attempt", ["g2"], score=18.0), event("n2", "attempt", score=17.0),
+]
+rule = {"direction": "lower", "baseline": 20.0, "target": 10.0}
+for seed in (dict(rule, goal="g2"), rule):
+    second = mod.evaluate(two, seed)
+    assert (second["goal"], second["attempts"], second["best"], second["stop"]) == ("g2", 2, 17.0, None), second
+first = mod.evaluate(two, dict(rule, goal="g1"))
+assert (first["attempts"], first["best"]) == (3, 3.0) and first["stop"], first
 print("OK")
 "#;
     let dir = folder("scoreboard-py");

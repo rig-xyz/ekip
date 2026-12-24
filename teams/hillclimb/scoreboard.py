@@ -6,7 +6,10 @@
 #
 # Seed JSON:
 #   {"space": "<space id>", "orchestrator": "<64-hex key>", "direction": "lower"|"higher",
-#    "baseline": 42.0, "target": 15.0, "plateau": 6, "max_attempts": 20, "count": 1}
+#    "baseline": 42.0, "target": 15.0, "plateau": 6, "max_attempts": 20, "count": 1,
+#    "goal": "<id of the event tagged goal>"}
+# An attempt counts for the goal it names in `refs`, or else for the last one posted before it.
+# Without "goal" in the seed, the board keeps score for the last goal in the space.
 import json, math, sys, urllib.request
 
 
@@ -70,7 +73,25 @@ def extract_attempt(found):
     return None
 
 
+def of_goal(events, goal):
+    """The goal the board is for, and the events that belong to it."""
+    ids = [f["event"].get("id") for f in events if "goal" in (f.get("event", {}).get("tags") or [])]
+    goal = goal or (ids[-1] if ids else None)
+    if goal not in ids:
+        return goal, events
+    mine, last = [], None
+    for found in events:
+        event = found.get("event", {})
+        if event.get("id") in ids:
+            last = event["id"]
+        named = [ref for ref in event.get("refs") or [] if ref in ids]
+        if (named[-1] if named else last) == goal:
+            mine.append(found)
+    return goal, mine
+
+
 def evaluate(events, seed):
+    goal, events = of_goal(events, seed.get("goal"))
     direction = seed.get("direction", "lower")
     if direction not in ("lower", "higher"):
         direction = "lower"
@@ -112,6 +133,7 @@ def evaluate(events, seed):
 
     ranked = sorted(attempts, key=lambda x: x["score"], reverse=(direction == "higher"))[:5]
     return {
+        "goal": goal,
         "direction": direction,
         "require_verified": require_verified,
         "baseline": baseline,
