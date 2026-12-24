@@ -29,11 +29,10 @@ Format: 4 (opens 2, 3, 4).
 - A model named for a role that its harness does not take is reported when the team is added, and the role runs on another. Sealed bodies are not asked.
 - `ekip teams` says when any two roles share a model, and what each role waits for in words.
 - A starter folder can watch a command: `watches` takes a script of the folder, with an interpreter this node has and how often to run it.
-- An agent in a starter folder can say what wakes it (`wakes_on`), that it only reads the project (`writes: false`), and that it leads (`lead: true`).
+- An agent in a starter folder can say what it waits for, before its first session too (`wakes_on`), that it only reads the project (`writes: false`), and that it leads (`lead: true`).
 
 ### Changed
 
-- An agent given a subscription before its first session now waits for it, instead of running once as soon as it is made.
 - When a swarm was written by a newer ekip than yours, the refusal now says to install the latest release, and how.
 
 ### Security

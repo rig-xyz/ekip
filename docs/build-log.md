@@ -4782,8 +4782,10 @@ again: `{project}`, the three spaces and their ids.
 or none of it. Folder watches go last, since they are in a file and not in the log. An agent may
 also have `wakes_on: {"space", "tags"}`, a standing subscription signed with the agent's own key in
 the write that makes it; `writes: false`; and `lead: true`, which gives it spawn on the worker
-bodies and spaces it may make. An agent that never ran and holds a live subscription is not woken
-by its spawn (`triggers_seen`): its first wake is what it waits for.
+bodies and spaces it may make. The record of a `wakes_on` subscription carries the tag `waits-first`
+(`Session::wakes_on`), and an agent that holds a live one is not woken by its spawn
+(`triggers_seen`). Any other subscription leaves an agent its first session at once. An older build
+does not look at the tag, and wakes such an agent once as soon as it is made.
 
 ### Teams (`team.rs`, 0.2.3)
 

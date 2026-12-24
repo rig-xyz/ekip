@@ -684,3 +684,23 @@ fn the_build_team_passes_a_request_through_its_four_roles() {
     let said = few.ok(&["team", "add", "build"]);
     assert!(said.contains("verifier was asked to run on agy") && said.contains("the implementer's own model: not an independent review") && said.contains("the same as implementer"), "{said}");
 }
+
+/// Only `wakes_on` makes an agent wait for its first session. One that was given a subscription in
+/// any other way runs at once, as it always did.
+#[test]
+fn only_an_agent_that_asks_for_it_waits_for_its_first_session() {
+    let b = Bench::made("first-wake", &["claude"], "idle");
+    let agent = |name: &str, on: Value| json!({ "name": name, "body": "claude", "seed_json": { "a": 1 }, "read": ["yard"], "write": ["yard"], "wakes_on": on });
+    let folder = b.folder("both", &json!({ "spaces": [{ "name": "yard" }], "agents": [agent("eager", Value::Null), agent("patient", json!({ "space": "yard", "tags": ["go"] }))] }), &[]);
+    b.ok(&["up", "--make", "--as", "ada", "--starter", &folder]);
+    b.ok(&["spawn", "--name", "scout", "--body", "claude", "--seed", "look", "--grant", "read:yard", "--as", "ada"]);
+    for name in ["eager", "scout"] {
+        b.ok(&["subscribe", "--in", "yard", "--tag", "go", "--repeat", "--as", name]);
+    }
+    let _node = b.serve();
+    until("the two that did not ask ran", || b.wakes("eager") == 1 && b.wakes("scout") == 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(b.wakes("patient"), 0);
+    b.say("yard", "now", "go");
+    until("all three are woken by the post", || (b.wakes("eager"), b.wakes("scout"), b.wakes("patient")) == (2, 2, 1));
+}

@@ -1289,7 +1289,18 @@ impl Session<'_> {
         })
     }
 
+    /// 0.2.3: `repeat`, for an agent that is to wait for it before its first session too: a role
+    /// that has nothing to do until another one posts. The record says so with a tag; any other
+    /// subscription leaves an agent its first session at once.
+    pub fn wakes_on(&self, filter: &Filter) -> Result<Event> {
+        self.arm_tagged(Some(filter), None, None, true, None, &[crate::agent::WAITS_FIRST.to_string()])
+    }
+
     fn arm(&self, filter: Option<&Filter>, timer: Option<u64>, cursor: Option<&Cursor>, repeat: bool, count: Option<u64>) -> Result<Event> {
+        self.arm_tagged(filter, timer, cursor, repeat, count, &[])
+    }
+
+    fn arm_tagged(&self, filter: Option<&Filter>, timer: Option<u64>, cursor: Option<&Cursor>, repeat: bool, count: Option<u64>, tags: &[String]) -> Result<Event> {
         let (k, me) = (self.k, self.who.id());
         k.tx(|| {
             let mut fixed = None;
@@ -1339,7 +1350,8 @@ impl Session<'_> {
                 }
             }
             grants.extend(spaces);
-            self.record(None, &Op::Subscribe { filter: filter.cloned(), timer, cursor: cursor.map(Cursor::to_string), repeat: repeat.then_some(true), count }, &grants)
+            let op = Op::Subscribe { filter: filter.cloned(), timer, cursor: cursor.map(Cursor::to_string), repeat: repeat.then_some(true), count };
+            k.write(&self.who, KERNEL_SPACE, None, Body::Text(serde_json::to_string(&op)?), &grants, tags, None, self.tainted.get())
         })
     }
 

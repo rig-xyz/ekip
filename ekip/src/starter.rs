@@ -147,7 +147,7 @@ pub struct AgentSpec {
     /// It may start helpers on the worker bodies and make spaces for them, and pass on its grants.
     #[serde(default)]
     pub lead: bool,
-    /// What wakes it, the first time and every time: without it, it runs once as soon as it is made.
+    /// What it waits for, the first time and every time: without it, it runs once as soon as it is made.
     pub wakes_on: Option<WakesOn>,
 }
 
@@ -893,7 +893,7 @@ impl LoadedStarter {
             if let Some(on) = &a.wakes_on {
                 // written with the agent's own key, in the write that makes it: it is armed before it runs
                 let filter = Filter { spaces: vec![sid_of(&on.space)?.clone()], tags: on.tags.clone(), ..Filter::default() };
-                k.session(k.store.load_agent_key(&a.name)?).repeat(Some(&filter), None)?;
+                k.session(k.store.load_agent_key(&a.name)?).wakes_on(&filter)?;
             }
         }
 

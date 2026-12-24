@@ -213,6 +213,9 @@ const NOT_UNTAKEN_FAILED: &str = "NOT EXISTS (
       AND NOT EXISTS (SELECT 1 FROM events ew WHERE ew.by = s.by AND ew.seq > w.seq AND ew.seq < c.seq)
 )";
 
+/// The tag on the record of a subscription its agent waits for before its first session.
+pub(crate) const WAITS_FIRST: &str = "waits-first";
+
 /// A subscription that can still wake its writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sub {
@@ -1366,6 +1369,17 @@ impl Kernel {
         Ok((triggers, progress))
     }
 
+    /// Is one of these a subscription its agent was made to wait for (`Session::wakes_on`)?
+    fn waits_first(&self, subs: &[Sub]) -> Result<bool> {
+        let mut q = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM events e JOIN tags t ON t.seq = e.seq WHERE e.id = ?1 AND t.tag = ?2)")?;
+        for sub in subs {
+            if q.query_row(params![sub.id, WAITS_FIRST], |r| r.get(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The same, and with them the events that counted toward a subscription with a count: for
     /// `mention_reach`, which must say of one event what this look made of it.
     fn triggers_seen(&self, agent: &Agent, key: &str) -> Result<Seen> {
@@ -1373,10 +1387,9 @@ impl Kernel {
             let subs = self.live_subs(&agent.key)?;
             let last = match self.last_wake(&agent.id)? {
                 Some(last) => last.cursor,
-                None if subs.is_empty() => return Ok((vec![Trigger::Spawn], BTreeMap::new(), HashMap::new())),
-                // 0.2.3: armed before it ever ran, by whoever made it and holds its key: a role of
-                // a team that waits for another's post. Its first wake is what it waits for
-                None => self.before_first(agent)?,
+                // 0.2.3: made to wait for another's post (`Session::wakes_on`): that is its first wake
+                None if self.waits_first(&subs)? => self.before_first(agent)?,
+                None => return Ok((vec![Trigger::Spawn], BTreeMap::new(), HashMap::new())),
             };
             // one look at the log for each place a subscription starts from: mostly one
             let mut looks: BTreeMap<String, Vec<(Candidate, bool)>> = BTreeMap::new();
@@ -1896,7 +1909,7 @@ impl Kernel {
                 return Ok(reach("no", Some("cannot read"), "it cannot read this space, so this post reaches nobody there"));
             }
             let last = self.last_wake(&agent.id)?;
-            if last.is_none() && self.live_subs(to)?.is_empty() {
+            if last.is_none() && !self.waits_first(&self.live_subs(to)?)? {
                 return Ok(reach("yes", Some("pending"), "it has not run yet: its first wake is due and shows it what was written since its seed"));
             }
             let running = last.as_ref().is_some_and(|last| last.closed.is_none());
