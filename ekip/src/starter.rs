@@ -718,18 +718,6 @@ impl LoadedStarter {
         report.is_resume = is_resume;
         let me = k.session_as(person)?;
 
-        // Folder watches (additive, idempotent).
-        let current_watches = kernel::watch::watches(&k.store.state)?;
-        for (folder, sp_name) in &self.watch_folders {
-            let sid = space_ids.get(sp_name).ok_or_else(|| bad(format!("space \"{sp_name}\" not found for starter watch")))?;
-            if current_watches.iter().any(|w| &w.folder == folder && &w.space == sid) {
-                report.watches_kept.push(format!("{} -> #{sp_name}", folder.display()));
-                continue;
-            }
-            kernel::watch::add(k, person, folder, sid)?;
-            report.watches_added.push(format!("{} -> #{sp_name}", folder.display()));
-        }
-
         // Budget: applied on fresh start only; resume never overwrites the person's own edits.
         if let Some(wanted) = self.budget_tokens {
             if is_resume {
@@ -839,6 +827,18 @@ impl LoadedStarter {
             report.agents_spawned.push(a.name.clone());
         }
 
+        // Folder watches (additive, idempotent). Last: they go to a file and not to the log, and a
+        // refusal above must leave none behind.
+        let current_watches = kernel::watch::watches(&k.store.state)?;
+        for (folder, sp_name) in &self.watch_folders {
+            let sid = space_ids.get(sp_name).ok_or_else(|| bad(format!("space \"{sp_name}\" not found for starter watch")))?;
+            if current_watches.iter().any(|w| &w.folder == folder && &w.space == sid) {
+                report.watches_kept.push(format!("{} -> #{sp_name}", folder.display()));
+                continue;
+            }
+            kernel::watch::add(k, person, folder, sid)?;
+            report.watches_added.push(format!("{} -> #{sp_name}", folder.display()));
+        }
         Ok(())
     }
 
@@ -939,6 +939,18 @@ pub fn resume_person(k: &Kernel, who: Option<&str>) -> Result<String> {
     Err(bad("no local person key with root found: pass --as <who>"))
 }
 
+/// Everything `f` writes, in one write: a node that is running sees all of it or nothing, and so
+/// wakes no agent before the rest is there. When it fails, the keys of the agents it had made go.
+pub fn whole(k: &Kernel, report: &mut ApplyReport, f: impl FnOnce(&mut ApplyReport) -> Result<()>) -> Result<()> {
+    let done = k.batch(|| f(report));
+    if done.is_err() {
+        for name in &report.agents_spawned {
+            let _ = k.store.remove_agent_key(name);
+        }
+    }
+    done
+}
+
 /// Idempotently reconcile a declarative starter folder against an existing swarm on resume.
 pub fn resume_starter_dir(folder: &Path, who: Option<&str>, starter_dir: &Path) -> Result<ApplyReport> {
     let project = std::fs::canonicalize(folder)?;
@@ -1003,34 +1015,36 @@ pub fn resume_starter_dir(folder: &Path, who: Option<&str>, starter_dir: &Path) 
         }
     }
 
-    let item_ids = loaded.apply_spaces_and_items(&k, &person, &mut space_ids, &mut report)?;
-    // Grant newly added declared spaces to the existing orchestrator, and warn if its seed changed.
-    if let Ok(orch_key) = k.store.load_agent_key("orchestrator") {
-        let me = k.session_as(&person)?;
-        if !report.spaces_created.is_empty() {
-            let wanted: HashSet<String> = loaded.orchestrator_extra_spaces().into_iter().collect();
-            for sp in &report.spaces_created {
-                if wanted.contains(sp) {
-                    if let Some(sid) = space_ids.get(sp) {
-                        me.grant(&orch_key.id(), What::Read, Some(sid), true)?;
-                        me.grant(&orch_key.id(), What::Write, Some(sid), true)?;
+    whole(&k, &mut report, |report| {
+        let item_ids = loaded.apply_spaces_and_items(&k, &person, &mut space_ids, report)?;
+        // Grant newly added declared spaces to the existing orchestrator, and warn if its seed changed.
+        if let Ok(orch_key) = k.store.load_agent_key("orchestrator") {
+            let me = k.session_as(&person)?;
+            if !report.spaces_created.is_empty() {
+                let wanted: HashSet<String> = loaded.orchestrator_extra_spaces().into_iter().collect();
+                for sp in &report.spaces_created {
+                    if wanted.contains(sp) {
+                        if let Some(sid) = space_ids.get(sp) {
+                            me.grant(&orch_key.id(), What::Read, Some(sid), true)?;
+                            me.grant(&orch_key.id(), What::Write, Some(sid), true)?;
+                        }
+                    }
+                }
+            }
+            if let Some(orch_raw) = &loaded.orchestrator_seed {
+                let existing_agents = k.agents()?;
+                if let Some(live_orch) = existing_agents.iter().find(|ex| ex.key == orch_key.id()) {
+                    let expected = LoadedStarter::expand_ids(&base_expand(orch_raw), &space_ids, &item_ids);
+                    if let Some(old_seed) = stored_agent_seed(&me, &live_orch.id) {
+                        if old_seed != expected {
+                            report.agents_stale.push(("orchestrator".to_string(), "seed"));
+                        }
                     }
                 }
             }
         }
-        if let Some(orch_raw) = &loaded.orchestrator_seed {
-            let existing_agents = k.agents()?;
-            if let Some(live_orch) = existing_agents.iter().find(|ex| ex.key == orch_key.id()) {
-                let expected = LoadedStarter::expand_ids(&base_expand(orch_raw), &space_ids, &item_ids);
-                if let Some(old_seed) = stored_agent_seed(&me, &live_orch.id) {
-                    if old_seed != expected {
-                        report.agents_stale.push(("orchestrator".to_string(), "seed"));
-                    }
-                }
-            }
-        }
-    }
-    loaded.apply_rest(&k, &person, &space_ids, &item_ids, base_expand, true, &mut report)?;
+        loaded.apply_rest(&k, &person, &space_ids, &item_ids, base_expand, true, report)
+    })?;
     loaded.print_report(&report);
     Ok(report)
 }
