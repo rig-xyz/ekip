@@ -139,4 +139,4 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 
 ## Seen while fixing the order of a rebuilt index, 24 December
 
-- A writer who holds no grant can make every write read all files again. Some records need no grant (a timer with no filter, a lens), so one dated far ahead is accepted, stays last in the order, and `admit` (`src/index.rs`) finds a later event on each write. To repeat: put a signed `{"op":"subscribe","timer":5}` line dated an hour ahead in a new writer's file, then write twice.
+- A writer who holds no grant can make every write read all files again. Some records need no grant (a timer with no filter, a lens), so one dated far ahead is accepted, stays last in the order, and `admit` (`src/index.rs`) finds a later event on each write. To repeat: put a signed `{"op":"subscribe","timer":5}` line dated an hour ahead in a new writer's file, then write twice. Not counting a record dated ahead is no fix: when an allowed event names it, the last budget set flips on a rebuild again.

@@ -111,10 +111,11 @@ fn a_chain_of_lines_that_are_not_allowed_holds_nothing_back() {
     t.agrees();
 }
 
-/// Someone who holds nothing changes no order and causes no rebuild, whatever they write and
-/// whoever names it.
+/// A refused line of someone who holds nothing changes no order and causes no rebuild, whoever
+/// names it. (A record that takes no grant, such as a timer, is not refused, and one dated ahead
+/// does cause them: `review/BACKLOG.md`.)
 #[test]
-fn a_writer_with_no_grant_changes_no_order_and_forces_no_rebuild() {
+fn a_refused_line_of_a_writer_with_no_grant_changes_no_order_and_forces_no_rebuild() {
     let t = two("live-no-grant");
     let op = serde_json::to_string(&Op::Budget { per_day: 5 }).unwrap();
     let a = t.foreign(&t.nobody, At(NOW + HOUR, 0), None, &t.board, &[], "not allowed");
@@ -131,6 +132,55 @@ fn a_writer_with_no_grant_changes_no_order_and_forces_no_rebuild() {
     assert!(!t.marked());
     let order: Vec<String> = all(&t.k.session_as("ada").unwrap(), &Filter { spaces: vec![t.board.clone()], ..Filter::default() }).into_iter().map(|f| f.event.id).collect();
     assert_eq!(order[..2], [early, late], "in the order of their own clocks");
+}
+
+/// Nor does a refused record of a person who holds no grant, or one that is refused for what it
+/// says: neither could be allowed at any place in the order.
+#[test]
+fn a_record_that_could_never_be_allowed_forces_no_rebuild_whoever_wrote_it() {
+    let t = two("live-person-no-grant");
+    let cy = Identity::generate();
+    let named = t.k.session_as("ada").unwrap().name_person(&cy.id()).unwrap().id;
+    let too_much = serde_json::to_string(&Op::Budget { per_day: u64::MAX }).unwrap();
+    let a = t.foreign(&cy, At(NOW + HOUR, 0), Some(&named), KERNEL_SPACE, &[], &too_much);
+    let bea = t.k.store.load_any("bea").unwrap();
+    // what she rests on, as a budget of hers that is allowed names it
+    let hers = t.k.session_as("bea").unwrap().set_budget(500).unwrap();
+    let b = t.foreign(&bea, At(NOW + HOUR, 0), hers.via.as_deref(), KERNEL_SPACE, &[&hers.refs[0]], &too_much);
+    let names_them = t.foreign(&t.agent, At(NOW + 50, 0), Some(&t.write), &t.board, &[&a, &b], "look at these");
+    t.tick(100);
+    let ada = t.k.session_as("ada").unwrap();
+    ada.emit(&t.board, "seen", &[names_them], &[], None, None).unwrap();
+    assert_eq!(t.k.rejected().unwrap().len(), 2);
+    t.mark();
+    ada.set_budget(1_000).unwrap();
+    t.tick(200);
+    ada.set_budget(2_000).unwrap();
+    assert!(t.marked(), "writing after a record that can never be allowed read every file again");
+    t.agrees();
+}
+
+/// A promotion is judged by the kinds its outbox was last given, which it does not name. Refused
+/// when what it names is placed, it keeps its turn, and is allowed there when they changed.
+#[test]
+fn a_promotion_keeps_its_turn_until_the_kinds_of_its_outbox_are_known() {
+    let t = two("live-promote");
+    let ada = t.k.session_as("ada").unwrap();
+    let adapter = Identity::generate();
+    let kind = |name: &str| kernel::holds::Kind { name: name.to_string(), tier: kernel::holds::Tier::Approval, inverse: true };
+    let outbox = ada.declare_outbox(&t.board, &adapter.id(), &[kind("mail")]).unwrap();
+    let op = serde_json::to_string(&Op::Promote { outbox: outbox.clone(), kind: "post".into(), tier: kernel::holds::Tier::Free }).unwrap();
+    t.tick(10);
+    let bea = t.k.store.load_any("bea").unwrap();
+    let hers = t.k.session_as("bea").unwrap().set_budget(1_500).unwrap();
+    t.foreign(&bea, At(NOW + HOUR, 0), hers.via.as_deref(), KERNEL_SPACE, &[&hers.refs[0], &outbox], &op);
+    assert_eq!(t.k.rejected().unwrap().len(), 1, "no such kind yet");
+    t.tick(20);
+    ada.declare_kinds(&outbox, &[kind("mail"), kind("post")]).unwrap();
+    assert!(t.k.rejected().unwrap().is_empty(), "it comes after the new kinds, and is allowed there");
+    let dump = t.k.dump().unwrap();
+    t.k.rebuild().unwrap();
+    assert_eq!(t.k.dump().unwrap(), dump, "a rebuild changed the index");
 }
 
 /// A record refused only because of where it comes in the order (a space past the cap of its

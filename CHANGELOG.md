@@ -35,6 +35,10 @@ Format: 4 (opens 2, 3, 4).
 - An agent that waits for you after its model refused is no longer opened again by a message it was already shown.
 - The quality playbook keeps offering a confirmed defect until it is fixed or refuted. A later run of the same path that said "holds" used to drop it, and so did a second confirmed defect in the same cell: now each is offered in turn.
 
+### Known issues
+
+- A record dated ahead of the time makes every write read all of the swarm's files again until that time comes. Some records take no permission (a timer), so a writer who holds none can cause it. It slows a large swarm down and changes nothing about what is allowed or spent.
+
 ## [0.2.2] - 2026-12-24
 
 Format: 3 (opens 2, 3).

@@ -352,7 +352,7 @@ impl Kernel {
             .iter()
             .map(|r| {
                 let e = &r.event;
-                // what an event depends on is all in its envelope: no body is read to order events
+                // what an event depends on is all in its envelope; its body only says whether it stands
                 let mut deps: Vec<&str> = e.refs.iter().map(String::as_str).collect();
                 deps.extend(e.prev.as_deref());
                 deps.extend(e.via.as_deref());
@@ -368,7 +368,7 @@ impl Kernel {
         let stands = |i: usize| {
             let r = &read[i];
             match self.check(&r.event) {
-                Err(Error::Refused(why)) if why != Refusal::NotUnderstood && !self.has_standing(&r.event)? => {
+                Err(Error::Refused(why)) if why != Refusal::NotUnderstood && !self.may_yet_stand(&r.event)? => {
                     self.reject(&r.event.by, r.n, &format!("not allowed: {why}"), None)?;
                     Ok(false)
                 }
@@ -405,17 +405,20 @@ impl Kernel {
         Ok(())
     }
 
-    /// May a record that is refused now still be allowed at its own place in the order? Only a
-    /// record of the kernel whose `via` its writer really holds, a grant or the record that makes
-    /// it a person: some of those are judged also by what was placed before them (a cap on
-    /// spaces, the kinds of an outbox). All else is judged by what the event names alone.
-    fn has_standing(&self, e: &Event) -> Result<bool> {
-        let Some(via) = e.via.as_ref().filter(|_| e.space == KERNEL_SPACE) else { return Ok(false) };
-        if self.grant(via)?.is_some_and(|g| g.holder == e.by) {
-            return Ok(true);
-        }
-        let person: Option<String> = self.conn.prepare_cached("SELECT key FROM persons WHERE id = ?1")?.query_row([via], |r| r.get(0)).optional()?;
-        Ok(person.as_deref() == Some(&e.by))
+    /// May a record that is refused now still be allowed at its own place in the order? Only the
+    /// two that are judged also by what they do not name: a space, by how many its maker and all
+    /// agents have made, and a promotion, by the kinds its outbox was last given. And only when
+    /// the writer holds what either takes. All else is judged by what the record names alone.
+    fn may_yet_stand(&self, e: &Event) -> Result<bool> {
+        let Body::Text(text) = &e.body else { return Ok(false) };
+        Ok(match serde_json::from_str::<Op>(text) {
+            Ok(Op::Space { .. }) if e.space == KERNEL_SPACE => match &e.via {
+                Some(via) => self.grant(via)?.is_some_and(|g| g.holder == e.by && g.what == What::Space),
+                None => false,
+            },
+            Ok(Op::Promote { .. }) if e.space == KERNEL_SPACE => self.root_person(e)?,
+            _ => false,
+        })
     }
 
     fn lose(&self, by: &str, why: &str) -> Result<()> {
@@ -1407,7 +1410,7 @@ impl Kernel {
             // Last in the merged order, unless an event further ahead in time is already there:
             // then its place is found by reading the files again, once the call is done. So too
             // for a line that was refused in its place: what waits for it goes after it. A line
-            // that never had a place is not looked at, so nobody without a grant causes this by one.
+            // that could never be allowed is not looked at. An accepted one is, whoever wrote it.
             let later: bool = self
                 .conn
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE (ms, c) >= (?1, ?2)) OR EXISTS(SELECT 1 FROM rejected WHERE ms IS NOT NULL AND (ms, c) >= (?1, ?2))")?

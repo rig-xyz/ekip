@@ -243,8 +243,9 @@ is still a link: it is signed and chained, only not permitted.
 **Pass 2, all kept events together, in merged order.**
 
 The merged order is defined over the events kept by pass 1. An event depends on the events whose
-ids appear in its `prev`, `refs`, `via` and `in`, when those are among the kept events. That is
-all: no body is read to order events. Start with nothing placed. Repeatedly, among the events whose
+ids appear in its `prev`, `refs`, `via` and `in`, when those are among the kept events. Those
+dependencies are read from the envelope alone. Whether an event is allowed is judged from its body
+too, and one that can never be allowed has no place (below). Start with nothing placed. Repeatedly, among the events whose
 dependencies are all placed, place the one with the smallest `(at[0], at[1], by, id)`, comparing
 `by` and `id` as byte strings. A cycle cannot occur, since an id is a hash of the ids it names.
 The root is placed first.
@@ -253,10 +254,11 @@ An event that can never be allowed is left out as soon as its dependencies are p
 waiting for its turn by the clock, and what names it no longer waits for it. (Until 0.2.2 it kept
 its place. The index as it is written never knew of it, so an allowed event that named one with a
 clock far ahead sat in one place live and in another after a rebuild, and the last budget set
-could change.) A record of the kernel whose writer holds the grant or the person record it names
-as `via` may be refused only for where it comes, such as a space past its maker's cap. It keeps its
-turn, and the node reads the files again after a write that belongs before it. A writer who holds
-nothing cannot cause either by a line that is refused. (`tests/order_live.rs`)
+could change.) Two records are judged also by what they do not name: a space an agent makes, by
+how many there are, and a promotion, by the kinds its outbox was last given. Refused, from a writer
+who holds the grant either takes, such a record keeps its turn, and the node reads the files again
+after a write that belongs before it. No other refused line causes that. An accepted one dated
+ahead does, and some take no grant (a timer): `review/BACKLOG.md`. (`tests/order_live.rs`)
 
 When every writer's clock was ahead of everything it had read, this is the order of the hybrid
 clocks. When a clock was behind, an event still comes after what it refers to. Wall time alone
