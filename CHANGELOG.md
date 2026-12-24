@@ -41,7 +41,7 @@ Format: 4 (opens 2, 3, 4).
 
 ### Known issues
 
-- A record dated more than five minutes ahead makes each write read all of the swarm's files again until its time comes, so writes are slower, most of all in a large swarm. It has to be one ekip accepts, or a new space or a promotion it refused from a writer who may make them. A timer takes no permission, so a writer who holds none can cause it, as can a machine whose clock is wrong. Nothing is lost, and the record gives nobody a permission. But what refers to it, and what the same writer does next, is counted as after it, so an older change of a limit can win over a newer one. If writes turn slow, check the clocks of the machines that write, then `ekip budget`, `ekip ceiling` and `ekip holds`.
+- A record dated ahead can make ekip read all of the swarm's files again on writes that fall before it, so those writes are slower, most of all in a large swarm. Local writes normally catch up with an accepted record once it is within five minutes. A new space or a promotion that ekip refused, from a writer who may make them, can slow writes right up to its own time. A timer takes no permission, so a writer who holds none can cause it, as can a machine whose clock is wrong. Nothing is lost, and the timer itself grants no permission. But what refers to it, and what the same writer does next, is counted as after it, so an older change of a limit can win over a newer one. If writes turn slow, check the clocks of the machines that write, then `ekip budget`, `ekip ceiling` and `ekip holds`.
 
 ## [0.2.2] - 2026-12-24
 
