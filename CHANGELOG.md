@@ -27,13 +27,13 @@ Teams: ask for a known shape of multi-agent work by name, and it runs. Try `ekip
   - `build`: a coordinator, an implementer, a verifier and a reviewer, spread over the harnesses you have.
   - `quality`: the quality playbook as a team, with no launcher.
   - `hillclimb`: the hill-climbing mode as a team.
-  - `fanout`: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes when all are in.
-  - `mesh`: three specialists with no lead, who ask each other directly until they agree.
+  - `fanout`: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes from the reports, marked incomplete if pieces are missing after an hour or a duplicate report.
+  - `mesh`: three specialists with no lead, who ask each other directly, seek agreement, and put a remaining disagreement to you after three proposals.
   - `debate`: two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you.
   - `content`: a writer drafts from the project's own material, an editor sends it back or passes it, and the finished piece comes in `#main`. It publishes nothing.
 - `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for, in words. A role whose last session failed is shown as failed, with why. It says so when two roles share a model, and when a reviewer runs on the builder's own.
 - `--with reviewer=codex` chooses what a role runs on. When its body is not ready, is signed out, or does not take the model (one you named, or the default), the role runs on another, the one the fewest other roles of the team are on, and ekip says so on screen and in `#main`. When no harness is ready nothing is added, and no swarm is left behind. Sealed bodies are not asked.
-- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Only what `team add` made belongs to a team, whatever other agents are called and whatever is posted.
+- `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there. Leave names like `reviewer.*` and labels like `reviewer-*` to the team: a person who gives an agent both and posts a team addition naming it can replace the team that `ekip teams` and `ekip team stop` see. Undo that post to restore the listing.
 - `ekip team export <name> <folder>` writes a team, running or stopped, as a folder of its own: its pages, its scripts, and a config with what each role was asked to run on. Each role has the permissions the team was added with. What you added since is left out, and it says so. Adding that folder, here or in another project, gives the same team.
 - A starter folder can watch a command: `watches` takes a script of the folder, with an interpreter this node has and how often to run it.
 - An agent in a starter folder can say what it waits for, before its first session too (`wakes_on`), that it only reads the project (`writes: false`), and that it leads (`lead: true`).
@@ -77,7 +77,7 @@ Teams: ask for a known shape of multi-agent work by name, and it runs. Try `ekip
 - The page of `ekip surface` asks for its cookie to answer, undo or loosen, and not to read. Any program or person with an account on the same machine can read the cards of held actions while it runs. Keep private drafts off a shared machine.
 - The lead of a `fanout` team is woken by the number of reports, so a helper that reports twice can wake it before another is done. It checks that each piece has a report, and starts its answer with "Incomplete:" when one is missing.
 - When a harness accepts a model as the team is added and refuses it at work, `ekip teams` shows the role as failed, and the exact reason only in the terminal where ekip runs.
-- On Linux, a team that needs Python (`quality`) is refused when Python came with the system. Run `ekip up --make`, then `ekip interpreter python /usr/bin/python3`, and add it again. `hillclimb` has no scoreboard there, since script agents run sealed and sealing needs macOS: its lead keeps the score. Do not run it in a swarm where you declared Python, or it will wait for a scoreboard that cannot run.
+- On Linux, a team that needs Python (`quality`) is refused when Python came with the system. Run `ekip up --make`, then `ekip interpreter python /usr/bin/python3`, and add it again. `hillclimb` has no scoreboard there, since script agents run sealed and sealing needs macOS: its lead keeps the score. Do not run it in a swarm that has a Python set, whether you declared it or ekip found one, or it will wait for a scoreboard that cannot run.
 
 ## [0.2.2] - 2026-12-24
 
