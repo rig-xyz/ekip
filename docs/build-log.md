@@ -4846,15 +4846,16 @@ their labels, bodies, models and seeds are in their `agent` records; what a role
 fell back is in the notice in `main`; what it reads, writes and whether it leads are the grants a person
 wrote; `wakes_on` is the subscription tagged `waits-first`; spaces and gates have their own records.
 What no record held is said since 0.2.3 by the write that adds the team, in tags and words and not in
-new records: an item carries `file:<name>`, and the post that marks the addition names the items in
-its refs, a role nobody named a body for as `any:<role>`, and in its body the folder's description and a line
-for each watch as the config has it, since a stop takes the watches out of the state folder. A page is
+new records: the post that marks the addition names the items in its refs, after the roles, and holds in
+its body the folder's description and a last line of JSON: the items' file names in the same order, the
+roles nobody named a body for, and the watches as the config has them, since a stop takes them out of the
+state folder. A mark without that line is from an earlier build, and its team is not exported. A page is
 given back by putting the placeholders where their values are: ids, the project's path, and the longer
 texts of `starter-fill.json`. A bare word such as `main` is left as it is, since it may be the page's
 own. The lines an addition put under the lead's page are taken off. Not kept: the folder's `name`,
 `budget`, `limits`, `tidy` and `create_spaces`, which are not applied to a team, the names of the pages (each is called as
 its role), and the form a folder had: an `orchestrator` comes back as the agent `lead`. A person's
-own watch into a team's space, and a grant on a space that is another team's, are left out.
+own watch into a team's space, and a grant on a space that is another team's, are left out, and it says so.
 
 The teams that come with ekip are in `teams/`, with their list in `teams/index.json`, and are
 embedded in the binary. To add one, make its folder, a line in the list, and a line for each file in

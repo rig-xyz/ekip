@@ -778,7 +778,6 @@ impl LoadedStarter {
             if !tags.contains(&hash_tag) {
                 tags.push(hash_tag);
             }
-            tags.push(format!("file:{}", item.file));
             let ev = me.emit(sid, content.as_str(), &[], &tags, None, None)?;
             item_ids.insert(item.file.clone(), ev.id);
             report.items_emitted.push(item.file.clone());

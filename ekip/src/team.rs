@@ -54,8 +54,8 @@ const FILES: &[(&str, &str, &str)] = &[
 
 /// The tags of the post that says a person added a team, with `team:<name>`.
 const ADDED: [&str; 2] = ["team", "added"];
-/// How a line of that post starts that holds a watch of the team, as its config has it.
-const WATCHES: &str = "It watches ";
+/// How the last line of that post starts: what `export` needs of the folder and no record holds.
+const FOLDER: &str = "\nFor `ekip team export`: ";
 const LEAD: &str = "lead";
 /// How the line starts that points a lead to what the person asks.
 const ASKED: &str = "What the person asks of this team is";
@@ -248,7 +248,7 @@ impl Team {
 
     /// Say in the main space that a person added this team, and which agents, items and watches it
     /// is. What no other record holds is said here too, for `export`: what the folder says of
-    /// itself, what it watches, and which roles were left to run on anything.
+    /// itself, the names of its items, what it watches, and which roles were left to run on anything.
     fn mark(&self, k: &Kernel, me: &Session<'_>, spaces: &BTreeMap<String, String>, items: &BTreeMap<String, String>, report: &ApplyReport) -> Result<()> {
         let names = &report.agents_spawned;
         let place = spaces.get(prompt::FIRST_SPACE).or_else(|| spaces.get(&self.loaded.manifest.spaces.first()?.name));
@@ -259,15 +259,10 @@ impl Team {
         let mut tags: Vec<String> = ADDED.map(String::from).into();
         tags.push(format!("team:{}", self.name));
         tags.extend(report.watch_keys.iter().map(|key| format!("watch:{key}")));
-        tags.extend(self.any.iter().map(|name| format!("any:{name}")));
         let roles: Vec<&str> = names.iter().map(|name| role_of(name)).collect();
-        let mut says = format!("The team {} was added: {}.", self.name, roles.join(", "));
-        if let Some(what) = &self.loaded.manifest.description {
-            says.push_str(&format!("\n{what}"));
-        }
-        for watch in &self.loaded.manifest.watches {
-            says.push_str(&format!("\n{WATCHES}{}", serde_json::to_string(watch)?));
-        }
+        let m = &self.loaded.manifest;
+        let folder = json!({ "items": m.items.iter().map(|i| &i.file).collect::<Vec<_>>(), "watches": m.watches, "any": self.any });
+        let says = format!("The team {} was added: {}.\n{}{FOLDER}{folder}", self.name, roles.join(", "), m.description.as_deref().unwrap_or_default());
         me.emit(place, says, &refs, &tags, None, None)?;
         Ok(())
     }
@@ -689,15 +684,17 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
         }
     }
     let mark = &log.marks[team];
+    let says = body_of(&me, &mark.post)?;
+    let folder_was = says.split_once('\n').and_then(|(_, says)| says.rsplit_once(FOLDER)).and_then(|(what, rest)| Some((what, serde_json::from_str::<Value>(rest).ok()?)));
+    let (what, mut was) = folder_was.ok_or_else(|| bad(format!("the team \"{team}\" was added by an earlier build of {NAME}, which did not write down what an export needs, and nothing was written: `{NAME} team stop {team}`, add it again, and export it then")))?;
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let (mut items, mut item_files) = (Vec::new(), BTreeMap::new());
-    for id in mark.post.event.refs.iter().filter(|id| !mark.roles.contains(*id)) {
+    for (id, file) in mark.post.event.refs.iter().filter(|id| !mark.roles.contains(*id)).zip(was["items"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
         let Item::Event(found) = me.fetch(id)? else { continue };
-        let file = found.event.tags.iter().find_map(|t| t.strip_prefix("file:")).unwrap_or(&id[..8]).to_string();
-        let tags: Vec<&String> = found.event.tags.iter().filter(|t| !["file:", "starter-item:", "starter-hash:"].iter().any(|own| t.starts_with(own))).collect();
+        let tags: Vec<&String> = found.event.tags.iter().filter(|t| !["starter-item:", "starter-hash:"].iter().any(|own| t.starts_with(own))).collect();
         items.push(entry(&[("space", json!(places.get(&found.event.space))), ("file", json!(file)), ("tags", some(json!(tags)))]));
-        files.insert(file.clone(), body_of(&me, &found)?);
-        item_files.insert(id.clone(), file);
+        files.insert(file.to_string(), body_of(&me, &found)?);
+        item_files.insert(id.clone(), file.to_string());
     }
     let unfill = |text: &str| {
         let text = own.iter().fold(text.to_string(), |t, (id, name)| t.replace(id.as_str(), &format!("{{space_id:{name}}}")));
@@ -708,13 +705,8 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
         let role = role_of(name);
         let mine = || grants.iter().filter(|g| g.0 == a.key);
         let places_of = |what: What| {
-            let mut all: Vec<&String> = Vec::new();
-            for place in mine().filter(|g| g.1 == what).filter_map(|g| places.get(g.2.as_ref()?)) {
-                if !all.contains(&place) {
-                    all.push(place);
-                }
-            }
-            some(json!(all))
+            let mut once = HashSet::new();
+            some(json!(mine().filter(|g| g.1 == what).filter_map(|g| places.get(g.2.as_ref()?)).filter(|place| once.insert(*place)).collect::<Vec<_>>()))
         };
         let lead = mine().any(|g| g.1 == What::Spawn);
         let pass = !lead && mine().any(|g| g.3);
@@ -724,7 +716,7 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
             let (b, m) = asked.split_once(':').map_or((asked, None), |(b, m)| (b, Some(m)));
             (body, model) = (Some(b.to_string()), m.map(String::from));
         }
-        if a.script.is_some() || mark.post.event.tags.contains(&format!("any:{name}")) {
+        if a.script.is_some() || was["any"].as_array().is_some_and(|any| any.contains(&json!(name))) {
             body = None;
         }
         let script = a.script.as_ref().map(|id| json!({ "item_file": item_files.get(id), "interpreter": a.body }));
@@ -763,36 +755,36 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
             ("pass", some(json!(pass))),
         ]));
     }
-    // the post says what no other record does, a line for each watch at its end
-    let says = body_of(&me, &mark.post)?;
-    let mut says: Vec<&str> = says.lines().skip(1).collect();
-    let mut watches = Vec::new();
-    while let Some(mut watch) = says.last().and_then(|l| serde_json::from_str::<starter::WatchSpec>(l.strip_prefix(WATCHES)?).ok()) {
-        says.pop();
-        watch.space = role_of(&watch.space).to_string();
-        watches.insert(0, serde_json::to_string(&watch)?);
+    was["watches"].as_array_mut().into_iter().flatten().for_each(|w| w["space"] = json!(role_of(w["space"].as_str().unwrap_or_default())));
+    let watches: Vec<String> = was["watches"].as_array().into_iter().flatten().map(Value::to_string).collect();
+    // what a person added to it since is not the folder's
+    let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
+    let mine = |space: &String, key: &String| own.iter().any(|(id, _)| id == space) && !mark.watches.contains(key);
+    let mut left: Vec<String> = kernel::watch::watches(&k.store.state)?.iter().filter(|w| mine(&w.space, &w.key)).map(|w| format!("the watch on {}", w.folder.display())).collect();
+    left.extend(kernel::watch::cmd_watches(&k.store.state)?.iter().filter(|w| mine(&w.space, &w.key)).map(|w| format!("the watch on `{}`", w.command.join(" "))));
+    for (name, a) in log.roles(team) {
+        let outside = grants.iter().filter(|g| g.0 == a.key).filter_map(|g| g.2.as_ref()).filter(|id| !places.contains_key(*id));
+        left.extend(outside.map(|id| format!("the grant of {} on {}", role_of(name), names.get(id).unwrap_or(id))));
     }
-    let whole = ["main", "work", "desk"];
-    let one_page = entry(&[("name", json!(LEAD)), ("lead", json!(true)), ("seed", json!("lead.md")), ("read", json!(whole)), ("write", json!(whole))]);
-    // a team of one page is that page
-    if agents != [one_page] || files.len() != 1 || spaces != [entry(&[("name", json!("desk"))])] || !says.is_empty() || !watches.is_empty() {
-        let mut parts = Vec::new();
-        if !says.is_empty() {
-            parts.push(format!("  \"description\": {}", json!(says.join("\n"))));
-        }
-        for (name, all) in [("spaces", spaces), ("items", items), ("watches", watches), ("agents", agents)] {
-            if !all.is_empty() {
-                parts.push(format!("  \"{name}\": [\n    {}\n  ]", all.join(",\n    ")));
-            }
-        }
-        files.insert("starter.json".into(), format!("{{\n{}\n}}\n", parts.join(",\n")));
+    let mut parts = Vec::new();
+    if !what.is_empty() {
+        parts.push(format!("  \"description\": {}", json!(what)));
     }
+    for (name, all) in [("spaces", spaces), ("items", items), ("watches", watches), ("agents", agents)] {
+        if !all.is_empty() {
+            parts.push(format!("  \"{name}\": [\n    {}\n  ]", all.join(",\n    ")));
+        }
+    }
+    files.insert("starter.json".into(), format!("{{\n{}\n}}\n", parts.join(",\n")));
     for (file, text) in &files {
         let path = folder.join(file);
         std::fs::create_dir_all(path.parent().unwrap_or(folder))?;
         std::fs::write(path, text)?;
     }
     println!("the team {team} is in {}: {}. `{NAME} team add` with the path of that folder adds it, here or in another project", folder.display(), files.into_keys().collect::<Vec<_>>().join(", "));
+    if !left.is_empty() {
+        println!("left out, since they were added here and are not the team's own: {}", prompt::for_terminal(&left.join(", ")));
+    }
     Ok(())
 }
 

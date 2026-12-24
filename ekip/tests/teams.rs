@@ -1079,15 +1079,7 @@ impl Bench {
             .output()
             .unwrap();
         let mut both: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
-        ["a", "b"].map(|side| {
-            // a watched script is under the node's state folder and the id of its space, which are
-            // each swarm's own: what counts is the name of the file
-            for word in both[side]["watches"].as_array_mut().unwrap().iter_mut().filter_map(|w| w["trigger"]["command"].as_array_mut()).flatten() {
-                let name = word.as_str().unwrap().rsplit('/').next().unwrap().to_string();
-                *word = json!(if name.len() == 64 { "the space" } else { &name });
-            }
-            both[side].take()
-        })
+        ["a", "b"].map(|side| both[side].take())
     }
 }
 
@@ -1204,21 +1196,53 @@ fn an_export_holds_what_was_asked_for_and_nothing_of_what_was_done() {
     assert!(!a.base.join("exported/x").exists());
 }
 
-/// A team that is one page of words is written out as that page.
+/// A team that is one page of words is written out as a folder with that page and a config.
 #[test]
-fn a_page_of_words_is_exported_as_one_page() {
+fn a_page_of_words_is_exported_with_its_page() {
     let b = Bench::crew("export-words", &["orchestrator"]);
     let page = "You keep the notes in {space_id:desk} of {project}.\n\nStop when they are tidy.\n";
     write(&b.base.join("folders/scribe/page.md"), page);
     b.ok(&["team", "add", b.base.join("folders/scribe").to_str().unwrap(), "tidy the notes"]);
     let (folder, files) = b.exported("scribe", "notary");
-    assert_eq!(files, BTreeMap::from([("lead.md".to_string(), page.to_string())]));
+    assert_eq!((files.len(), files["lead.md"].as_str()), (2, page));
     b.ok(&["team", "add", &folder]);
     assert_eq!(b.team("notary")["roles"][0]["role"], "lead");
-    // on a body of its own it needs a config to say so
-    b.ok(&["team", "stop", "scribe"]);
-    b.ok(&["team", "add", b.base.join("folders/scribe").to_str().unwrap(), "--with", "lead=claude"]);
-    assert!(b.exported("scribe", "other").1["starter.json"].contains("\"body\": \"claude\""));
+    assert_eq!(b.exported("notary", "back").1, files);
+}
+
+/// A team added by a build that did not write down what an export needs is said to be one, and no
+/// folder is written of it.
+#[test]
+fn a_team_of_an_earlier_build_is_not_exported_wrong() {
+    let b = Bench::crew("export-old", &[]);
+    let old = json!({ "agents": [{ "name": "old.worker", "label": "old-worker", "body": "claude", "seed_json": {}, "read": ["main"] }] });
+    b.ok(&["up", "--make", "--as", "ada", "--starter", &b.folder("plain", &old, &[])]);
+    {
+        let k = b.k();
+        let worker = k.agent_of(&k.store.load_agent_key("old.worker").unwrap().id()).unwrap().unwrap().id;
+        let tags = ["team", "added", "team:old"].map(String::from);
+        k.session_as("ada").unwrap().emit(&k.space_id("main").unwrap(), "The team old was added: worker.", &[worker], &tags, None, None).unwrap();
+    }
+    assert_eq!(b.team("old")["state"], "running");
+    let to = b.base.join("exported");
+    let (ok, said) = b.run(&["team", "export", "old", to.to_str().unwrap()]);
+    assert!(!ok && said.contains("earlier build") && said.contains("nothing was written") && !to.exists(), "{said}");
+}
+
+/// What a person gave a team after it was added is not the folder's: it is left out, and said.
+#[test]
+fn an_export_says_what_it_leaves_out() {
+    let b = Bench::crew("export-left", &["codex"]);
+    b.ok(&["team", "add", "reviewer"]);
+    let (_, files) = b.exported("reviewer", "before");
+    b.ok(&["watch", "src", "--in", "reviewer.desk", "--as", "ada"]);
+    b.ok(&["space", "elsewhere", "--as", "ada"]);
+    b.ok(&["grant", "read", "--in", "elsewhere", "--to", "reviewer.builder", "--as", "ada"]);
+    let to = b.base.join("exported/after");
+    let said = b.ok(&["team", "export", "reviewer", to.to_str().unwrap()]);
+    let line = said.lines().find(|l| l.starts_with("left out")).unwrap_or_else(|| panic!("{said}"));
+    assert!(line.contains("the watch on ") && line.contains("/src") && line.contains("the grant of builder on elsewhere"), "{line}");
+    assert_eq!(read_all(&to, &to), files);
 }
 
 /// A model is asked for also when nobody named one: the entry's own, of the body a role is meant
