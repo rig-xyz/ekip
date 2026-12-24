@@ -219,9 +219,21 @@ impl Bench {
     }
     /// The reviewer team of the index under another name, as a person would copy it.
     fn copied(&self, name: &str) -> String {
-        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teams/reviewer");
-        let read = |file: &str| std::fs::read_to_string(from.join(file)).unwrap();
-        self.folder(name, &serde_json::from_str(&read("starter.json")).unwrap(), &[("builder.md", &read("builder.md")), ("reviewer.md", &read("reviewer.md"))])
+        self.copy_of("reviewer", name, |_| ())
+    }
+    /// A team of the index under another name, with its config changed.
+    fn copy_of(&self, team: &str, name: &str, change: impl Fn(&mut Value)) -> String {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teams").join(team);
+        let files: Vec<(String, String)> = std::fs::read_dir(from).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap())).collect();
+        let mut manifest = serde_json::from_str(&files.iter().find(|f| f.0 == "starter.json").unwrap().1).unwrap();
+        change(&mut manifest);
+        self.folder(name, &manifest, &files.iter().filter(|f| f.0 != "starter.json").map(|(f, t)| (f.as_str(), t.as_str())).collect::<Vec<_>>())
+    }
+    /// The swarm's dials and its orchestrator, which a team never changes.
+    fn dials(&self) -> String {
+        let k = self.k();
+        let orchestrator = k.agent_of(&k.store.load_agent_key("orchestrator").unwrap().id()).unwrap();
+        format!("{:?} {:?} {orchestrator:?}", k.budget().unwrap(), kernel::node::read_limits(&k.store).unwrap())
     }
     fn say(&self, space: &str, line: &str, tag: &str) -> String {
         let k = self.k();
@@ -235,8 +247,7 @@ impl Bench {
 #[test]
 fn two_reviewer_teams_work_side_by_side_and_each_reviewer_waits_for_its_builder() {
     let b = Bench::crew("two", &["codex"]);
-    let dials = |b: &Bench| (b.k().budget().unwrap(), format!("{:?}", kernel::node::read_limits(&b.k().store).unwrap()), b.k().agent_of(&b.k().store.load_agent_key("orchestrator").unwrap().id()).unwrap().map(|a| format!("{a:?}")));
-    let before = dials(&b);
+    let before = b.dials();
     let _node = b.serve();
     let said = b.ok(&["team", "add", "reviewer"]);
     assert!(said.contains("codex") && !said.contains("instead"), "{said}");
@@ -257,7 +268,7 @@ fn two_reviewer_teams_work_side_by_side_and_each_reviewer_waits_for_its_builder(
         assert!(woke > 0, "the reviewer woke before there was anything to review");
     }
     until("both builders settled", || b.events("main", &["settled"]).len() == 2);
-    assert_eq!(before, dials(&b), "adding a team changes neither the limits nor the swarm's orchestrator");
+    assert_eq!(before, b.dials(), "adding a team changes neither the limits nor the swarm's orchestrator");
     let t = b.team("reviewer");
     assert_eq!((t["state"].as_str(), t["roles"][1]["role"].as_str(), t["roles"][1]["body"].as_str()), (Some("running"), Some("reviewer"), Some("codex")));
     assert!(t["roles"][1]["same_model_as"].is_null());
@@ -402,7 +413,9 @@ fn a_role_runs_on_what_was_asked_or_says_what_it_runs_on_instead() {
     let said = b.ok(&["team", "add", &b.copied("second"), "--with", "reviewer=absent"]);
     let notices = b.events("main", &["team", "fallback"]);
     assert_eq!(notices.len(), 1);
-    let line = text(&notices[0]);
+    let told: Value = serde_json::from_str(&text(&notices[0])).unwrap();
+    assert_eq!((told["role"].as_str(), told["asked_model"].as_str(), told["used_model"].as_str()), (Some("reviewer"), Some("absent"), Some("codex")));
+    let line = told["says"].as_str().unwrap().to_string();
     assert!(said.contains(&line) && line.contains("reviewer") && line.contains("absent") && line.contains("codex"), "{line} / {said}");
     let r = &b.team("second")["roles"][1];
     assert_eq!((r["body"].as_str(), r["asked_model"].as_str()), (Some("codex"), Some("absent")));
@@ -435,16 +448,97 @@ fn an_addition_that_fails_changes_nothing() {
     assert_eq!(b.team("frail")["state"], "running");
 }
 
-/// The hill climb: the lead starts the scoreboard and three attempts, the scoreboard ranks them
-/// and stops it on the target. A script runs sealed, which is this system's sandbox.
+/// The hill climb: the lead starts the scoreboard and sends out attempts, the scoreboard ranks
+/// them, and it stops on the target, on a plateau or on the last attempt, whichever is first.
+/// A script runs sealed, which is this system's sandbox.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_hill_climb_keeps_score_and_stops_by_itself() {
     let b = Bench::crew("climb", &["orchestrator"]);
     let _node = b.serve_in("open");
-    b.ok(&["team", "add", "hillclimb", "make", "it", "faster"]);
-    until("it stopped by itself", || !b.events("main", &["climbed"]).is_empty());
-    let end: Value = serde_json::from_str(&text(&b.events("main", &["climbed"])[0])).unwrap();
-    assert_eq!(b.events("hillclimb.climb", &["attempt"]).len(), 3);
-    assert!(end["stop"] != json!(false) && end.to_string().contains("target"), "{end}");
+    for (words, attempts, why) in [("make it faster", 3, "target reached"), ("until a plateau", 4, "stalled"), ("four attempts", 4, "max_attempts reached")] {
+        let before = b.events("main", &["climbed"]).len();
+        let name = format!("climb{before}");
+        b.ok(&["team", "add", &b.copy_of("hillclimb", &name, |_| ()), words]);
+        until(why, || b.events("main", &["climbed"]).len() > before);
+        let end: Value = serde_json::from_str(&text(&b.events("main", &["climbed"])[before])).unwrap();
+        assert_eq!(b.events(&format!("{name}.climb"), &["attempt"]).len(), attempts);
+        assert!(end["stop"].as_str().unwrap().starts_with(why), "{end}");
+    }
+}
+
+/// A verdict that does not hold sends the builder round again, and the second change is judged.
+#[test]
+fn a_verdict_that_does_not_hold_brings_a_second_round() {
+    let b = Bench::crew("rounds", &["codex"]);
+    let _node = b.serve();
+    b.ok(&["team", "add", "reviewer", "one with a defect"]);
+    until("it is settled", || !b.events("main", &["settled"]).is_empty());
+    let (ready, verdict) = (b.events("reviewer.desk", &["ready"]), b.events("reviewer.desk", &["verdict"]));
+    assert_eq!(verdict.iter().map(text).collect::<Vec<_>>(), ["does not hold", "holds"]);
+    assert_eq!(ready[1].event.refs, [verdict[0].event.id.clone()]);
+    assert_eq!(verdict[1].event.refs, [ready[1].event.id.clone()]);
+    assert_eq!(b.events("main", &["settled"])[0].event.refs, [verdict[1].event.id.clone()]);
+}
+
+/// What a folder states of the swarm's own dials is said to be left out, and is.
+#[test]
+fn a_team_that_states_a_budget_is_told_the_swarms_is_kept() {
+    let b = Bench::crew("dials", &["codex"]);
+    let before = b.dials();
+    let folder = b.copy_of("reviewer", "thrifty", |m| {
+        m["budget"] = json!("1M/day");
+        m["limits"] = json!({ "max_agents": 3 });
+    });
+    let said = b.ok(&["team", "add", &folder]);
+    assert!(said.contains("the folder states its own budget, limits, and the swarm's are kept"), "{said}");
+    assert_eq!(before, b.dials());
+    assert!(!b.ok(&["team", "add", "reviewer"]).contains("are kept"));
+}
+
+/// What a role waits for is in words, and a role that came back is not said to wait twice.
+#[test]
+fn what_a_role_waits_for_reads_as_words() {
+    let b = Bench::crew("words-waits", &["codex"]);
+    b.ok(&["team", "add", "reviewer"]);
+    let waits = |b: &Bench| b.team("reviewer")["roles"][1]["waiting_for"].as_str().unwrap().to_string();
+    assert_eq!(waits(&b), "a post tagged ready in reviewer.desk");
+    b.ok(&["team", "stop", "reviewer"]);
+    b.ok(&["team", "add", "reviewer"]);
+    assert_eq!(waits(&b), "a post tagged ready in reviewer.desk");
+}
+
+/// A model its harness does not take is as good as a body that is not ready: the role runs on
+/// another and says so, and when no body is left the message says what to do.
+#[test]
+fn a_model_the_harness_refuses_falls_back_with_the_same_notice() {
+    let b = Bench::crew("refused", &[]);
+    let harness = |b: &Bench, name: &str, script: &str| {
+        let k = b.k();
+        let mut all = body::bodies(&k.store).unwrap();
+        all.insert(name.into(), Spec { acp: vec![env!("CARGO_BIN_EXE_fake-acp").into(), script.into()], ..Spec::default() });
+        body::set_bodies(&k.store, &all).unwrap();
+    };
+    harness(&b, "codex", "worker");
+    // `small` is one of the two models the stand-in offers
+    let said = b.ok(&["team", "add", "reviewer", "--with", "reviewer=codex:small"]);
+    assert!(!said.contains("instead"), "{said}");
+    assert_eq!(b.team("reviewer")["roles"][1]["model"], "small");
+
+    let said = b.ok(&["team", "add", &b.copied("second"), "--with", "reviewer=codex:no-such-model"]);
+    assert!(said.contains("reviewer was asked to run on codex:no-such-model, which is not ready here, and runs on codex instead"), "{said}");
+    let told: Value = serde_json::from_str(&text(&b.events("main", &["team", "fallback"])[0])).unwrap();
+    assert_eq!((told["asked_model"].as_str(), told["used_model"].as_str()), (Some("codex:no-such-model"), Some("codex")));
+
+    // a harness that opens no session at all is no place to fall back to either
+    harness(&b, "codex", "unsigned");
+    let said = b.ok(&["team", "add", &b.copied("third"), "--with", "reviewer=codex:small"]);
+    assert!(said.contains("runs on claude instead"), "{said}");
+    let k = b.k();
+    let codex = body::bodies(&k.store).unwrap().remove("codex").unwrap();
+    body::set_bodies(&k.store, &BTreeMap::from([("codex".to_string(), codex)])).unwrap();
+    let records = b.records();
+    let (ok, said) = b.run(&["team", "add", &b.copied("fourth"), "--with", "reviewer=codex:small"]);
+    assert!(!ok && said.contains("no body is ready") && said.contains("ekip body codex --check"), "{said}");
+    assert_eq!(records, b.records());
 }

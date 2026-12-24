@@ -29,9 +29,11 @@ def both(space):
 def builder():
     desk = re.search(r"Your space is (\w+)", seed)[1]
     main = re.search(r"\((\w{64})\)", seed)[1]
-    verdicts = find(desk, "verdict")
+    verdicts, asked = find(desk, "verdict"), seed.partition("asks of this team: ")[2]
     if not find(desk, "ready"):
-        call("emit", space=desk, body="a change", tags=["ready"])
+        call("emit", space=desk, body="a change" + (" with a defect" if "defect" in asked else ""), tags=["ready"])
+    elif verdicts and verdicts[-1]["body"] == "does not hold":
+        call("emit", space=desk, body="a change, the defect fixed", tags=["ready"], refs=[verdicts[-1]["id"]])
     elif verdicts and not any(post["by"] == digest["agent"] for post in find(main, "settled")):
         call("emit", space=main, body="settled", tags=["settled"], refs=[verdicts[-1]["id"]])
     call("subscribe", filter={"in": [desk], "tags": ["verdict"]})
@@ -42,7 +44,8 @@ def reviewer():
     judged = [ref for verdict in find(desk, "verdict") for ref in verdict.get("refs", [])]
     for post in find(desk, "ready"):
         if post["id"] not in judged:
-            call("emit", space=desk, body="holds", tags=["verdict"], refs=[post["id"]])
+            says = "does not hold" if "with a defect" in post["body"] else "holds"
+            call("emit", space=desk, body=says, tags=["verdict"], refs=[post["id"]])
 
 
 def climber():
@@ -52,12 +55,15 @@ def climber():
         for stop in find(climb, "stop"):
             call("emit", space=main, body=stop["body"], tags=["climbed"], refs=[stop["id"]])
         return
+    # what the person asked: which way it should come to its end
+    asked = seed.partition("asks of this team: ")[2]
+    plateau, most, scores = (3, 20, (9, 11, 12, 13)) if "plateau" in asked else (6, 4, (9, 8, 7, 6)) if "attempts" in asked else (6, 20, (9, 7, 5))
     call("emit", space=climb, body=json.dumps({"direction": "lower", "baseline": 10, "target": 5}), tags=["goal"])
-    board = {"space": climb, "orchestrator": digest["agent"], "direction": "lower", "baseline": 10, "target": 5, "plateau": 6, "max_attempts": 20, "count": 1}
+    board = {"space": climb, "orchestrator": digest["agent"], "direction": "lower", "baseline": 10, "target": 5, "plateau": plateau, "max_attempts": most, "count": 1}
     script = re.search(r"Spawn the script (\w+)", seed)[1]
     call("spawn", script=script, interpreter="python", seed=json.dumps(board), grants=both(climb))
     call("subscribe", filter={"in": [climb], "tags": ["stop"]})
-    for score in (9, 7, 5):
+    for score in scores:
         call("spawn", body="claude", seed=json.dumps({"do": "attempt", "space": climb, "score": score}), grants=both(climb))
 
 
@@ -73,7 +79,7 @@ def busy(page):
 
 if seed.startswith("You are the builder"):
     builder()
-elif seed.startswith("You are the reviewer"):
+elif seed.startswith("You are the reviewer of a team of two"):
     reviewer()
 elif seed.startswith("You lead a hill climb"):
     climber()

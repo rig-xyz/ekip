@@ -972,7 +972,7 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
             return false;
         }
     };
-    let held = examine(&shared, habitat, say);
+    let held = open_as_asked(&shared, habitat, say).is_some_and(|(session, held)| examine(&shared, session, held, say));
     lock(&shared.wire.stdin).take();
     kill(&mut lock(&child));
     let said = String::from_utf8_lossy(&lock(&shared.stderr)).trim().to_string();
@@ -982,7 +982,18 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
     held
 }
 
-fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) -> bool {
+/// Does this body open a session, and on the model its entry names? None: it opens none here. The
+/// harness is asked what it offers, and its model nothing: no prompt is sent.
+pub fn takes_its_model(spec: &Spec, habitat: &dyn Habitat) -> Option<bool> {
+    let (shared, child) = start(spec, &BTreeMap::new(), habitat).ok()?;
+    let opened = open_as_asked(&shared, habitat, &mut |_| ());
+    lock(&shared.wire.stdin).take();
+    kill(&mut lock(&child));
+    opened.map(|(_, held)| held)
+}
+
+/// As far as a session that is open: the session, and whether it is on the model asked for.
+fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) -> Option<(Value, bool)> {
     let spec = &shared.spec;
     let start = Duration::from_millis(spec.caps.start_ms.unwrap_or(START_MS));
     let init = json!({ "protocolVersion": 1, "clientInfo": { "name": NAME, "version": env!("CARGO_PKG_VERSION") }, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } });
@@ -990,7 +1001,7 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
         Ok(hello) => hello,
         Err(why) => {
             say(format!("FAILED at initialize: {why}"));
-            return false;
+            return None;
         }
     };
     say(format!("started in its habitat and answered: {} {}", hello["agentInfo"]["name"].as_str().unwrap_or("a harness with no name"), hello["agentInfo"]["version"].as_str().unwrap_or("")));
@@ -999,7 +1010,7 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
             Some(bridge) => say(format!("it takes no MCP server over HTTP: its sessions reach the kernel through {}", bridge.display())),
             None => {
                 say(format!("FAILED: {NO_HTTP}"));
-                return false;
+                return None;
             }
         }
     }
@@ -1008,7 +1019,7 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
             Ok(_) => say(format!("it takes the sign-in its entry is for: {method}")),
             Err(why) => {
                 say(format!("FAILED at authenticate ({method}): {why}"));
-                return false;
+                return None;
             }
         }
     }
@@ -1020,7 +1031,7 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
         Ok(opened) => opened,
         Err(why) => {
             say(format!("FAILED at session/new: {why}"));
-            return false;
+            return None;
         }
     };
     let session = opened["sessionId"].clone();
@@ -1054,6 +1065,12 @@ fn examine(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) 
             Err(why) => say(format!("choosing the effort: {why}")),
         }
     }
+    Some((session, held))
+}
+
+fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(String)) -> bool {
+    let spec = &shared.spec;
+    let start = Duration::from_millis(spec.caps.start_ms.unwrap_or(START_MS));
     // Step 6b: one short prompt, and the model must answer it: a session that opens on a
     // credential the provider refuses is not a body that works. The tool list, where a harness
     // gives one, comes when this turn starts.

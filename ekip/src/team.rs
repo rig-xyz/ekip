@@ -8,7 +8,7 @@
 use crate::starter::{self, AgentSpec, ApplyReport, LoadedStarter, Manifest, OrchestratorSpec, RawSeed};
 use crate::{prompt, NAME, WORK_SPACE};
 use kernel::agent::{label_ok, Agent, LABEL_RULE};
-use kernel::body::{self, Spec};
+use kernel::body;
 use kernel::{Cursor, Error, Filter, Kernel, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,6 +44,8 @@ pub struct Team {
     loaded: LoadedStarter,
     /// What a person asked for on the command line: a role, and `body` or `body:model`.
     with: BTreeMap<String, String>,
+    /// What the folder states that is the swarm's own to set.
+    kept: Vec<&'static str>,
 }
 
 impl Team {
@@ -73,6 +75,9 @@ impl Team {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => only_a_page(&root)?,
             Err(e) => return Err(e.into()),
         };
+        let spaces_cap = manifest.orchestrator.as_ref().is_some_and(|o| o.create_spaces.is_some());
+        let stated = [("budget", manifest.budget.is_some()), ("limits", manifest.limits.is_some()), ("tidy", manifest.tidy.is_some()), ("create_spaces", spaces_cap)];
+        let kept = stated.into_iter().filter(|(_, stated)| *stated).map(|(what, _)| what).collect();
         let own: Vec<String> = manifest.spaces.iter().map(|s| s.name.clone()).collect();
         prefix(&mut manifest, name, &own, root.join("orchestrator.md").is_file())?;
         // a role with no body gets one when the team is added: here only that it needs one
@@ -99,7 +104,7 @@ impl Team {
                 }
             })
             .collect::<Result<_>>()?;
-        Ok(Team { name: name.to_string(), loaded, with })
+        Ok(Team { name: name.to_string(), loaded, with, kept })
     }
 
     /// Add the team to the swarm in `folder`, its node running or not: all of it in one write.
@@ -115,6 +120,11 @@ impl Team {
         let mut report = ApplyReport::default();
         let mut replaced = Vec::new();
         let (mut fell_back, mut added) = (Vec::new(), false);
+        let before = Log::read(&k)?;
+        if !before.roles(&self.name).iter().any(|(_, a)| before.live.contains(&a.id)) {
+            // before the write: a harness is asked whether it takes the model a role names
+            fell_back = self.choose_bodies(&k, &project)?;
+        }
         let done = starter::whole(&k, &mut report, |report| {
             let before = Log::read(&k)?;
             let ran = before.roles(&self.name);
@@ -122,7 +132,6 @@ impl Team {
                 return Ok(());
             }
             added = true;
-            fell_back = self.choose_bodies(&body::bodies(&k.store)?)?;
             self.loaded.check_seed_sizes(|raw| fill.apply(raw))?;
             if !ran.is_empty() {
                 // stopped: the roles are made afresh under the names they had
@@ -144,7 +153,7 @@ impl Team {
             }
             for f in &fell_back {
                 if let (Some(main), Ok(key)) = (spaces.get(prompt::FIRST_SPACE), k.store.load_agent_key(&f.agent)) {
-                    me.emit(main, f.says(&self.name), &[], &["team".into(), "fallback".into(), f.agent.clone(), format!("asked:{}", f.asked), format!("for:{}", key.id())], None, None)?;
+                    me.emit(main, json!({ "role": role_of(&f.agent), "asked_model": f.asked, "used_model": f.used, "says": f.says(&self.name) }).to_string(), &[], &["team".into(), "fallback".into(), f.agent.clone(), format!("asked:{}", f.asked), format!("for:{}", key.id())], None, None)?;
                 }
             }
             Ok(())
@@ -160,6 +169,9 @@ impl Team {
             return Ok(());
         }
         report.say_missing_checks();
+        if !self.kept.is_empty() {
+            println!("{}: the folder states its own {}, and the swarm's are kept", self.name, self.kept.join(", "));
+        }
         for f in &fell_back {
             println!("{}", prompt::for_terminal(&f.says(&self.name)));
         }
@@ -167,24 +179,47 @@ impl Team {
         Ok(())
     }
 
-    /// Give each role the body asked for, or another when it is not ready here: one no other
-    /// role of the team runs on, when there is one.
-    fn choose_bodies(&mut self, all: &BTreeMap<String, Spec>) -> Result<Vec<FellBack>> {
-        let ready: Vec<&String> = all.iter().filter(|(_, spec)| spec.check_on_disk().is_ok()).map(|(name, _)| name).collect();
-        let workers: Vec<&String> = ready.iter().copied().filter(|b| *b != "orchestrator").collect();
-        let Some(any) = workers.first().or(ready.first()) else { return Err(bad(format!("no body is ready on this machine, so no agent can run: `{NAME} harness` says what each harness still needs"))) };
-        let agents = &mut self.loaded.manifest.agents;
-        let mut wanting = Vec::new();
-        for a in agents.iter_mut().filter(|a| a.script.is_none()) {
-            let asked = self.with.get(&a.name).cloned();
-            if let Some(asked) = &asked {
+    /// Give each role the body and model asked for, or another body when that is not ready here:
+    /// one no other role of the team runs on, when there is one.
+    fn choose_bodies(&mut self, k: &Kernel, project: &Path) -> Result<Vec<FellBack>> {
+        let all = body::bodies(&k.store)?;
+        let mut asked_for: Vec<(String, Option<String>)> = Vec::new();
+        for a in self.loaded.manifest.agents.iter_mut().filter(|a| a.script.is_none()) {
+            if let Some(asked) = self.with.get(&a.name) {
                 let (body, model) = asked.split_once(':').map_or((asked.as_str(), None), |(b, m)| (b, Some(m.to_string())));
                 (a.body, a.model) = (Some(body.to_string()), model);
             }
+            asked_for.push((a.body.clone().unwrap_or_default(), a.model.clone()));
+        }
+        // a harness says which models it takes only when a session opens
+        let (mut refused, mut shut) = (HashSet::new(), HashSet::new());
+        for (body, model) in asked_for.iter().collect::<HashSet<_>>() {
+            let (Some(spec), Some(model)) = (all.get(body).filter(|s| s.check_on_disk().is_ok()), model) else { continue };
+            // a sealed body is not asked here: it would need its sandbox, its proxy and its secrets
+            if spec.acp.is_empty() || spec.profile(body::assumed_habitat(&k.store)) != body::Profile::Open {
+                continue;
+            }
+            eprintln!("asking {} whether it takes the model {}", prompt::for_terminal(body), prompt::for_terminal(model));
+            let habitat = body::Open::new("check", k.store.habitats().join(format!("check-{body}")), project.to_path_buf())?;
+            match kernel::acp::takes_its_model(&spec.with_overrides(Some(model), None).opened(), &habitat) {
+                Some(true) => {}
+                Some(false) => drop(refused.insert((body.clone(), model.clone()))),
+                None => drop(shut.insert(body.clone())),
+            }
+        }
+        let ready: Vec<&String> = all.iter().filter(|(name, spec)| !shut.contains(*name) && spec.check_on_disk().is_ok()).map(|(name, _)| name).collect();
+        let workers: Vec<&String> = ready.iter().copied().filter(|b| *b != "orchestrator").collect();
+        let Some(any) = workers.first().or(ready.first()) else {
+            let why: String = shut.iter().map(|b| format!(". {b} opened no session: `{NAME} body {b} --check` says why")).collect();
+            return Err(bad(format!("no body is ready on this machine, so no agent can run: `{NAME} harness` says what each harness still needs{why}")));
+        };
+        let agents = &mut self.loaded.manifest.agents;
+        let mut wanting = Vec::new();
+        for a in agents.iter_mut().filter(|a| a.script.is_none()) {
             let body = a.body.clone().unwrap_or_default();
             if body.is_empty() && a.lead && ready.iter().any(|b| *b == "orchestrator") {
                 a.body = Some("orchestrator".into());
-            } else if !ready.contains(&&body) {
+            } else if !ready.contains(&&body) || a.model.as_ref().is_some_and(|m| refused.contains(&(body.clone(), m.clone()))) {
                 let model = a.model.take().map(|m| format!(":{m}")).unwrap_or_default();
                 wanting.push((a.name.clone(), format!("{body}{model}")));
                 a.body = None;
@@ -353,10 +388,43 @@ pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
     Ok(())
 }
 
+/// What an agent waits for, as a person says it, each thing once.
+fn waits(k: &Kernel, a: &Agent, names: &HashMap<String, String>) -> Result<String> {
+    let mention = kernel::lens::mention(&a.key);
+    let mut said: Vec<String> = Vec::new();
+    for sub in k.live_subs(&a.key)? {
+        let mut what = match &sub.filter {
+            None if sub.repeat => "its schedule".to_string(),
+            None => "its timer".to_string(),
+            Some(f) => {
+                let post = match f.tags.as_slice() {
+                    [] => "any post".to_string(),
+                    [tag] if *tag == mention => "a mention of it".to_string(),
+                    tags => format!("a post tagged {}", tags.join(" and ")),
+                };
+                let places: Vec<&str> = f.spaces.iter().map(|id| names.get(id).map_or("a space that is gone", String::as_str)).collect();
+                let place = if places.is_empty() { String::new() } else { format!(" in {}", places.join(" or ")) };
+                let rest = if f.by.is_empty() && f.refs.is_none() && f.origin.is_none() && f.tainted.is_none() { "" } else { " of the kind it named" };
+                format!("{post}{rest}{place}")
+            }
+        };
+        if let Some(n) = sub.count.filter(|n| *n > 1) {
+            what = format!("{what}, {n} times");
+        }
+        if sub.filter.is_some() && sub.timer.is_some() {
+            what.push_str(", or its timer");
+        }
+        if !said.contains(&what) {
+            said.push(what);
+        }
+    }
+    Ok(if said.is_empty() { "a word from you".to_string() } else { said.join(", or ") })
+}
+
 /// One team, as `ekip teams --json` prints it.
 fn one(k: &Kernel, log: &Log, team: &str) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
-    let spaces = spaces_of(k, team)?;
+    let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
     let me = k.session_as(&starter::resume_person(k, None)?)?;
     let fallbacks = me.query(&Filter { tags: vec!["team".into(), "fallback".into()], ..Filter::default() }, &Cursor::default(), 10_000)?.0;
     let mut roles = Vec::new();
@@ -364,21 +432,26 @@ fn one(k: &Kernel, log: &Log, team: &str) -> Result<Value> {
         let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
         let asked = fallbacks.iter().find(|f| f.event.tags.contains(&format!("for:{}", a.key))).and_then(|f| f.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))).unwrap_or(&model).to_string();
         let last = k.last_wake(&a.id)?;
-        let waits = spaces.iter().fold(k.waits_for(a)?, |said, (id, name)| said.replace(id, name)).trim_start_matches("waits for ").to_string();
         let (state, waiting_for) = match last {
             _ if !log.live.contains(&a.id) => ("stopped", None),
             Some(wake) if wake.closed.is_none() => ("working", None),
             None if k.live_subs(&a.key)?.is_empty() => ("starting", Some("its first session".to_string())),
-            _ => ("waiting", Some(waits)),
+            _ => ("waiting", Some(waits(k, a, &names)?)),
         };
         roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "waiting_for": waiting_for }));
     }
-    // a reviewer on what the builder runs on is not the second pair of eyes its name promises
-    let runs = |r: &Value| (r["body"].clone(), r["model"].clone());
-    let other = roles.iter().find(|r| r["role"] == "builder").map(|r| (r["role"].clone(), runs(r)));
-    if let Some((builder, on)) = other {
-        for r in roles.iter_mut().filter(|r| r["role"] == "reviewer" && runs(r) == on) {
-            r["same_model_as"] = builder.clone();
+    // roles that share a model are not the separate pairs of eyes their names promise
+    let runs = |r: &Value| {
+        let body = r["body"].as_str().unwrap_or_default();
+        // the orchestrator's body is one of the same harnesses under another name
+        (bodies.get(body).and_then(|s| s.harness).map_or(body.to_string(), |h| format!("{h:?}")), r["model"].as_str().filter(|m| *m != body).map(String::from))
+    };
+    for at in 1..roles.len() {
+        let same = |r: &&Value| r["state"] != "stopped" && runs(r) == runs(&roles[at]);
+        // for a reviewer, what matters first is the one whose work it reads
+        let wrote = roles[..at].iter().filter(same).find(|r| r["role"] == "builder" || r["role"] == "implementer");
+        if let Some(other) = wrote.or(roles[..at].iter().find(same)).map(|r| r["role"].clone()) {
+            roles[at]["same_model_as"] = other;
         }
     }
     let live = roles.iter().filter(|r| r["state"] != "stopped").count();
@@ -393,7 +466,11 @@ fn print(teams: &[Value]) {
         for r in t["roles"].as_array().into_iter().flatten() {
             let model = if r["model"] == r["body"] { String::new() } else { format!(" ({})", text(&r["model"])) };
             let asked = if r["asked_model"] == r["model"] { String::new() } else { format!(", asked for {}", text(&r["asked_model"])) };
-            let same = if r["same_model_as"].is_null() { "" } else { ", the builder's own model: not an independent review" };
+            let same = match (r["role"].as_str(), r["same_model_as"].as_str()) {
+                (_, None) => String::new(),
+                (Some("reviewer"), Some(other @ ("builder" | "implementer"))) => format!(", the {other}'s own model: not an independent review"),
+                (_, Some(other)) => format!(", the same as {}", prompt::for_terminal(other)),
+            };
             let waits = r["waiting_for"].as_str().map(|w| format!(": {}", prompt::for_terminal(w))).unwrap_or_default();
             println!("  {:<12} {}{model}{asked}{same} · {}{waits}", text(&r["role"]), text(&r["body"]), text(&r["state"]));
         }
