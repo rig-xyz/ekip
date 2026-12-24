@@ -207,3 +207,27 @@ fn a_record_refused_for_its_place_is_counted_when_the_next_event_is_placed() {
     assert_eq!(t.k.budget().unwrap(), live, "a rebuild changed the budget");
     assert_eq!(t.k.dump().unwrap(), dump, "a rebuild changed the index");
 }
+
+/// The known issue in `review/BACKLOG.md`, as it stands: an allowed record dated far ahead, a
+/// timer of someone who holds nothing, makes each write read the files again. What refers to it
+/// comes after it, so the budget Ada set first wins over Bea's. Live and rebuilt agree on that.
+/// One within the five minutes a clock may be ahead does neither.
+#[test]
+fn an_allowed_record_dated_far_ahead_slows_writes_and_holds_back_what_names_it() {
+    for (n, (ahead, budget, reads_again)) in [(50, 2_000, false), (4 * 60_000, 2_000, false), (HOUR, 1_000, true)].into_iter().enumerate() {
+        let t = two(&format!("live-timer-{n}"));
+        let timer = t.foreign(&t.nobody, At(NOW + ahead, 0), None, KERNEL_SPACE, &[], r#"{"op":"subscribe","timer":5}"#);
+        t.k.session_as("ada").unwrap();
+        assert!(t.k.rejected().unwrap().is_empty());
+        t.budgets_after(&timer);
+        t.mark();
+        t.tick(300);
+        t.k.session_as("bea").unwrap().emit(&t.board, "one more", &[], &[], None, None).unwrap();
+        assert_eq!(t.marked(), !reads_again, "{ahead} ms ahead");
+        assert_eq!(t.k.budget().unwrap(), Some(budget), "{ahead} ms ahead");
+        let dump = t.k.dump().unwrap();
+        t.k.rebuild().unwrap();
+        assert_eq!(t.k.budget().unwrap(), Some(budget), "{ahead} ms ahead, rebuilt");
+        assert_eq!(t.k.dump().unwrap(), dump, "a rebuild changed the index");
+    }
+}

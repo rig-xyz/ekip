@@ -15,7 +15,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 Format: 4 (opens 2, 3, 4).
 
-**Check your limits after upgrading.** This version reads the files of a swarm in the order a running node always used. An index built again by an older version could use another. So the first time you open an existing swarm, its daily budget, its dollar ceiling or a permission can differ from what you saw before, and a limit can be higher. Run `ekip budget` and `ekip ceiling` after upgrading, and set them again if they are not what you want.
+**Check your limits after upgrading.** This version reads the files of a swarm in the order a running node always used. An index built again by an older version could use another. So the first time you open an existing swarm, its daily budget, its dollar ceiling or a permission can differ from what you saw before, and a limit can be higher. Run `ekip budget` and `ekip ceiling` after upgrading, and set them again if they are not what you want. Check permissions too before you let the swarm go on: `ekip holds` lists the grants that now wait for you.
 
 **A new on-disk format in a patch release, as an exception.** The rule in `docs/releasing.md` moves the minor number for a new format. The owner chose to ship this one in 0.2.3. A swarm you already have still opens, and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
 
@@ -33,7 +33,7 @@ Format: 4 (opens 2, 3, 4).
 - `ekip undo` of a first dollar ceiling, set through a `configure` request, takes it away again. It used to say it was undone and leave the ceiling. In a swarm started before 0.2.3 the ceiling cannot be taken away: that undo now fails, says so, and leaves everything else the request changed as it is.
 - `ekip undo` of an older change to the budget or the dollar ceiling leaves a newer one in place. It used to put the old value back over it. (A change made by an older build is still undone the old way.)
 - The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was. The first open with this version can change it once more: see the top of this section.
-- An agent whose wakes keep failing before the model does anything (its harness is signed out, its model name is wrong) stops after 13 in a row, about 24 minutes, and waits for you. The cockpit says so, and `ekip schedules` and `inspect` show `needs_review`. Wake it with `ekip wake` once the cause is put right. Only ordinary failures count: when the provider says when to try again, the agent waits until then and tries again, however often that happens. This closes the first known issue of 0.2.2.
+- An agent whose wakes keep failing before the model does anything (its harness is signed out, its model name is wrong) stops after 13 in a row, about 24 minutes, and waits for you. The cockpit says so, and `ekip schedules` and `inspect` show `needs_review`. Wake it with `ekip wake` once the cause is put right. Only ordinary failures count: when the provider says when to try again, the agent waits until then, an hour at most, and tries again, however often that happens. This closes the first known issue of 0.2.2.
 - `ekip grant space --pass` lets the receiver pass the right on. It used to drop `--pass` without a word.
 - The two-tier recipe agents are given says what its grants do, and to give a new sub-lead its permissions when it is spawned.
 - An agent that waits for you after its model refused is no longer opened again by a message it was already shown.
@@ -41,7 +41,7 @@ Format: 4 (opens 2, 3, 4).
 
 ### Known issues
 
-- A record dated ahead of the time makes every write read all of the swarm's files again until that time comes. Some records take no permission (a timer), so a writer who holds none can cause it. It slows a large swarm down and changes nothing about what is allowed or spent.
+- A record dated more than five minutes ahead makes each write read all of the swarm's files again until its time comes, so writes are slower, most of all in a large swarm. It has to be one ekip accepts, or a new space or a promotion it refused from a writer who may make them. A timer takes no permission, so a writer who holds none can cause it, as can a machine whose clock is wrong. Nothing is lost, and the record gives nobody a permission. But what refers to it, and what the same writer does next, is counted as after it, so an older change of a limit can win over a newer one. If writes turn slow, check the clocks of the machines that write, then `ekip budget`, `ekip ceiling` and `ekip holds`.
 
 ## [0.2.2] - 2026-12-24
 
