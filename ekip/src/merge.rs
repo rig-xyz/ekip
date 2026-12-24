@@ -5,6 +5,9 @@
 //! free to come next, the smallest `(at, by, id)` goes first. When every clock ran ahead of what
 //! it had seen, this is simply the order of the hybrid clocks. When a clock was behind, the
 //! dependencies still hold. Wall time alone never decides.
+//!
+//! An event that can never be allowed has no place in the order, and holds back nothing that
+//! names it (`walk`).
 
 use crate::event::At;
 use std::cmp::Reverse;
@@ -20,6 +23,20 @@ pub struct Node<'a> {
 
 /// Indices into `nodes`, in merged order. The result does not depend on the order of `nodes`.
 pub fn order(nodes: &[Node]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(nodes.len());
+    let walked: Result<(), std::convert::Infallible> = walk(nodes, |_| Ok(true), |i| {
+        out.push(i);
+        Ok(())
+    });
+    match walked {
+        Ok(()) => out,
+    }
+}
+
+/// Go through `nodes` in merged order, calling `place` on each. `stands` is asked once about each
+/// node, as soon as all it depends on is placed, before its own turn by the clock. One that does
+/// not stand is left out there and then: its clock holds back nothing that names it.
+pub fn walk<E>(nodes: &[Node], mut stands: impl FnMut(usize) -> Result<bool, E>, mut place: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
     let key = |i: usize| (nodes[i].at, nodes[i].by, nodes[i].id, i);
     let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
     let mut after: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
@@ -33,23 +50,39 @@ pub fn order(nodes: &[Node]) -> Vec<usize> {
             waiting[i] += 1;
         }
     }
-    let mut ready: BinaryHeap<_> = (0..nodes.len()).filter(|i| waiting[*i] == 0).map(|i| Reverse(key(i))).collect();
-    let mut out = Vec::with_capacity(nodes.len());
-    while let Some(Reverse((.., i))) = ready.pop() {
-        out.push(i);
-        for &next in &after[i] {
-            waiting[next] -= 1;
-            if waiting[next] == 0 {
-                ready.push(Reverse(key(next)));
+    let mut ready = BinaryHeap::new();
+    // nodes whose dependencies are all settled, not yet asked whether they stand
+    let mut free: Vec<usize> = (0..nodes.len()).filter(|i| waiting[*i] == 0).collect();
+    loop {
+        while let Some(i) = free.pop() {
+            if stands(i)? {
+                ready.push(Reverse(key(i)));
+            } else {
+                settle(i, &after, &mut waiting, &mut free);
             }
         }
+        let Some(Reverse((.., i))) = ready.pop() else { break };
+        place(i)?;
+        settle(i, &after, &mut waiting, &mut free);
     }
     // Real ids are hashes, so a cycle of references cannot be built. Should one appear anyway,
     // its events go last in clock order instead of being dropped.
-    if out.len() < nodes.len() {
-        let mut rest: Vec<usize> = (0..nodes.len()).filter(|i| waiting[*i] > 0).collect();
-        rest.sort_unstable_by_key(|i| key(*i));
-        out.extend(rest);
+    let mut rest: Vec<usize> = (0..nodes.len()).filter(|i| waiting[*i] > 0).collect();
+    rest.sort_unstable_by_key(|i| key(*i));
+    for i in rest {
+        if stands(i)? {
+            place(i)?;
+        }
     }
-    out
+    Ok(())
+}
+
+/// Node `i` is placed or left out: what waited for it alone is free.
+fn settle(i: usize, after: &[Vec<usize>], waiting: &mut [usize], free: &mut Vec<usize>) {
+    for &next in &after[i] {
+        waiting[next] -= 1;
+        if waiting[next] == 0 {
+            free.push(next);
+        }
+    }
 }

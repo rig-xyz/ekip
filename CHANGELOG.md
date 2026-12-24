@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Fixed
+
+- The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was.
+
 ## [0.2.2] - 2026-12-24
 
 Format: 3 (opens 2, 3).

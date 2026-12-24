@@ -247,6 +247,16 @@ ids appear in its `prev`, `refs`, `via` and `in`, when those are among the kept 
 all: no body is read to order events. Start with nothing placed. Repeatedly, among the events whose
 dependencies are all placed, place the one with the smallest `(at[0], at[1], by, id)`, comparing
 `by` and `id` as byte strings. A cycle cannot occur, since an id is a hash of the ids it names.
+The root is placed first.
+
+An event that can never be allowed is left out as soon as its dependencies are placed, without
+waiting for its turn by the clock, and what names it no longer waits for it. (Until 0.2.2 it kept
+its place. The index as it is written never knew of it, so an allowed event that named one with a
+clock far ahead sat in one place live and in another after a rebuild, and the last budget set
+could change.) A record of the kernel whose writer holds the grant or the person record it names
+as `via` may be refused only for where it comes, such as a space past its maker's cap. It keeps its
+turn, and the node reads the files again after a write that belongs before it. A writer who holds
+nothing cannot cause either by a line that is refused. (`tests/order_live.rs`)
 
 When every writer's clock was ahead of everything it had read, this is the order of the hybrid
 clocks. When a clock was behind, an event still comes after what it refers to. Wall time alone

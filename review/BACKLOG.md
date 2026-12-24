@@ -135,10 +135,13 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 
 ## Seen in the first quality run, 21 December
 
-- The live index and a rebuilt one can disagree on order. `admit` (`src/index.rs`) looks for a later event only among accepted ones, but a rebuild also orders rejected lines: when an accepted event refers to a rejected line with a clock ahead of now, the next event written goes after it live and before it on a rebuild, and the last budget set can flip. Replayed by a test that is not merged. A fix must not let a writer with no grant force a rebuild on every write.
 - A share pass killed between an emit and its save delivers the same event again after a restart. Two ignored tests in `tests/share_order_faults.rs` replay it. A pass that fails without dying is fixed.
 - Six `step6f` tests that make a bare remote fail on a machine with `safe.bareRepository=explicit`. At least two fail in the tests' own git calls; whether the gh_pr path also fails there is not checked.
 - `cargo mutants` gets no passing baseline here: its copy of the tree misses `connectors/gh_pr.py`.
 - Finished agents that are still armed hold slots under `--max-agents`: the lead could not start fixes until they were undone.
 - The quality playbook's launcher sets up no backup workers, so a provider outage still stops its work. `examples/playbook/RECOVERY.md` lists what is missing.
 - In the playbook's grid, a confirmed defect that nobody fixed yet is still dropped when a later run of the same path says "holds".
+
+## Seen while fixing the order of a rebuilt index, 24 December
+
+- A writer who holds no grant can make every write read all files again. Some records need no grant (a timer with no filter, a lens), so one dated far ahead is accepted, stays last in the order, and `admit` (`src/index.rs`) finds a later event on each write. To repeat: put a signed `{"op":"subscribe","timer":5}` line dated an hour ahead in a new writer's file, then write twice.

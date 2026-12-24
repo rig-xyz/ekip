@@ -10,7 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
 /// Bump when the tables change: an index made by another version is thrown away and rebuilt.
-pub(crate) const SCHEMA: i64 = 18;
+pub(crate) const SCHEMA: i64 = 19;
 
 /// In a query over `grants`: the holder's grants still count. The key of an agent whose
 /// spawn a person undid holds grants that are valid records and count for nothing: no call
@@ -44,7 +44,8 @@ CREATE INDEX events_at ON events(ms, c);
 CREATE INDEX events_blob ON events(blob) WHERE blob IS NOT NULL;
 CREATE TABLE tags(tag TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(tag, seq)) WITHOUT ROWID;
 CREATE TABLE refs(ref TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(ref, seq)) WITHOUT ROWID;
-CREATE TABLE rejected(by TEXT NOT NULL, n INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(by, n)) WITHOUT ROWID;
+CREATE TABLE rejected(by TEXT NOT NULL, n INTEGER NOT NULL, reason TEXT NOT NULL, ms INTEGER, c INTEGER, PRIMARY KEY(by, n)) WITHOUT ROWID;
+CREATE INDEX rejected_at ON rejected(ms, c) WHERE ms IS NOT NULL;
 CREATE TABLE spaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, rule TEXT NOT NULL, owner TEXT) WITHOUT ROWID;
 CREATE TABLE grants(id TEXT PRIMARY KEY, giver TEXT NOT NULL, holder TEXT NOT NULL, what TEXT NOT NULL,
                     space TEXT, pass INTEGER NOT NULL, bodies TEXT, scripts INTEGER NOT NULL DEFAULT 0, spaces INTEGER, sealed_only INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL) WITHOUT ROWID;
@@ -289,7 +290,7 @@ impl Kernel {
                         chain.push(line.event.id.clone());
                         read.push(Read { n: n as u64, event: line.event, stamp: line.stamp });
                     }
-                    Err(why) => self.reject(&seen.by, n as u64, why)?,
+                    Err(why) => self.reject(&seen.by, n as u64, why, None)?,
                 }
             }
             match went_backwards(seen_before.get(&seen.by), &chain) {
@@ -335,31 +336,65 @@ impl Kernel {
                 deps.extend(e.prev.as_deref());
                 deps.extend(e.via.as_deref());
                 deps.push(&e.space);
+                // the root says which records there are, so it comes before everything
+                deps.push(&self.root);
                 Node { id: &e.id, by: &e.by, at: e.at, deps }
             })
             .collect();
         let mut seq = 0;
-        for i in merge::order(&nodes) {
+        // A line that can never be allowed is left out as soon as what it names is placed, so its
+        // clock holds back nothing that names it: the live index does not know it is there.
+        let stands = |i: usize| {
             let r = &read[i];
             match self.check(&r.event) {
+                Err(Error::Refused(why)) if why != Refusal::NotUnderstood && !self.has_standing(&r.event)? => {
+                    self.reject(&r.event.by, r.n, &format!("not allowed: {why}"), None)?;
+                    Ok(false)
+                }
+                Ok(_) | Err(Error::Refused(_)) => Ok(true),
+                Err(other) => Err(other),
+            }
+        };
+        merge::walk(&nodes, stands, |i| {
+            let r = &read[i];
+            // an event in a space is judged by what it names alone, so once was enough; a record
+            // of the kernel is judged again at its own place in the order
+            let checked = if r.event.space == KERNEL_SPACE { self.check(&r.event) } else { Ok(Effect::None) };
+            match checked {
                 Ok(effect) => {
                     seq += 1;
                     let (origin, tainted, stamped) = self.effective(r.stamp.as_ref());
-                    self.apply(seq, r.n, &r.event, origin, tainted, stamped, &effect)?;
+                    self.apply(seq, r.n, &r.event, origin, tainted, stamped, &effect)
                 }
                 Err(Error::Refused(Refusal::NotUnderstood)) => {
                     self.conn.execute("INSERT INTO unknown(by, n) VALUES(?1, ?2)", params![r.event.by, r.n as i64])?;
+                    Ok(())
                 }
-                Err(Error::Refused(why)) => self.reject(&r.event.by, r.n, &format!("not allowed: {why}"))?,
-                Err(other) => return Err(other),
+                Err(Error::Refused(why)) => self.reject(&r.event.by, r.n, &format!("not allowed: {why}"), Some(r.event.at)),
+                Err(other) => Err(other),
             }
-        }
+        })?;
         self.mark()
     }
 
-    fn reject(&self, by: &str, n: u64, why: &str) -> Result<()> {
-        self.conn.prepare_cached("INSERT INTO rejected(by, n, reason) VALUES(?1, ?2, ?3)")?.execute(params![by, n as i64, why])?;
+    /// `at` is the clock of a line that was refused in its place in the order, and so may have
+    /// held back others. `admit` counts it; a line without one had no part in the order.
+    fn reject(&self, by: &str, n: u64, why: &str, at: Option<At>) -> Result<()> {
+        self.conn.prepare_cached("INSERT INTO rejected(by, n, reason, ms, c) VALUES(?1, ?2, ?3, ?4, ?5)")?.execute(params![by, n as i64, why, at.map(|a| a.0 as i64), at.map(|a| a.1)])?;
         Ok(())
+    }
+
+    /// May a record that is refused now still be allowed at its own place in the order? Only a
+    /// record of the kernel whose `via` its writer really holds, a grant or the record that makes
+    /// it a person: some of those are judged also by what was placed before them (a cap on
+    /// spaces, the kinds of an outbox). All else is judged by what the event names alone.
+    fn has_standing(&self, e: &Event) -> Result<bool> {
+        let Some(via) = e.via.as_ref().filter(|_| e.space == KERNEL_SPACE) else { return Ok(false) };
+        if self.grant(via)?.is_some_and(|g| g.holder == e.by) {
+            return Ok(true);
+        }
+        let person: Option<String> = self.conn.prepare_cached("SELECT key FROM persons WHERE id = ?1")?.query_row([via], |r| r.get(0)).optional()?;
+        Ok(person.as_deref() == Some(&e.by))
     }
 
     fn lose(&self, by: &str, why: &str) -> Result<()> {
@@ -1264,10 +1299,12 @@ impl Kernel {
             let line = Line { event: e.clone(), stamp: Some(Stamp::sign(&self.node, &e.id, origin, tainted)) };
             let seq: i64 = self.conn.prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM events")?.query_row([], |r| r.get(0))?;
             // Last in the merged order, unless an event further ahead in time is already there:
-            // then its place is found by reading the files again, once the call is done.
+            // then its place is found by reading the files again, once the call is done. So too
+            // for a line that was refused in its place: what waits for it goes after it. A line
+            // that never had a place is not looked at, so nobody without a grant causes this by one.
             let later: bool = self
                 .conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE (ms, c) >= (?1, ?2))")?
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE (ms, c) >= (?1, ?2)) OR EXISTS(SELECT 1 FROM rejected WHERE ms IS NOT NULL AND (ms, c) >= (?1, ?2))")?
                 .query_row(params![e.at.0 as i64, e.at.1], |r| r.get(0))?;
             self.apply(seq, own.lines as u64, &e, origin, tainted, true, &effect)?;
             self.conn
