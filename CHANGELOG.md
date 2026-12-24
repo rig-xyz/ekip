@@ -15,7 +15,9 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 Format: 4 (opens 2, 3, 4).
 
-**A new on-disk format in a patch release, as an exception.** The rule in `docs/releasing.md` moves the minor number for a new format. The owner chose to ship this one in 0.2.3. A swarm you already have opens as before and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
+**Check your limits after upgrading.** This version reads the files of a swarm in the order a running node always used. An index built again by an older version could use another. So the first time you open an existing swarm, its daily budget, its dollar ceiling or a permission can differ from what you saw before, and a limit can be higher. Run `ekip budget` and `ekip ceiling` after upgrading, and set them again if they are not what you want.
+
+**A new on-disk format in a patch release, as an exception.** The rule in `docs/releasing.md` moves the minor number for a new format. The owner chose to ship this one in 0.2.3. A swarm you already have still opens, and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
 
 ### Changed
 
@@ -30,7 +32,7 @@ Format: 4 (opens 2, 3, 4).
 
 - `ekip undo` of a first dollar ceiling, set through a `configure` request, takes it away again. It used to say it was undone and leave the ceiling. In a swarm started before 0.2.3 the ceiling cannot be taken away: that undo now fails, says so, and leaves everything else the request changed as it is.
 - `ekip undo` of an older change to the budget or the dollar ceiling leaves a newer one in place. It used to put the old value back over it. (A change made by an older build is still undone the old way.)
-- The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was.
+- The day's budget, and anything else decided by the last record written, no longer changes when the index is rebuilt after a line that was not allowed, dated ahead, was named by one that was. The first open with this version can change it once more: see the top of this section.
 - An agent whose wakes keep failing before the model does anything (its harness is signed out, its model name is wrong) stops after 13 in a row, about 24 minutes, and waits for you. The cockpit says so, and `ekip schedules` and `inspect` show `needs_review`. Wake it with `ekip wake` once the cause is put right. A rate limit's own retry time is still waited out. This closes the first known issue of 0.2.2.
 - `ekip grant space --pass` lets the receiver pass the right on. It used to drop `--pass` without a word.
 - The two-tier recipe agents are given says what its grants do, and to give a new sub-lead its permissions when it is spawned.

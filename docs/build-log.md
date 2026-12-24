@@ -260,6 +260,10 @@ who holds the grant either takes, such a record keeps its turn, and the node rea
 after a write that belongs before it. No other refused line causes that. An accepted one dated
 ahead does, and some take no grant (a timer): `review/BACKLOG.md`. (`tests/order_live.rs`)
 
+The signed lines and the format did not change with this in 0.2.3, and what they are read as can:
+the first open builds the index again, and a swarm whose rebuilt index gave one budget, ceiling or
+grant may give another, the one the running node had. An older build still reads the old order.
+
 When every writer's clock was ahead of everything it had read, this is the order of the hybrid
 clocks. When a clock was behind, an event still comes after what it refers to. Wall time alone
 never decides.
