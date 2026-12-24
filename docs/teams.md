@@ -74,7 +74,7 @@ ekip team add reviewer --with reviewer=claude:opus
 ekip team export reviewer ./strict-review
 ```
 
-The folder holds a page of plain words for each role, a `starter.json` that says who they are, and any scripts. It holds the models you asked for, and nothing of what the agents did or said. A watch or a grant you added to the team afterwards is left out, and ekip says so. Edit the pages: they are the instructions, and most of what a team is. Then try yours:
+The folder holds a page of plain words for each role, a `starter.json` that says who they are, and any scripts. It holds the models you asked for, and nothing of what the agents did or said. It gives each role the permissions the team was added with. A watch, a grant or a space you added to the team afterwards is left out, and ekip says so. Edit the pages: they are the instructions, and most of what a team is. Then try yours:
 
 ```bash
 ekip team add ./strict-review "look at my change"

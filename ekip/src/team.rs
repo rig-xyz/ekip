@@ -655,16 +655,27 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
     let fill = starter::fill_here(k, k.store.dir.parent().unwrap_or(folder), &builtin);
     let mut places: HashMap<String, String> = builtin.into_iter().map(|(name, id)| (id, name)).collect();
     let gates: HashMap<String, String> = k.gates()?.into_iter().map(|g| (g.space, g.check)).collect();
-    let (mut spaces, mut own, mut grants) = (Vec::new(), Vec::new(), Vec::new());
-    // what a person wrote in the kernel's space: few records, whatever the agents did
+    let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
+    let mark = &log.marks[team];
+    let (mut spaces, mut own, mut grants, mut left) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // what a person wrote in the kernel's space: few records, whatever the agents did. The mark is the
+    // last thing an addition writes of a team, so what comes after it is not the folder's
     let by_people = Filter { spaces: vec![KERNEL_SPACE.into()], origin: Some(Origin::Person), ..Filter::default() };
     for f in me.query(&by_people, &Cursor::default(), 10_000)?.0 {
+        let later = f.event.at > mark.post.event.at;
         match serde_json::from_str(&body_of(&me, &f)?)? {
+            Op::Space { name, .. } if later && name.starts_with(&format!("{team}.")) => left.push(format!("a later space was left out ({name})")),
+            Op::Grant { to, what, space, .. } if later => {
+                if let Some((name, _)) = log.roles(team).iter().find(|(_, a)| a.key == to) {
+                    let on = space.map(|id| format!(" on {}", names.get(&id).unwrap_or(&id))).unwrap_or_default();
+                    left.push(format!("a later grant was left out ({}{on}, to {})", what.as_str(), role_of(name)));
+                }
+            }
             Op::Space { name, rule, .. } => {
                 if let Some(name) = name.strip_prefix(&format!("{team}.")) {
                     let check = gates.get(&f.event.id);
                     let rule = if check.is_some() { json!("gated") } else if rule == Rule::Private { json!("private") } else { Value::Null };
-                    spaces.push(entry(&[("name", json!(name)), ("rule", rule), ("check", json!(check))]));
+                    spaces.push(entry(json!({ "name": name, "rule": rule, "check": check })));
                     own.push((f.event.id.clone(), name.to_string()));
                     places.insert(f.event.id, name.to_string());
                 }
@@ -673,7 +684,6 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
             _ => {}
         }
     }
-    let mark = &log.marks[team];
     let says = body_of(&me, &mark.post)?;
     let folder_was = says.split_once('\n').and_then(|(_, says)| says.rsplit_once(FOLDER)).and_then(|(what, rest)| Some((what, serde_json::from_str::<Value>(rest).ok()?)));
     let (what, mut was) = folder_was.ok_or_else(|| bad(format!("the team \"{team}\" was added by an earlier build of {NAME}, which did not write down what an export needs, and nothing was written: `{NAME} team stop {team}`, add it again, and export it then")))?;
@@ -682,7 +692,7 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
     for (id, file) in mark.post.event.refs.iter().filter(|id| !mark.roles.contains(*id)).zip(was["items"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
         let Item::Event(found) = me.fetch(id)? else { continue };
         let tags: Vec<&String> = found.event.tags.iter().filter(|t| !["starter-item:", "starter-hash:"].iter().any(|own| t.starts_with(own))).collect();
-        items.push(entry(&[("space", json!(places.get(&found.event.space))), ("file", json!(file)), ("tags", some(json!(tags)))]));
+        items.push(entry(json!({ "space": places.get(&found.event.space), "file": file, "tags": tags })));
         files.insert(file.to_string(), body_of(&me, &found)?);
         item_files.insert(id.clone(), file.to_string());
     }
@@ -696,7 +706,7 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
         let mine = || grants.iter().filter(|g| g.0 == a.key);
         let places_of = |what: What| {
             let mut once = HashSet::new();
-            some(json!(mine().filter(|g| g.1 == what).filter_map(|g| places.get(g.2.as_ref()?)).filter(|place| once.insert(*place)).collect::<Vec<_>>()))
+            mine().filter(|g| g.1 == what).filter_map(|g| places.get(g.2.as_ref()?)).filter(|place| once.insert(*place)).collect::<Vec<_>>()
         };
         let lead = mine().any(|g| g.1 == What::Spawn);
         let pass = !lead && mine().any(|g| g.3);
@@ -728,44 +738,17 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
             }
         }
         let label = a.label.as_ref().and_then(|l| l.strip_prefix(&format!("{team}-"))).filter(|l| *l != role);
-        agents.push(entry(&[
-            ("name", json!(role)),
-            ("label", json!(label)),
-            ("lead", some(json!(lead))),
-            ("body", json!(body)),
-            ("model", json!(model)),
-            ("effort", json!(a.effort)),
-            ("writes", json!(a.writes)),
-            ("script", json!(script)),
-            ("seed", file),
-            ("seed_json", value),
-            ("wakes_on", wakes_on),
-            ("read", places_of(What::Read)),
-            ("write", places_of(What::Write)),
-            ("pass", some(json!(pass))),
-        ]));
+        agents.push(entry(json!({
+            "name": role, "label": label, "lead": lead, "body": body, "model": model, "effort": a.effort, "writes": a.writes, "script": script,
+            "seed": file, "seed_json": value, "wakes_on": wakes_on, "read": places_of(What::Read), "write": places_of(What::Write), "pass": pass,
+        })));
     }
     was["watches"].as_array_mut().into_iter().flatten().for_each(|w| w["space"] = json!(role_of(w["space"].as_str().unwrap_or_default())));
-    let watches: Vec<String> = was["watches"].as_array().into_iter().flatten().map(Value::to_string).collect();
-    // what a person added to it since is not the folder's
-    let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
     let mine = |space: &String, key: &String| own.iter().any(|(id, _)| id == space) && !mark.watches.contains(key);
-    let mut left: Vec<String> = kernel::watch::watches(&k.store.state)?.iter().filter(|w| mine(&w.space, &w.key)).map(|w| format!("the watch on {}", w.folder.display())).collect();
-    left.extend(kernel::watch::cmd_watches(&k.store.state)?.iter().filter(|w| mine(&w.space, &w.key)).map(|w| format!("the watch on `{}`", w.command.join(" "))));
-    for (name, a) in log.roles(team) {
-        let outside = grants.iter().filter(|g| g.0 == a.key).filter_map(|g| g.2.as_ref()).filter(|id| !places.contains_key(*id));
-        left.extend(outside.map(|id| format!("the grant of {} on {}", role_of(name), names.get(id).unwrap_or(id))));
-    }
-    let mut parts = Vec::new();
-    if !what.is_empty() {
-        parts.push(format!("  \"description\": {}", json!(what)));
-    }
-    for (name, all) in [("spaces", spaces), ("items", items), ("watches", watches), ("agents", agents)] {
-        if !all.is_empty() {
-            parts.push(format!("  \"{name}\": [\n    {}\n  ]", all.join(",\n    ")));
-        }
-    }
-    files.insert("starter.json".into(), format!("{{\n{}\n}}\n", parts.join(",\n")));
+    left.extend(kernel::watch::watches(&k.store.state)?.iter().filter(|w| mine(&w.space, &w.key)).map(|w| format!("a person's watch was left out ({})", w.folder.display())));
+    left.extend(kernel::watch::cmd_watches(&k.store.state)?.iter().filter(|w| mine(&w.space, &w.key)).map(|w| format!("a person's watch was left out (`{}`)", w.command.join(" "))));
+    let config = entry(json!({ "description": what, "spaces": spaces, "items": items, "watches": was["watches"], "agents": agents }));
+    files.insert("starter.json".into(), serde_json::to_string_pretty(&config)? + "\n");
     for (file, text) in &files {
         let path = folder.join(file);
         std::fs::create_dir_all(path.parent().unwrap_or(folder))?;
@@ -773,20 +756,18 @@ pub fn export(k: &Kernel, who: Option<&str>, team: &str, folder: &Path) -> Resul
     }
     println!("the team {team} is in {}: {}. `{NAME} team add` with the path of that folder adds it, here or in another project", folder.display(), files.into_keys().collect::<Vec<_>>().join(", "));
     if !left.is_empty() {
-        println!("left out, since they were added here and are not the team's own: {}", prompt::for_terminal(&left.join(", ")));
+        println!("added here since, and not the team's own: {}", prompt::for_terminal(&left.join(", ")));
     }
     Ok(())
 }
 
-/// Nothing, for what a config leaves out: an empty list, or a `false`.
-fn some(value: Value) -> Value {
-    if value == json!([]) || value == json!(false) { Value::Null } else { value }
-}
-
-/// One entry of a config on a line of its own, without the fields that say nothing.
-fn entry(fields: &[(&str, Value)]) -> String {
-    let said: Vec<String> = fields.iter().filter(|(_, v)| !v.is_null()).map(|(name, v)| format!("\"{name}\": {v}")).collect();
-    format!("{{ {} }}", said.join(", "))
+/// An entry of a config without the fields that say nothing: none, an empty list or text, `false`.
+/// A seed is kept whatever it holds, and so is a `writes` that is false.
+fn entry(mut fields: Value) -> Value {
+    let nothing = [Value::Null, json!([]), json!(""), json!(false)];
+    let says = |name: &str, v: &Value| if ["writes", "seed_json"].contains(&name) { !v.is_null() } else { !nothing.contains(v) };
+    fields.as_object_mut().into_iter().for_each(|all| all.retain(|name, v| says(name, v)));
+    fields
 }
 
 /// The text of an event, wherever it is kept.

@@ -1231,20 +1231,30 @@ fn a_team_of_an_earlier_build_is_not_exported_wrong() {
     assert!(!ok && said.contains("earlier build") && said.contains("nothing was written") && !to.exists(), "{said}");
 }
 
-/// What a person gave a team after it was added is not the folder's: it is left out, and said.
+/// What a person gave a team after it was added is not the folder's, on a space the team knows or on
+/// another: each thing is left out, and said on one line.
 #[test]
-fn an_export_says_what_it_leaves_out() {
+fn an_export_holds_the_permissions_the_team_was_added_with() {
     let b = Bench::crew("export-left", &["codex"]);
     b.ok(&["team", "add", "reviewer"]);
     let (_, files) = b.exported("reviewer", "before");
     b.ok(&["watch", "src", "--in", "reviewer.desk", "--as", "ada"]);
-    b.ok(&["space", "elsewhere", "--as", "ada"]);
-    b.ok(&["grant", "read", "--in", "elsewhere", "--to", "reviewer.builder", "--as", "ada"]);
+    for space in ["elsewhere", "reviewer.annex"] {
+        b.ok(&["space", space, "--as", "ada"]);
+    }
+    let builder = ["--to", "reviewer.builder", "--as", "ada"];
+    for grant in [vec!["read", "--in", "elsewhere"], vec!["write", "--in", "work"], vec!["read", "--in", "work", "--pass"], vec!["read", "--in", "reviewer.annex"], vec!["spawn"]] {
+        b.ok(&[&["grant"], grant.as_slice(), &builder].concat());
+    }
     let to = b.base.join("exported/after");
     let said = b.ok(&["team", "export", "reviewer", to.to_str().unwrap()]);
-    let line = said.lines().find(|l| l.starts_with("left out")).unwrap_or_else(|| panic!("{said}"));
-    assert!(line.contains("the watch on ") && line.contains("/src") && line.contains("the grant of builder on elsewhere"), "{line}");
+    // the builder leads no more than it did, and reads and writes what it did
     assert_eq!(read_all(&to, &to), files);
+    let lines: Vec<&str> = said.lines().filter(|l| l.contains("left out")).collect();
+    assert_eq!(lines.len(), 1, "{said}");
+    for left in ["a person's watch was left out (/", "(read on elsewhere, to builder)", "(write on work, to builder)", "(read on work, to builder)", "(read on reviewer.annex, to builder)", "(spawn, to builder)", "a later space was left out (reviewer.annex)"] {
+        assert!(lines[0].contains(left), "{left}: {said}");
+    }
 }
 
 /// A model is asked for also when nobody named one: the entry's own, of the body a role is meant
