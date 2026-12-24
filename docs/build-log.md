@@ -4818,7 +4818,7 @@ roles of the team are on, the first by name when several are. That is a line on 
 JSON: `role`, `asked_model`, `used_model` and the line itself. Whether a harness is signed in and
 which models it takes it says only when a session opens, so each open harness a role names is asked
 before the team is written: a session is opened, no prompt is sent (`acp::takes_its_model`), and a
-refusal counts as not ready. A plain command has no model to choose, so a model named for one counts
+refusal counts as not ready, of a model the entry names by default as of one that was asked for. A plain command has no model to choose, so a model named for one counts
 as refused. A sealed body is not asked, and a harness may open a session and refuse the prompt: that
 is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
 record and its trace (`Kernel::why_failed`).

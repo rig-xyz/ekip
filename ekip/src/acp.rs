@@ -982,14 +982,14 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
     held
 }
 
-/// Does this body open a session, and on the model its entry names? None: it opens none here. The
-/// harness is asked what it offers, and its model nothing: no prompt is sent.
-pub fn takes_its_model(spec: &Spec, habitat: &dyn Habitat) -> Option<bool> {
-    let (shared, child) = start(spec, &BTreeMap::new(), habitat).ok()?;
+/// Does this body open a session here, and on the model its entry names? The harness is asked what
+/// it offers, and its model nothing: no prompt is sent.
+pub fn takes_its_model(spec: &Spec, habitat: &dyn Habitat) -> bool {
+    let Ok((shared, child)) = start(spec, &BTreeMap::new(), habitat) else { return false };
     let opened = open_as_asked(&shared, habitat, &mut |_| ());
     lock(&shared.wire.stdin).take();
     kill(&mut lock(&child));
-    opened.map(|(_, held)| held)
+    opened.is_some_and(|(_, held)| held)
 }
 
 /// As far as a session that is open: the session, and whether it is on the model asked for.

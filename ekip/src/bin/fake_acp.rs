@@ -2,8 +2,8 @@
 //! input and output, with a fixed script, so that everything the kernel does with a real
 //! harness can be tested with no model, no sign-in and no spend.
 //!
-//! `fake-acp <script> [stdio]`. With `stdio` it is a harness that takes MCP servers as
-//! programs to start and none over HTTP. It answers `initialize` and `session/new`, and at `session/prompt` it
+//! `fake-acp <script> [stdio] [model...]`. With `stdio` it is a harness that takes MCP servers as
+//! programs to start and none over HTTP. It offers `default`, `small` and the models named. It answers `initialize` and `session/new`, and at `session/prompt` it
 //! plays its script: it reports updates as a harness does, asks for permission, and calls the
 //! kernel's tools over the MCP server it was given at `session/new`, with the headers it was
 //! given, like any harness. It knows of the swarm only what the prompt says.
@@ -538,6 +538,7 @@ async fn play(script: &str, s: &mut Session, prompt: &str) -> Result<Value, Fail
 fn main() {
     let script = std::env::args().nth(1).unwrap_or_default();
     let stdio_only = std::env::args().nth(2).is_some_and(|mode| mode == "stdio");
+    let offers: Vec<Value> = ["default", "small"].map(String::from).into_iter().chain(std::env::args().skip(2)).map(|model| json!({ "value": model, "name": model })).collect();
     let (tx, rx) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -584,7 +585,7 @@ fn main() {
                 // a harness is told one server, and where to work
                 let variables: Vec<&str> = session.mcp["env"].as_array().map(|all| all.iter().filter_map(|v| v["name"].as_str()).collect()).unwrap_or_default();
                 std::fs::write("session-new.json", json!({ "servers": message["params"]["mcpServers"].as_array().map_or(0, Vec::len), "name": session.mcp["name"], "cwd": message["params"]["cwd"], "meta": message["params"]["_meta"], "url": session.mcp["url"], "command": session.mcp["command"], "variables": variables }).to_string()).ok();
-                reply(json!({ "sessionId": session.id, "configOptions": [{ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "default", "options": [{ "value": "default", "name": "Default" }, { "value": "small", "name": "Small" }] }] }));
+                reply(json!({ "sessionId": session.id, "configOptions": [{ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "default", "options": offers }] }));
             }
             "session/set_config_option" => {
                 session.model = message["params"]["value"].clone();

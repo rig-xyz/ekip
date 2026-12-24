@@ -50,7 +50,7 @@ impl Bench {
             use std::os::unix::fs::PermissionsExt;
             let path = base.join("bin").join(harness);
             // node runs the adapter: a stand-in that opens a session, as a harness that is signed in does
-            let runs = if *harness == "node" { format!("exec '{}' worker", env!("CARGO_BIN_EXE_fake-acp")) } else { "exit 0".into() };
+            let runs = if *harness == "node" { format!("exec '{}' worker sonnet haiku", env!("CARGO_BIN_EXE_fake-acp")) } else { "exit 0".into() };
             write(&path, &format!("#!/bin/sh\n{runs}\n"));
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -563,7 +563,7 @@ fn a_model_the_harness_refuses_falls_back_with_the_same_notice() {
     body::set_bodies(&k.store, &BTreeMap::from([("codex".to_string(), codex)])).unwrap();
     let records = b.records();
     let (ok, said) = b.run(&["team", "add", &b.copied("fourth"), "--with", "reviewer=codex:small"]);
-    assert!(!ok && said.contains("no body is ready") && said.contains("ekip body codex --check"), "{said}");
+    assert!(!ok && said.contains("no harness is ready") && said.contains("codex is installed"), "{said}");
     assert_eq!(records, b.records());
 }
 
@@ -848,7 +848,7 @@ fn a_signed_out_harness_is_as_good_as_one_that_is_not_there() {
     }
     let records = b.records();
     let (ok, said) = b.run(&["team", "add", &b.copied("second")]);
-    assert!(!ok && said.contains("no body is ready") && said.contains("sign in to it") && said.contains("ekip body claude --check"), "{said}");
+    assert!(!ok && said.contains("no harness is ready") && said.contains("sign in to claude"), "{said}");
     assert_eq!(records, b.records());
 }
 
@@ -1219,6 +1219,31 @@ fn a_page_of_words_is_exported_as_one_page() {
     b.ok(&["team", "stop", "scribe"]);
     b.ok(&["team", "add", b.base.join("folders/scribe").to_str().unwrap(), "--with", "lead=claude"]);
     assert!(b.exported("scribe", "other").1["starter.json"].contains("\"body\": \"claude\""));
+}
+
+/// A model is asked for also when nobody named one: the entry's own, of the body a role is meant
+/// for and of the one it would fall back to.
+#[test]
+fn a_model_that_an_entry_names_itself_is_asked_for_too() {
+    let b = Bench::crew("own-model", &[]);
+    let on = |name: &str, model: &str| {
+        let k = b.k();
+        let mut all = body::bodies(&k.store).unwrap();
+        all.insert(name.into(), Spec { acp: vec![env!("CARGO_BIN_EXE_fake-acp").into(), "worker".into()], model: Some(model.into()), ..Spec::default() });
+        body::set_bodies(&k.store, &all).unwrap();
+    };
+    on("claude", "gone");
+    on("codex", "small");
+    on("agy", "gone");
+    let said = b.ok(&["team", "add", "reviewer", "--with", "reviewer=agy"]);
+    assert!(said.contains("builder was asked to run on claude, which is not ready here, and runs on codex (small) instead"), "{said}");
+    assert!(b.team("reviewer")["roles"].as_array().unwrap().iter().all(|r| r["body"] == "codex"), "{said}");
+    on("codex", "gone");
+    on("orchestrator", "gone");
+    let records = b.records();
+    let (ok, said) = b.run(&["team", "add", &b.copied("second")]);
+    assert!(!ok && said.contains("no harness is ready") && said.contains("codex (gone) is installed, and is signed out or does not take that model"), "{said}");
+    assert_eq!(records, b.records());
 }
 
 /// Two scripts whose paths differ only in how they are cut are two scripts, and both are run.

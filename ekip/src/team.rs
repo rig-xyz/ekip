@@ -276,25 +276,25 @@ impl Team {
     /// ready body whose harness the fewest other roles of the team are on.
     fn choose_bodies(&mut self, k: &Kernel, project: &Path) -> Result<Vec<FellBack>> {
         let all = body::bodies(&k.store)?;
-        let mut heard: HashMap<(String, Option<String>), Option<bool>> = HashMap::new();
-        // None: no session opens on it here, as when it is signed out. Some(false): not on that model
-        let mut opens = |body: &str, model: Option<&String>| -> Result<Option<bool>> {
-            let Some(spec) = all.get(body).filter(|s| s.check_on_disk().is_ok()) else { return Ok(None) };
+        let mut heard: HashMap<(String, Option<String>), bool> = HashMap::new();
+        // does a session open on it here, on the model named or else its entry's own?
+        let mut opens = |body: &str, model: Option<&String>| -> Result<bool> {
+            let Some(spec) = all.get(body).filter(|s| s.check_on_disk().is_ok()) else { return Ok(false) };
             if spec.acp.is_empty() {
                 // a plain command has no model to choose: the node would never run it on one
-                return Ok(Some(model.is_none()));
+                return Ok(model.is_none());
             }
             // a sealed one is not asked: it would need its sandbox, proxy and secrets
             if spec.profile(body::assumed_habitat(&k.store)) != body::Profile::Open {
-                return Ok(Some(true));
+                return Ok(true);
             }
-            let what = (body.to_string(), model.cloned());
+            let what = (body.to_string(), model.or(spec.model.as_ref()).cloned());
             if let Some(said) = heard.get(&what) {
                 return Ok(*said);
             }
-            eprintln!("asking {} whether it opens a session{}", prompt::for_terminal(body), model.map(|m| format!(" on the model {}", prompt::for_terminal(m))).unwrap_or_default());
+            eprintln!("checking {}: a session is opened, and its model is sent nothing", prompt::for_terminal(&with_model(body, what.1.as_ref())));
             let habitat = body::Open::new("check", k.store.habitats().join(format!("check-{body}")), project.to_path_buf())?;
-            let said = kernel::acp::takes_its_model(&spec.with_overrides(model.map(String::as_str), None).opened(), &habitat).map(|held| held || model.is_none());
+            let said = kernel::acp::takes_its_model(&spec.with_overrides(model.map(String::as_str), None).opened(), &habitat);
             heard.insert(what, said);
             Ok(said)
         };
@@ -310,7 +310,7 @@ impl Team {
                 self.any.push(a.name.clone());
             }
             let body = if asked.is_empty() && a.lead { "orchestrator".to_string() } else { asked.clone() };
-            if opens(&body, a.model.as_ref())? == Some(true) {
+            if opens(&body, a.model.as_ref())? {
                 a.body = Some(body);
             } else {
                 let model = a.model.take().map(|m| format!(":{m}")).unwrap_or_default();
@@ -323,30 +323,37 @@ impl Team {
         }
         let (mut ready, mut shut) = (Vec::new(), String::new());
         for (name, spec) in &all {
-            match opens(name, None)? {
-                Some(_) => ready.push(name),
-                None if spec.check_on_disk().is_ok() => shut.push_str(&format!("\n{name} is installed and opened no session: sign in to it, and `{NAME} body {name} --check` says how far it gets")),
-                None => {}
+            if opens(name, None)? {
+                ready.push(name);
+            } else if spec.check_on_disk().is_ok() && name != "orchestrator" {
+                shut.push_str(&format!("\n{} is installed, and is signed out or does not take that model: sign in to {name}, then give this command again", with_model(name, spec.model.as_ref())));
             }
         }
         if ready.len() > 1 {
             ready.retain(|name| *name != "orchestrator");
         }
-        // the orchestrator's body is one of the same harnesses under another name
-        let harness = |name: &str| all.get(name).and_then(|s| s.harness).map_or(name.to_string(), |h| format!("{h:?}"));
         for (agent, asked) in wanting {
-            let on = |name: &str| agents.iter().filter(|a| a.body.as_ref().is_some_and(|b| harness(b) == harness(name))).count();
+            let on = |name: &str| agents.iter().filter(|a| a.body.as_ref().is_some_and(|b| harness(&all, b) == harness(&all, name))).count();
             let Some(used) = ready.iter().min_by_key(|name| on(name)).map(|name| name.to_string()) else {
-                return Err(bad(format!("no body is ready on this machine, so no agent can run, and nothing was added: `{NAME} harness` says what each harness still needs{shut}")));
+                return Err(bad(format!("no harness is ready on this machine, so no agent can run, and nothing was changed: `{NAME} harness` says what each still needs{shut}")));
             };
             agents.iter_mut().find(|a| a.name == agent).expect("it is one of them").body = Some(used.clone());
             if !asked.is_empty() {
-                let model = all[&used].model.clone().filter(|m| *m != used).map(|m| format!(" ({m})")).unwrap_or_default();
-                out.push(FellBack { agent, asked, used: format!("{used}{model}") });
+                out.push(FellBack { agent, asked, used: with_model(&used, all[&used].model.as_ref()) });
             }
         }
         Ok(out)
     }
+}
+
+/// What a body runs on. The orchestrator's is one of the same harnesses under another name.
+fn harness(all: &BTreeMap<String, body::Spec>, name: &str) -> String {
+    all.get(name).and_then(|s| s.harness).map_or(name.to_string(), |h| format!("{h:?}"))
+}
+
+/// A body and its model, as a person reads them.
+fn with_model(body: &str, model: Option<&String>) -> String {
+    model.filter(|m| *m != body).map_or(body.to_string(), |m| format!("{body} ({m})"))
 }
 
 /// A role that does not run on what was asked for.
