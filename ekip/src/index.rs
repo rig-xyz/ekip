@@ -339,7 +339,9 @@ impl Kernel {
             };
             if !format.is_some_and(|f| READS.contains(&f)) {
                 let found = format.map(|f| f.to_string()).unwrap_or_else(|| "an unknown format".to_string());
-                return bad(format!("this swarm is written in format {found}, and this build reads formats 2 and 3"));
+                // which release first reads a later format, no build can know: the latest does
+                let newer = if format.is_some_and(|f| f > FORMAT) { ". A newer ekip wrote it: install the latest release (`curl -fsSL https://ekip.sh/install.sh | sh`)" } else { "" };
+                return bad(format!("this swarm is written in format {found}, and ekip {} reads formats 2, 3 and 4{newer}", env!("CARGO_PKG_VERSION")));
             }
         }
         self.set_heads(seen_now);

@@ -4706,6 +4706,19 @@ later, stopped.
 - **Turns and tokens** of a body's own caps are unchanged: the session is warned on a tool
   result at nine tenths and the body ends it at the cap.
 
+### Format 4 (0.2.3)
+
+`FORMAT` is 4 and `READS` is 2, 3 and 4. A new swarm is written in format 4. The envelope, the
+canonical form, the tags and the stamp are as they were.
+
+- *An older swarm* opens, keeps the format in its root record and is never moved. The records of
+  format 4 are not valid in it ("a record of format 4, in an older swarm").
+- *An older build* refuses a swarm of format 4 at open, before it reads any other record. 0.2.2
+  says "this swarm is written in format 4, and this build reads formats 2 and 3". It cannot name
+  the version to install, as it was built before there was one, and nothing in the files can make
+  it say more. From 0.2.3 the refusal of a later format says to install the latest release.
+- `tests/format4.rs` opens `tests/fixtures/format3.txt`, lines written by the library of 0.2.2.
+
 ### Undo of a budget or a ceiling (0.2.3)
 
 The `config` adapter keeps, in `<state>/config-backups/<action>.budget` and `.ceiling`, the value

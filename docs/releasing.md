@@ -19,9 +19,9 @@ The workflow in between builds, checks and prepares a draft. It holds no secret.
 - 1.0 is the day the format and the calls are promised stable, with a way to move an older
   swarm.
 
-`ekip --version` and `ekip-bridge --version` print `ekip 0.1.0 (efb14df, format 3)`: the
+`ekip --version` and `ekip-bridge --version` print `ekip 0.2.3 (efb14df, format 4)`: the
 version, the commit, the format. A release build takes the commit from `EKIP_COMMIT`, which
-`scripts/dist.sh` sets. A plain `cargo build` prints `(dev, format 3)`.
+`scripts/dist.sh` sets. A plain `cargo build` prints `(dev, format 4)`.
 
 ## The changelog
 

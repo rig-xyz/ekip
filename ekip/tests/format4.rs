@@ -1,0 +1,61 @@
+//! Format 4 (0.2.3). A swarm 0.2.2 wrote opens, holds what it held, and goes on in format 3.
+
+mod common;
+
+use common::*;
+use kernel::agent::Give;
+use kernel::body::Interpreter;
+use kernel::meter::Ceiling;
+use kernel::store::{self, Store};
+use kernel::{Identity, Item, Kernel, Line, Setup, What};
+use std::collections::BTreeMap;
+
+/// The lines a build of 0.2.2 (`main` at 2a024c8, format 3) wrote: a person, a script agent, a
+/// lead, a helper, a budget and a ceiling. The person's key and the node's are patterns, made
+/// for this file: no key of a real swarm is here.
+const WRITTEN: &str = include_str!("fixtures/format3.txt");
+
+fn by_022() -> Kernel {
+    let dir = folder("format-3-fixture");
+    let events: Vec<Line> = WRITTEN.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let root = events.iter().find(|l| l.event.via.is_none() && l.event.prev.is_none() && l.event.refs.is_empty()).unwrap().event.clone();
+    let state = dir.join("state");
+    let store = Store::new(store::dir_in(&dir), &root.id, Some(state.clone())).unwrap();
+    store.create(&root.id).unwrap();
+    std::fs::write(state.join("node.key"), "02".repeat(32)).unwrap();
+    for (raw, line) in WRITTEN.lines().zip(&events) {
+        store.append(&line.event.by, &[raw.to_string()]).unwrap();
+    }
+    store.save_key("ada", &Identity::from_hex(&"01".repeat(32)).unwrap()).unwrap();
+    Kernel::open_with(&dir, Setup { state: Some(state), ..Setup::default() }).unwrap()
+}
+
+#[test]
+fn a_swarm_written_by_0_2_2_opens_and_keeps_working() {
+    let k = by_022();
+    assert_eq!(k.format().unwrap(), 3);
+    assert!(k.rejected().unwrap().is_empty(), "every line is still valid: {:?}", k.rejected());
+    assert_eq!(k.dump().unwrap().iter().filter(|r| r.starts_with("events:")).count(), WRITTEN.lines().count());
+    assert_eq!(k.budget().unwrap(), Some(1_000_000));
+    assert_eq!(k.ceiling().unwrap(), Some(Ceiling { per_day: 20_000_000, day_starts: 0, reserve: 2_000_000 }));
+    let agents = k.agents().unwrap();
+    assert_eq!(agents.len(), 3);
+    let item = agents.iter().find_map(|a| a.script.clone()).expect("the script agent");
+    // the one difference 0.2.3 makes to it: a grant its tainted lead gave the helper waits now
+    assert_eq!(k.waiting_grants(1_700_000_001_000).unwrap().len(), 1);
+
+    // and it goes on
+    let ada = k.session_as("ada").unwrap();
+    let board = k.space_id("board").unwrap();
+    let note = ada.emit(&board, "from 0.2.3", std::slice::from_ref(&item), &[], None, None).unwrap();
+    assert!(matches!(ada.fetch(&note.id).unwrap(), Item::Event(_)));
+    ada.set_budget(2_000_000).unwrap();
+    ada.set_ceiling(&Ceiling { per_day: 5_000_000, day_starts: 0, reserve: 0 }).unwrap();
+    kernel::body::set_interpreters(&k.store, &BTreeMap::from([("sh".to_string(), Interpreter { path: "/bin/sh".into(), read: vec![] })])).unwrap();
+    ada.spawn_script(Some("second"), None, "", "sh", &item, &[Give::new(What::Read, Some(&board), false)], None).unwrap();
+    let live = k.dump().unwrap();
+    k.rebuild().unwrap();
+    assert_eq!(k.dump().unwrap(), live);
+    assert!(k.rejected().unwrap().is_empty());
+    assert_eq!((k.format().unwrap(), k.budget().unwrap(), k.agents().unwrap().len()), (3, Some(2_000_000), 4));
+}

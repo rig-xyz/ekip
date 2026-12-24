@@ -1,4 +1,4 @@
-//! Step 5: format 3. A new swarm is written in format 3, and has holds and gates. A swarm of
+//! Step 5: format 3, which has holds and gates. A swarm of
 //! format 2 opens and runs as before, and the records of format 3 are not valid in it.
 
 mod common;
@@ -44,10 +44,10 @@ fn a_swarm_of_format_3_has_them() {
     let space = ada.create_space("board", Rule::Open, None).unwrap();
     ada.declare_outbox(&space, &Identity::generate().id(), &[Kind { name: "post".into(), tier: Tier::Delay, inverse: true }]).unwrap();
     assert_eq!(k.outboxes().unwrap().len(), 1);
-    // and a new swarm is written in format 3
+    // and a new swarm is written in format 4, which has them too
     let made = Kernel::init(&folder("format-new"), "ada").unwrap();
     let Item::Event(root) = made.session_as("ada").unwrap().fetch(&made.root()).unwrap() else { panic!() };
-    assert_eq!(root.event.body, Body::Text("{\"op\":\"root\",\"format\":3}".to_string()));
+    assert_eq!(root.event.body, Body::Text("{\"op\":\"root\",\"format\":4}".to_string()));
 }
 
 #[test]

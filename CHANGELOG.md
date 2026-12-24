@@ -13,6 +13,14 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+Format: 4 (opens 2, 3, 4).
+
+**A new on-disk format in a patch release, as an exception.** The rule in `docs/releasing.md` moves the minor number for a new format. The owner chose to ship this one in 0.2.3. A swarm you already have opens as before and stays in its format. A swarm started with this version needs ekip 0.2.3 or later: 0.2.2 and older refuse to open it and say "this swarm is written in format 4, and this build reads formats 2 and 3".
+
+### Changed
+
+- When a swarm was written by a newer ekip than yours, the refusal now says to install the latest release, and how.
+
 ### Security
 
 - A permission an agent passes on after reading outside content now gives nothing until you approve it: `ekip holds` lists it, `ekip admit <id>` gives it, and it lapses after 48 hours. An agent spawned in such a session still gets its permissions, and starts tainted as before. Grants already passed on this way in an existing swarm wait too.
