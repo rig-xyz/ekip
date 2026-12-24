@@ -25,7 +25,10 @@ Format: 4 (opens 2, 3, 4).
 - `ekip team stop <name>` ends a team's agents, all they started, its schedules and its watches, and keeps what it wrote. Adding it again picks up from there.
 - `ekip teams` (`--json`) shows each team's roles, what each runs on, and what each is doing or waiting for. It says so when a reviewer runs on the builder's own model.
 - `--with reviewer=codex` chooses what a role runs on. A role whose body is not ready runs on another, and says so on screen and in `#main`.
-- Two teams come with ekip: `reviewer`, a builder and a cold reviewer on another model, and `hillclimb`, the hill-climbing mode as a team.
+- Four teams come with ekip: `reviewer`, a builder and a cold reviewer on another model; `hillclimb`, the hill-climbing mode as a team; `quality`, the quality playbook as a team, with no launcher; and `build`, a coordinator, an implementer, a verifier and a reviewer, each on its own harness. [How teams work](docs/teams.md).
+- A model named for a role that its harness does not take is reported when the team is added, and the role runs on another. Sealed bodies are not asked.
+- `ekip teams` says when any two roles share a model, and what each role waits for in words.
+- A starter folder can watch a command: `watches` takes a script of the folder, with an interpreter this node has and how often to run it.
 - An agent in a starter folder can say what wakes it (`wakes_on`), that it only reads the project (`writes: false`), and that it leads (`lead: true`).
 
 ### Changed

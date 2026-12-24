@@ -503,6 +503,16 @@ fn a_team_that_states_a_budget_is_told_the_swarms_is_kept() {
     assert!(!b.ok(&["team", "add", "reviewer"]).contains("are kept"));
 }
 
+/// The config that `docs/teams.md` shows is a team as it stands.
+#[test]
+fn the_example_of_the_docs_is_a_team() {
+    let b = Bench::crew("docs", &["codex"]);
+    let page = include_str!("../../docs/teams.md");
+    let shown = page.split("```json\n").nth(1).unwrap().split("```").next().unwrap();
+    b.ok(&["team", "add", &b.folder("letters", &serde_json::from_str(shown).unwrap(), &[("writer.md", "You write."), ("editor.md", "You edit.")])]);
+    assert_eq!(b.team("letters")["roles"][1]["waiting_for"], "a post tagged draft in letters.desk");
+}
+
 /// What a role waits for is in words, and a role that came back is not said to wait twice.
 #[test]
 fn what_a_role_waits_for_reads_as_words() {

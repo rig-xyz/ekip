@@ -4793,7 +4793,7 @@ name before everything the folder declares: the space `desk` of the team `review
 `reviewer-builder` (a label takes no dot). `main`, `work` and `config` stay the swarm's. Seeds name
 spaces as the folder does (`{space_id:desk}`). The folder's `orchestrator` becomes the team's own
 `lead`, and the swarm's is not touched. The folder's budget and limits are not applied: there is
-one budget. A folder with no `starter.json` and one page (`.md` or `.txt`) is a lead with that page
+one budget, and the addition says so. A folder with no `starter.json` and one page (`.md` or `.txt`) is a lead with that page
 as its seed and one space, `desk`. Words after the name go to the lead, or else to the first agent.
 
 There is no list of teams, and no record of one. What belongs to a team is what carries its name,
@@ -4805,9 +4805,23 @@ role with `wakes_on` looks once at what was posted while it was away.
 
 A role runs on the body its folder names, or the one given with `--with role=body[:model]`. When
 that body is not ready on this machine, it runs on one that no other role of the team has, if there
-is one. That is a line on screen and an event in `main` tagged `team` and `fallback`. Whether a
-harness takes a model's name is only known when a session starts, so a wrong model is not a
-fallback: it is a failed session.
+is one. That is a line on screen and an event in `main` tagged `team` and `fallback`, whose body is
+JSON: `role`, `asked_model`, `used_model` and the line itself. Which models a harness takes it says
+only when a session opens, so an open body with a model named for it is asked before the team is
+written: a session is opened, no prompt is sent (`acp::takes_its_model`), and a refusal counts as
+not ready. A sealed body is not asked; a wrong model there is still a failed session.
+
+A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
+"space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared
+on this node. It becomes an ordinary command watch. The script is kept in the state folder, in
+`watch-scripts/<space id>/`, since the folder it came from may go, and runs unsealed in the project
+folder with the space's id as its one argument.
+
+The quality team is `examples/playbook` without its launcher. Its pulse is one file that reads the
+log, writes nothing, and names no list of its own; it does not use `grid.py`, whose claims and
+verdicts the playbook's own pulse passes over too. A record written by an agent that was undone
+still counts in it, so a team that was stopped keeps its evidence. `scripts/test_quality_pulse.py`
+runs the playbook's scenarios through both.
 
 The teams that come with ekip are in `teams/`, with their list in `teams/index.json`, and are
 embedded in the binary. To add one, make its folder, a line in the list, and a line for each file in
