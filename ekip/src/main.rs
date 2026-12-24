@@ -1836,7 +1836,10 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         }
     }
     if ready.is_empty() {
-        return Err(Error::Bad(format!("no harness is ready on this machine, and nothing was made:\n{}", said.join("\n"))));
+        return Err(Error::Bad(format!(
+            "no harness is ready on this machine, and nothing was made:\n{}\nOne is enough. For Claude Code: install it with `npm install -g @anthropic-ai/claude-code`, sign in by running `claude` once, run `{NAME} harness install`, then give this command again",
+            said.join("\n")
+        )));
     }
     // Choose the orchestrator harness: explicit `--orchestrator <id>`, else cheapest built-in.
     let chosen = if let Some(wanted) = orch_harness {

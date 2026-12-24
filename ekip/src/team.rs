@@ -63,7 +63,7 @@ pub struct Team {
     /// What a person asked for on the command line: a role, and `body` or `body:model`.
     with: BTreeMap<String, String>,
     /// What the folder states that is the swarm's own to set.
-    kept: Vec<&'static str>,
+    kept: Vec<String>,
 }
 
 impl Team {
@@ -93,9 +93,13 @@ impl Team {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => only_a_page(&root)?,
             Err(e) => return Err(e.into()),
         };
-        let spaces_cap = manifest.orchestrator.as_ref().is_some_and(|o| o.create_spaces.is_some());
-        let stated = [("budget", manifest.budget.is_some()), ("limits", manifest.limits.is_some()), ("tidy", manifest.tidy.is_some()), ("create_spaces", spaces_cap)];
-        let kept = stated.into_iter().filter(|(_, stated)| *stated).map(|(what, _)| what).collect();
+        let kept = [
+            manifest.budget.as_ref().map(|budget| format!("budget {budget}")),
+            manifest.limits.as_ref().map(|limits| format!("limits {}", limits.says())),
+            manifest.tidy.map(|tidy| format!("tidy {tidy}")),
+            manifest.orchestrator.as_ref().and_then(|o| o.create_spaces).map(|n| format!("create_spaces {n}")),
+        ];
+        let kept = kept.into_iter().flatten().collect();
         let own: Vec<String> = manifest.spaces.iter().map(|s| s.name.clone()).collect();
         prefix(&mut manifest, name, &own, root.join("orchestrator.md").is_file())?;
         // a role with no body gets one when the team is added: here only that it needs one
@@ -188,12 +192,15 @@ impl Team {
         }
         done?;
         if !added {
-            println!("the team {} is running already, and nothing was changed: to tell a role something, `{NAME} wake {0}.<role> \"...\" --as <you>`; to start it over, `{NAME} team stop {0}` first", self.name);
+            println!("the team {} is running already, and nothing was changed: to tell a role something, `{NAME} wake {0}.<role> \"...\" --in main --as <you>`; to start it over, `{NAME} team stop {0}` first", self.name);
             return Ok(());
         }
         report.say_missing_checks();
+        if let Some(what) = &self.loaded.manifest.description {
+            println!("{}", prompt::for_terminal(what));
+        }
         if !self.kept.is_empty() {
-            println!("{}: the folder states its own {}, and the swarm's are kept", self.name, self.kept.join(", "));
+            println!("{}: left out, since the swarm's own are kept: {}", self.name, prompt::for_terminal(&self.kept.join(", ")));
         }
         for f in &fell_back {
             println!("{}", prompt::for_terminal(&f.says(&self.name)));
@@ -463,7 +470,7 @@ pub fn stop(k: &Kernel, who: Option<&str>, team: &str) -> Result<()> {
     })?;
     match ended {
         0 => println!("the team {team} is stopped already, and nothing was changed"),
-        _ => println!("the team {team} is stopped: its agents, what they started, their schedules and its watches. Its spaces and what is written in them stay, and `{NAME} team add` brings it back"),
+        _ => println!("the team {team} is stopped: its agents, what they started, their schedules and its watches. Its spaces and what is written in them stay. A session that is open now ends within moments, and `{NAME} team add` brings it back"),
     }
     Ok(())
 }
@@ -574,7 +581,12 @@ pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
     match as_json {
         true => println!("{}", crate::terminal_json(&serde_json::to_string_pretty(&teams)?)),
         false if teams.is_empty() => print!("no team is here. To add one: `{NAME} team add <name>`, or the path of a folder. The index:\n{}", index()),
-        false => print(&teams),
+        false => {
+            print(&teams);
+            if !k.store.is_served() {
+                println!("no node is running here, so none of them runs until `{NAME} up`");
+            }
+        }
     }
     Ok(())
 }
@@ -587,7 +599,7 @@ mod tests {
     #[test]
     fn the_index_is_the_folder() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../teams");
-        let folders: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+        let folders: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("starter.json").is_file()).collect();
         let listed: BTreeMap<String, String> = serde_json::from_str(INDEX).unwrap();
         assert_eq!(listed.into_keys().collect::<HashSet<_>>(), folders.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect());
         let mut count = 0;

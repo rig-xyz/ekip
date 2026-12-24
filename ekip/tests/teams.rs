@@ -505,9 +505,9 @@ fn a_team_that_states_a_budget_is_told_the_swarms_is_kept() {
         m["limits"] = json!({ "max_agents": 3 });
     });
     let said = b.ok(&["team", "add", &folder]);
-    assert!(said.contains("the folder states its own budget, limits, and the swarm's are kept"), "{said}");
+    assert!(said.contains("left out, since the swarm's own are kept: budget 1M/day, limits max_agents=3"), "{said}");
     assert_eq!(before, b.dials());
-    assert!(!b.ok(&["team", "add", "reviewer"]).contains("are kept"));
+    assert!(!b.ok(&["team", "add", "reviewer"]).contains("left out"));
 }
 
 /// The config that `docs/teams.md` shows is a team as it stands.
@@ -892,4 +892,43 @@ fn a_page_of_words_reaches_the_lead_whole() {
     let told = b.events("scribe.desk", &["told"]).remove(0).event.body;
     let kernel::Item::Blob(told) = k.session_as("ada").unwrap().fetch(told.blob().unwrap()).unwrap() else { panic!() };
     assert!(String::from_utf8(told).unwrap().ends_with(&words));
+}
+
+/// Stopped after a change was posted and before it was judged, with the node started again since:
+/// added again, the team brings that change to its end, once.
+#[test]
+fn a_team_stopped_before_the_verdict_goes_on_to_one_verdict() {
+    let b = Bench::crew("unjudged", &["codex"]);
+    b.stand_in_for("codex", "idle");
+    let node = b.serve();
+    b.ok(&["team", "add", "reviewer"]);
+    until("the reviewer looked and said nothing", || b.wakes("reviewer.reviewer") == 1 && b.team("reviewer")["roles"][1]["state"] == "waiting");
+    assert_eq!((b.events("reviewer.desk", &["ready"]).len(), b.events("reviewer.desk", &["verdict"]).len()), (1, 0));
+    assert!(b.ok(&["team", "stop", "reviewer"]).contains("ends within moments"));
+    drop(node);
+    b.stand_in_crew(&["codex"]);
+    let _node = b.serve();
+    b.ok(&["team", "add", "reviewer"]);
+    until("it is settled", || !b.events("main", &["settled"]).is_empty());
+    std::thread::sleep(Duration::from_secs(1));
+    let count = |space: &str, tag: &str| b.events(space, &[tag]).len();
+    assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1));
+}
+
+/// What a person reads about a team says what to do next, and what they are told to type works.
+#[test]
+fn what_is_said_of_a_team_can_be_acted_on() {
+    let b = Bench::crew("said", &["codex"]);
+    let said = b.ok(&["team", "add", "reviewer"]);
+    assert!(said.contains("uncommitted in this folder") && said.contains("ekip wake reviewer.builder"), "{said}");
+    assert!(b.ok(&["team", "add", "reviewer"]).contains("--in main --as <you>"));
+    b.ok(&["wake", "reviewer.builder", "look at my change", "--in", "main", "--as", "ada"]);
+    assert!(b.ok(&["teams"]).contains("no node is running here"));
+    let _node = b.serve();
+    assert!(!b.ok(&["teams"]).contains("no node is running here"));
+
+    let bare = Bench::new("bare", &[]);
+    std::fs::remove_file(bare.base.join("bin/node")).unwrap();
+    let (ok, said) = bare.run(&["up", "--make", "--as", "ada"]);
+    assert!(!ok && said.contains("nothing was made") && said.contains("sign in by running `claude`") && said.contains("ekip harness install"), "{said}");
 }

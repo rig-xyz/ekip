@@ -13,17 +13,17 @@ ekip team stop reviewer
 ```
 
 - `ekip team add <name or folder> [words]` adds a team. The words are what you ask of it, a line or a page: they are posted in the team's space, and its lead reads them first, or its first role when none leads. With no swarm in the folder, it starts one. A team that is already running is left as it is.
-- `ekip teams` lists each role, what it runs on, and what it is doing or waiting for. With no team here, it lists the ones that come with ekip.
+- `ekip teams` lists each role, what it runs on, and what it is doing or waiting for. It says so when no node is running. With no team here, it lists the ones that come with ekip.
 - `ekip team stop <name>` ends the team's agents, everything they started, its schedules and its watches. What it wrote stays readable. Add it again and it goes on from there.
 
-To tell a role something while it runs: `ekip wake build.coordinator "also cover the empty file" --as <you>`. A role's full name is `<team>.<role>`.
+To tell a role something while it runs: `ekip wake build.coordinator "also cover the empty file" --in main --as <you>`. A role's full name is `<team>.<role>`, and `--in` names a space it reads: most read several.
 
 ## The teams that come with ekip
 
 | Team | What it does |
 |---|---|
 | `build` | A coordinator briefs an implementer and a verifier, who writes the checks alongside the change; a reviewer then judges the exact commit. You get a reviewed change on a branch. Nothing is merged or pushed |
-| `reviewer` | A builder takes your change, and a cold reviewer on another model reads it. Two rounds at most |
+| `reviewer` | A builder takes your change, uncommitted or on a branch ahead of the main one, and a cold reviewer on another model reads it. Ask for something and the builder makes it first. What was found comes in `#main`. Two rounds at most |
 | `quality` | A lead maps what your project promises, sends out questions about one area at a time, and has every finding repeated by an agent that did not make it. It goes on until you stop it |
 | `hillclimb` | A lead measures a number, sends out attempts to better it, keeps the score, and stops on a target, a plateau or the last attempt |
 
@@ -73,7 +73,7 @@ That is a team called `notes`, with one lead that has your page, a space of its 
 |---|---|
 | `seed` | Its page. At most 4,096 bytes once names are filled in: put more in an item |
 | `body`, `model`, `effort` | What it runs on. With no `body`, a lead runs on what your orchestrator runs on |
-| `lead` | It may start helpers and make spaces, and your words go to it |
+| `lead` | It may start helpers and make spaces, and your words go to it. When no role leads, they go to the first |
 | `wakes_on` | The post it waits for. Without it, it runs once as soon as it is added |
 | `writes` | `false`: it only reads the project, and gets no branch of its own |
 | `read`, `write` | The spaces it can use. `main` is where you talk to the swarm |
@@ -93,6 +93,6 @@ Two things make a shape work: each role wakes on a tag that another role posts, 
 
 ekip runs it in the project's folder, with the id of the space as its argument, and posts what it prints, tagged `cmd`, when that changed. It runs as you do, with no sandbox, and has 30 seconds. Print the same thing when there is nothing new. The interpreter must be one this swarm has (`ekip interpreter`), and the space one of the team's own.
 
-A team's folder may also state a `budget` or `limits`, for use with `ekip up --starter`. Added as a team, the swarm's own are kept, and it says so.
+A team's folder may also state a `budget` or `limits`, for use with `ekip up --starter`. Added as a team, the swarm's own are kept, and it says which values it left out.
 
 **To share one**, open a pull request that adds the folder to `teams/`: at most ten files and 64 KB, a line in `teams/index.json`, and a line for each file in `ekip/src/team.rs`.
