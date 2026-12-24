@@ -32,7 +32,7 @@ They read your uncommitted change in your folder, and are told not to edit it. I
 | `ekip wake reviewer.builder "also handle the empty file" --in main --as ada` | Ask a role for something. What you type in the first terminal goes to ekip's own orchestrator, not to the team |
 | `ekip team stop reviewer` | End the team. What was written stays, and adding it again goes on from there |
 
-Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams.
+Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams. A role that was cut off in the middle of its work does not go on by itself: `ekip teams` shows what it waits for, and `ekip wake` with a line saying where it was sets it going again. Its commits are kept on its branch; what it had not committed is lost.
 
 **To choose what a role runs on**, say so when you add the team:
 
@@ -42,7 +42,7 @@ ekip team add reviewer --with builder=codex --with reviewer=claude:opus
 
 It is `role=harness` or `role=harness:model`, with the harness's own name for the model. `ekip harness` lists the harnesses you have. Before the team is added, ekip opens a session on each and sends its model nothing. If one is signed out, or does not take the model, the role runs on another that does, and ekip says which. If none does, nothing is added. A sealed body is not asked, and a harness may still refuse once work starts: `ekip teams` then shows the role as failed. `ekip up --team` takes `--with` too, and not `--harness`.
 
-Agents run as you, with your files and sign-ins, and spend your tokens. All teams share one budget: `ekip budget` shows it, and `ekip budget 10M/day --as ada` sets it.
+Agents run as you, with your files and sign-ins, and spend your tokens. All teams share one budget: `ekip budget` shows it, and `ekip budget 10M/day --as ada` sets it. A team that builds and runs tests uses a lot: one small fix through `build`, two rounds on four models, took about 9 million tokens when we tried it, and `reviewer` on a one-line change under 1 million. When the budget is spent no new session opens, also not the one that would tell you the outcome: `ekip teams` and the team's space still show where it stands.
 
 ## Which team to pick
 

@@ -76,6 +76,8 @@ Teams: ask for a known shape of multi-agent work by name, and it runs. Try `ekip
 - In an outbox that is also gated, how long an action is held is decided before the gate's check has run. Do not rely on a gate to stop an action from leaving: hold that kind for approval.
 - The page of `ekip surface` asks for its cookie to answer, undo or loosen, and not to read. Any program or person with an account on the same machine can read the cards of held actions while it runs. Keep private drafts off a shared machine.
 - The lead of a `fanout` team is woken by the number of reports, so a helper that reports twice can wake it before another is done. It checks that each piece has a report, and starts its answer with "Incomplete:" when one is missing.
+- A team's role that was cut off when ekip stopped does not go on by itself after `ekip up`: it waits, and `ekip wake <team>.<role> "..." --in main --as <you>` sets it going. Its commits are kept on its branch.
+- When the day's budget is spent, the role that tells you a team's outcome in `#main` cannot open either. The outcome is in the team's space, and `ekip teams` shows where it stands.
 - When a harness accepts a model as the team is added and refuses it at work, `ekip teams` shows the role as failed, and the exact reason only in the terminal where ekip runs.
 - On Linux, a team that needs Python (`quality`) is refused when Python came with the system. Run `ekip up --make`, then `ekip interpreter python /usr/bin/python3`, and add it again. `hillclimb` has no scoreboard there, since script agents run sealed and sealing needs macOS: its lead keeps the score. Do not run it in a swarm that has a Python set, whether you declared it or ekip found one, or it will wait for a scoreboard that cannot run.
 
