@@ -24,7 +24,9 @@ class Guard(unittest.TestCase):
         return subprocess.check_output(['git', *args], cwd=self.root, env=self.env).strip()
 
     def commit(self, content, name='test.txt'):
-        (self.root / name).write_text(content)
+        target = self.root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
         self.git('add', '-A')
         self.git('commit', '-qm', 'fixture')
 
@@ -73,6 +75,75 @@ class Guard(unittest.TestCase):
     def test_unapproved_blob(self):
         self.commit('x\x00y')
         self.guard(bad=b'binary content')
+
+    def test_audited_fixtures_pass_in_exact_paths(self):
+        self.commit('"' + 'https://' + 'user' + ':pw' + '@example.com/r"', 'ekip/src/registry.rs')
+        self.commit(
+            '"' + 'https://' + 'user' + ':pass' + '@evil.example/token"\n'
+            '"' + 'http://' + '127.0.0.1' + ':80' + '@evil.example/token"\n',
+            'ekip/tests/model_permissions.rs',
+        )
+        self.commit('"' + 'sk-' + 'live-last-words-secret-987654"', 'ekip/tests/node_loop_rules.rs')
+        self.commit('user.email=' + 'test' + '@' + 'example.org', 'examples/playbook/test_playbook.py')
+        self.commit('user.email=' + 'test' + '@' + 'example.org', 'examples/playbook/test_wake_recovery.py')
+        self.guard()
+
+    def test_fixture_url_different_host_fails(self):
+        cases = [
+            ('ekip/src/registry.rs', '"' + 'https://' + 'user' + ':pw' + '@other.example/r"'),
+            ('ekip/src/registry.rs', '"' + 'https://' + 'user' + ':pw' + '@example.com.other/r"'),
+            ('ekip/tests/model_permissions.rs', '"' + 'https://' + 'user' + ':pass' + '@other.example/token"'),
+            ('ekip/tests/model_permissions.rs', '"' + 'http://' + '127.0.0.1' + ':80' + '@other.example/token"'),
+        ]
+        for path, content in cases:
+            with self.subTest(path=path, content=content):
+                self.setUp()
+                self.commit(content, path)
+                self.guard(bad=b'possible credential')
+
+    def test_fixture_in_wrong_path_fails(self):
+        cases = [
+            ('ekip/src/other.rs', '"' + 'https://' + 'user' + ':pw' + '@example.com/r"', b'possible credential'),
+            ('ekip/tests/other.rs', '"' + 'https://' + 'user' + ':pass' + '@evil.example/token"', b'possible credential'),
+            ('ekip/tests/other.rs', '"' + 'http://' + '127.0.0.1' + ':80' + '@evil.example/token"', b'possible credential'),
+            ('ekip/tests/other.rs', '"' + 'sk-' + 'live-last-words-secret-987654"', b'possible credential'),
+            ('examples/playbook/other.py', 'user.email=' + 'test' + '@' + 'example.org', b'email'),
+        ]
+        for path, content, expected in cases:
+            with self.subTest(path=path):
+                self.setUp()
+                self.commit(content, path)
+                self.guard(bad=expected)
+
+    def test_same_blob_in_allowed_and_other_path_fails(self):
+        body = 'user.email=' + 'test' + '@' + 'example.org'
+        self.commit(body, 'examples/playbook/test_playbook.py')
+        self.commit(body, 'examples/playbook/copied.py')
+        self.guard(bad=b'email')
+
+    def test_fixture_with_extra_match_fails(self):
+        cases = [
+            (
+                'ekip/src/registry.rs',
+                '"' + 'https://' + 'user' + ':pw' + '@example.com/r"\n' + 'ghp_' + 'x' * 36,
+                b'possible credential',
+            ),
+            (
+                'ekip/tests/node_loop_rules.rs',
+                '"' + 'sk-' + 'live-last-words-secret-987654"\n"' + 'sk-' + 'unrelated-secret-0123456789"',
+                b'possible credential',
+            ),
+            (
+                'examples/playbook/test_playbook.py',
+                'user.email=' + 'test' + '@' + 'example.org\n' + 'other' + '@' + 'example.org',
+                b'email',
+            ),
+        ]
+        for path, content, expected in cases:
+            with self.subTest(path=path):
+                self.setUp()
+                self.commit(content, path)
+                self.guard(bad=expected)
 
 
 class Archive(unittest.TestCase):
