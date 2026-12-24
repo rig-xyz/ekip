@@ -998,3 +998,28 @@ fn the_mesh_peers_address_each_other_with_nobody_between_them() {
         assert!(b.events("mesh.room", &[tag]).iter().all(|f| f.event.tags.iter().any(|t| t.starts_with('@'))), "a {tag} for nobody");
     }
 }
+
+/// The debate: the two take turns, for three rounds at most, and what comes of it is one conclusion
+/// when one gives way or one escalation when neither does. Then neither waits for anything.
+#[test]
+fn the_debaters_take_turns_and_stop_with_one_outcome_and_nothing_armed() {
+    let b = Bench::crew("debate", &["codex"]);
+    let _node = b.serve();
+    for (name, question, outcome, rounds) in [("debate", "a table or a file?", "conclusion", 2), ("stubborn", "they never agree", "escalation", 3)] {
+        b.ok(&["team", "add", &b.copy_of("debate", name, |_| ()), question]);
+        let (sides, floor) = ([b.key(&format!("{name}.for")), b.key(&format!("{name}.against"))], format!("{name}.floor"));
+        let told = |tag: &str| b.events("main", &[tag]).into_iter().filter(|f| f.event.by == sides[0]).collect::<Vec<_>>();
+        until(outcome, || !told(outcome).is_empty());
+        b.quiet();
+        assert_eq!((told("conclusion").len() + told("escalation").len(), told(outcome).len()), (1, 1));
+        let turns: Vec<Found> = b.events(&floor, &[]).into_iter().filter(|f| sides.contains(&f.event.by) && !f.event.tags.contains(&"closed".into())).collect();
+        assert_eq!(turns.len(), rounds * 2);
+        for (at, turn) in turns.iter().enumerate() {
+            assert_eq!(turn.event.by, sides[at % 2], "they take turns");
+            assert!(at == 0 || turn.event.refs == [turns[at - 1].event.id.clone()], "each answers the one before");
+        }
+        let k = b.k();
+        assert!(sides.iter().all(|key| k.live_subs(key).unwrap().is_empty()), "one of them still waits");
+        assert!(b.team(name)["roles"].as_array().unwrap().iter().all(|r| r["waiting_for"] == "a word from you"));
+    }
+}

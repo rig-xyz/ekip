@@ -153,6 +153,30 @@ def peer():
         call("emit", space=main, body="the answer", tags=["answer"], refs=[a["id"] for a in agreed])
 
 
+def debater(side):
+    # they give way in the second round, or never when the question says so
+    floor = re.search(r"in (\w{64}), t", seed)[1]
+    claims, answers = [c for c in find(floor, "for") if "closed" not in c["tags"]], find(floor, "against")
+    if side == "against":
+        if find(floor, "closed"):
+            return
+        if len(claims) < 3:
+            call("subscribe", filter={"in": [floor], "tags": ["for"]})
+        if len(claims) > len(answers):
+            says = "I give way" if len(claims) == 2 and "never" not in claims[0]["body"] else "I hold"
+            call("emit", space=floor, body=says, tags=["against"], refs=[claims[-1]["id"]])
+        return
+    main, agreed = re.search(r"\((\w{64})\)", seed)[1], bool(answers) and answers[-1]["body"] == "I give way"
+    if len(answers) < len(claims) or find(floor, "closed"):
+        return
+    if agreed or len(claims) == 3:
+        told = call("emit", space=main, body="what came of it", tags=["conclusion" if agreed else "escalation"], refs=[answers[-1]["id"]])
+        call("emit", space=floor, body="over", tags=["closed"] + ["for"] * (len(claims) < 3), refs=[told["id"]])
+        return
+    call("subscribe", filter={"in": [floor], "tags": ["against"]})
+    call("emit", space=floor, body="Round %d: %s" % (len(claims) + 1, words()), tags=["for"], refs=[a["id"] for a in answers[-1:]])
+
+
 def spaces_named():
     return dict(re.findall(r"(desk|grid|changes|map) (\w{64})", seed))
 
@@ -220,6 +244,8 @@ elif seed.startswith("You lead a fan-out"):
     fanner()
 elif "one of three specialists" in seed:
     peer()
+elif "in a debate of two" in seed:
+    debater(re.match(r"You are `(\w+)`", seed)[1])
 elif seed.startswith("You lead ongoing local functional QA"):
     quality()
 elif "of a team of four" in seed:

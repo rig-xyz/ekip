@@ -1,0 +1,23 @@
+{
+  "name": "debate",
+  "description": "Two debaters take opposite sides of a question, on different models, for three rounds at most. You get a conclusion or a choice to make, in #main",
+  "spaces": [{ "name": "floor" }],
+  "agents": [
+    {
+      "name": "for",
+      "body": "claude",
+      "writes": false,
+      "seed": "for.md",
+      "read": ["main", "floor"],
+      "write": ["main", "floor"]
+    },
+    {
+      "name": "against",
+      "body": "codex",
+      "writes": false,
+      "seed": "against.md",
+      "read": ["main", "floor"],
+      "write": ["floor"]
+    }
+  ]
+}
