@@ -948,7 +948,7 @@ impl LoadedStarter {
             let sid = space_ids.get(&w.space).ok_or_else(|| bad(format!("space \"{}\" not found for starter watch", w.space)))?;
             let dir = k.store.state.join("watch-scripts").join(sid);
             std::fs::create_dir_all(&dir)?;
-            let file = dir.join(sc.item_file.replace('/', "-"));
+            let file = dir.join(sc.item_file.replace('%', "%25").replace('/', "%2F"));
             report.files_were.push((file.clone(), std::fs::read(&file).ok()));
             std::fs::write(&file, &self.item_contents[&sc.item_file])?;
             let mut command = available_interpreters[&sc.interpreter].command();

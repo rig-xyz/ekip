@@ -4826,7 +4826,7 @@ record and its trace (`Kernel::why_failed`).
 A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
 "space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared
 on this node. It becomes an ordinary command watch. The script is kept in the state folder, in
-`watch-scripts/<space id>/`, since the folder it came from may go, and runs unsealed in the project
+`watch-scripts/<space id>/`, under its path in the folder with `/` written `%2F`, since the folder it came from may go, and runs unsealed in the project
 folder with the space's id as its one argument.
 
 The scoreboard of a hill climb counts an attempt for the goal it names in `refs`, or else for the

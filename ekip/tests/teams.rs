@@ -1220,3 +1220,23 @@ fn a_page_of_words_is_exported_as_one_page() {
     b.ok(&["team", "add", b.base.join("folders/scribe").to_str().unwrap(), "--with", "lead=claude"]);
     assert!(b.exported("scribe", "other").1["starter.json"].contains("\"body\": \"claude\""));
 }
+
+/// Two scripts whose paths differ only in how they are cut are two scripts, and both are run.
+#[test]
+fn two_scripts_of_a_team_are_both_kept() {
+    let b = Bench::crew("two-scripts", &[]);
+    let files = ["a/b.py", "a-b.py", "a%2Fb.py"];
+    let config = json!({
+        "spaces": [{ "name": "yard" }],
+        "items": files.map(|f| json!({ "space": "yard", "file": f })),
+        "watches": files.map(|f| json!({ "script": { "item_file": f, "interpreter": "python" }, "every_ms": 1000, "space": "yard" })),
+        "agents": [{ "name": "worker", "body": "claude", "seed_json": {}, "read": ["yard"] }]
+    });
+    let says = files.map(|f| format!("print('from {f}')\n"));
+    let folder = b.folder("both", &config, &[(files[0], &says[0]), (files[1], &says[1]), (files[2], &says[2])]);
+    let _node = b.serve();
+    b.ok(&["team", "add", &folder]);
+    for file in files {
+        until(file, || b.events("both.yard", &["cmd"]).iter().any(|f| text(f).contains(&format!("from {file}"))));
+    }
+}
