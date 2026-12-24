@@ -177,6 +177,29 @@ def debater(side):
     call("emit", space=floor, body="Round %d: %s" % (len(claims) + 1, words()), tags=["for"], refs=[a["id"] for a in answers[-1:]])
 
 
+def writer():
+    desk = re.search(r"Your space is (\w+)", seed)[1]
+    main = re.search(r"\((\w{64})\)", seed)[1]
+    drafts, notes = find(desk, "draft"), find(desk, "notes")
+    if notes and notes[-1]["body"].startswith("pass"):
+        call("emit", space=main, body=drafts[-1]["body"].split("\n---\n")[0], tags=["final"], refs=[notes[-1]["id"]])
+        return
+    call("subscribe", filter={"in": [desk], "tags": ["notes"]})
+    if len(drafts) == len(notes):
+        # a revision does what the notes say: it puts their words in the place of its own
+        piece = "Now it is %s." % (notes[-1]["body"].split("say: ")[1] if notes else "blazingly fast")
+        call("emit", space=desk, body=piece + "\n---\nCHANGELOG.md:1", tags=["draft"], refs=[n["id"] for n in notes[-1:]])
+
+
+def editor():
+    desk = re.search(r"a draft in (\w+)", seed)[1]
+    read = [ref for notes in find(desk, "notes") for ref in notes.get("refs", [])]
+    for draft in find(desk, "draft"):
+        if draft["id"] not in read:
+            says = "change\n\"blazingly fast\" fits any product. say: twice as fast on a large folder" if "blazingly" in draft["body"] else "pass"
+            call("emit", space=desk, body=says, tags=["notes"], refs=[draft["id"]])
+
+
 def spaces_named():
     return dict(re.findall(r"(desk|grid|changes|map) (\w{64})", seed))
 
@@ -246,6 +269,10 @@ elif "one of three specialists" in seed:
     peer()
 elif "in a debate of two" in seed:
     debater(re.match(r"You are `(\w+)`", seed)[1])
+elif seed.startswith("You are the writer of a team of two"):
+    writer()
+elif seed.startswith("You are the editor of a team of two"):
+    editor()
 elif seed.startswith("You lead ongoing local functional QA"):
     quality()
 elif "of a team of four" in seed:

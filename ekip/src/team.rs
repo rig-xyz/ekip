@@ -47,6 +47,9 @@ const FILES: &[(&str, &str, &str)] = &[
     ("debate", "starter.json", include_str!("../../teams/debate/starter.json")),
     ("debate", "for.md", include_str!("../../teams/debate/for.md")),
     ("debate", "against.md", include_str!("../../teams/debate/against.md")),
+    ("content", "starter.json", include_str!("../../teams/content/starter.json")),
+    ("content", "writer.md", include_str!("../../teams/content/writer.md")),
+    ("content", "editor.md", include_str!("../../teams/content/editor.md")),
 ];
 
 /// The tags of the post that says a person added a team, with `team:<name>`.

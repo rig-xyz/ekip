@@ -1023,3 +1023,26 @@ fn the_debaters_take_turns_and_stop_with_one_outcome_and_nothing_armed() {
         assert!(b.team(name)["roles"].as_array().unwrap().iter().all(|r| r["waiting_for"] == "a word from you"));
     }
 }
+
+/// The content factory: the editor, who is not the writer and is on another harness, sends the
+/// first draft back with a change, the writer makes it, and the piece that passed is posted alone.
+#[test]
+fn a_draft_is_revised_after_the_editors_notes_and_the_final_piece_stands_alone() {
+    let b = Bench::crew("content", &["codex"]);
+    let _node = b.serve();
+    b.ok(&["team", "add", "content", "the announcement of this release"]);
+    until("the finished piece", || !b.events("main", &["final"]).is_empty());
+    b.quiet();
+    let (drafts, notes, last) = (b.events("content.desk", &["draft"]), b.events("content.desk", &["notes"]), b.events("main", &["final"]));
+    assert_eq!((drafts.len(), notes.len(), last.len()), (2, 2, 1));
+    let (writer, editor) = (b.key("content.writer"), b.key("content.editor"));
+    assert!(drafts.iter().chain(&last).all(|f| f.event.by == writer) && notes.iter().all(|f| f.event.by == editor));
+    assert_ne!(b.team("content")["roles"][0]["body"], b.team("content")["roles"][1]["body"]);
+    // draft, notes, draft, notes, final: each rests on the one before
+    let line = [&drafts[0], &notes[0], &drafts[1], &notes[1], &last[0]];
+    assert!(line.windows(2).all(|two| two[1].event.refs == [two[0].event.id.clone()]));
+    assert!(text(&notes[0]).starts_with("change") && text(&notes[1]).starts_with("pass"));
+    let piece = text(&last[0]);
+    assert!(text(&drafts[1]).starts_with(&piece) && !text(&drafts[0]).starts_with(&piece), "{piece}");
+    assert!(!piece.contains("---") && !piece.contains("CHANGELOG"), "{piece}");
+}

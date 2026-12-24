@@ -29,6 +29,7 @@ Format: 4 (opens 2, 3, 4).
 - The `fanout` team: a lead splits a job into independent pieces, a helper does each at the same time, and one answer comes when all are in.
 - The `mesh` team: three specialists with no lead, who ask each other directly until they agree.
 - The `debate` team: two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you.
+- The `content` team: a writer drafts from the project's own material, an editor on another model sends it back or passes it, and the finished piece comes in `#main`. It publishes nothing.
 - A model named for a role that its harness does not take is reported when the team is added, and the role runs on another. Sealed bodies are not asked.
 - `ekip teams` says when any two roles share a model, and what each role waits for in words.
 - The error for a machine with no harness says how to install one, sign in and try again.

@@ -5,5 +5,6 @@
   "hillclimb": "a lead that measures a number, sends out attempts to better it, keeps score and stops by itself",
   "fanout": "a lead that splits a job into independent pieces, has a helper do each at the same time, and answers once",
   "mesh": "three specialists with no lead, who ask each other directly until they agree on an answer",
-  "debate": "two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you"
+  "debate": "two debaters on opposite sides of a question, three rounds at most, then a conclusion or a choice for you",
+  "content": "a writer who drafts from the project's own material, and an editor on another model who sends it back or passes it"
 }

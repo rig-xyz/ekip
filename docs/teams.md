@@ -29,6 +29,7 @@ To tell a role something while it runs: `ekip wake build.coordinator "also cover
 | `fanout` | A lead cuts a job into 2 to 6 pieces that do not need each other, a helper does each at the same time, and you get one answer in `#main` when all are in |
 | `mesh` | Three specialists, for the interface, the core and the tests, with no lead: they ask each other directly, and tell you in `#main` once they agree |
 | `debate` | Two debaters take opposite sides of a question, on different models. After three rounds at most you get a conclusion, or a choice between A and B, in `#main` |
+| `content` | A writer drafts from your brief and the project's own changelog and documents; an editor on another model sends it back or passes it. The finished piece is one post in `#main`, to copy out. Nothing is published |
 
 `quality` and `build` need a git repository. `quality` also needs Python 3, for the script that tells its lead when there is something to decide. The team works in the folder you add it in: for a separate checkout, clone one and add the team there.
 
