@@ -299,7 +299,66 @@ def case_add_during_restart(ekip: Path) -> list[str]:
             if add_res.returncode != 0:
                 findings.append(f"team add during node shutdown failed ({add_res.returncode}): {add_res.stderr.strip()}")
                 return findings
+            first_log = log_path.read_text(errors="replace") if log_path.is_file() else ""
+            tr_before = conform.load_trace(repo, state)
+            cut_off_role: str | None = None
+            has_ready_before = any("ready" in (e.get("tags") or []) for e in tr_before.events)
+            has_verdict_before = any("verdict" in (e.get("tags") or []) for e in tr_before.events)
+            for role, expected_done in (("reviewer", has_verdict_before), ("builder", has_ready_before)):
+                if expected_done:
+                    continue
+                role_agents = shapes._role_agents(tr_before, "reviewer", role)
+                if not role_agents:
+                    continue
+                aid = role_agents[0]["id"]
+                spans = tr_before.sessions.get(aid, [])
+                if spans:
+                    last_wid = spans[-1][2]
+                    if f"ended (wake {last_wid}): exit status: 0" not in first_log:
+                        cut_off_role = role
+                        break
+
             proc = conform.start_node(ekip, repo, env, log_path)
+            if cut_off_role is not None:
+                # 0.2.3 known issue: a role cut off mid-session by node shutdown does not
+                # auto-resume on `ekip up`; give it a brief chance in case it already settled
+                # or auto-resumed, then apply the documented `ekip wake` step.
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if any("verdict" in (e.get("tags") or []) for e in conform.load_trace(repo, state).events):
+                        break
+                    time.sleep(0.05)
+                else:
+                    conform.wait_until(
+                        "sessions closed before documented wake",
+                        lambda: all(
+                            end_t is not None
+                            for spans in conform.load_trace(repo, state).sessions.values()
+                            for _, end_t, _ in spans
+                        ),
+                        timeout=4.0,
+                    )
+                    listed = json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+                    rev = next((t for t in listed if t["team"] == "reviewer"), None)
+                    role_entry = next((r for r in (rev or {}).get("roles", []) if r["role"] == cut_off_role), None)
+                    if not rev or rev.get("state") != "running" or not role_entry or role_entry.get("state") != "waiting":
+                        findings.append(
+                            f"cut-off role reviewer.{cut_off_role} not in expected waiting state after restart: {rev!r}"
+                        )
+                        return findings
+                    conform.run_cli(
+                        ekip,
+                        repo,
+                        env,
+                        "wake",
+                        f"reviewer.{cut_off_role}",
+                        "resume after shutdown",
+                        "--in",
+                        "main",
+                        "--as",
+                        "operator",
+                    )
+
             conform.wait_until(
                 "reviewer settled after restart",
                 lambda: any(
