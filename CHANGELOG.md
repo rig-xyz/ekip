@@ -13,7 +13,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
-## [0.2.3] - 2026-12-24
+## [0.2.3] - 2026-12-28
 
 Format: 4 (opens 2, 3, 4).
 
