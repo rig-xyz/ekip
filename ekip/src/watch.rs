@@ -57,7 +57,7 @@ pub fn watches(state: &Path) -> Result<Vec<Watch>> {
 
 pub fn set_watches(state: &Path, all: &[Watch]) -> Result<()> {
     let path = state.join("watches.json");
-    let tmp = state.join("watches.json.tmp");
+    let tmp = state.join(format!("watches.json.tmp{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
     std::fs::rename(tmp, path)?;
     Ok(())
@@ -384,25 +384,36 @@ fn ensure_watch_adapter(k: &crate::Kernel, person: &str, name: &str, space: &str
     Ok(())
 }
 
-/// Watch a folder for a person who holds root: a key for its adapter, kept with the agents'
-/// keys on this node; the adapter record and a write grant on the space, in the log; and the
-/// folder in `watches.json`. Whoever should be woken subscribes to the space.
-pub fn add(k: &crate::Kernel, person: &str, folder: &Path, space: &str) -> Result<Watch> {
-    let real = may_watch(folder, &k.store.dir, &k.store.state)?;
-    let mut all = watches(&k.store.state)?;
-    if all.iter().any(|w| w.folder == real && w.space == space) {
-        return Err(Error::Bad(format!("{} is watched into that space already", real.display())));
-    }
-    let skip = [k.store.dir.clone(), k.store.state.clone(), k.store.habitats()].map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+/// Everything that can be wrong with a folder to watch, found before anything is written.
+pub fn may_add(folder: &Path, swarm: &Path, state: &Path) -> Result<PathBuf> {
+    let real = may_watch(folder, swarm, state)?;
+    let skip = [swarm.to_path_buf(), state.to_path_buf(), crate::store::habitats_for(state)].map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     if matches!(scan(&real, &skip, FILES), Some((_, Coverage::FileLimit))) {
         return Err(Error::Bad(format!("more than {FILES} files in {}: watch a smaller folder", real.display())));
     }
-    let name = format!("watch-{}", &blake3::hash(format!("{}\0{space}", real.display()).as_bytes()).to_hex()[..12]);
-    ensure_watch_adapter(k, person, &name, space)?;
-    let watch = Watch { folder: real, space: space.to_string(), key: name };
-    all.push(watch.clone());
-    set_watches(&k.store.state, &all)?;
-    Ok(watch)
+    Ok(real)
+}
+
+/// Watch a folder for a person who holds root: a key for its adapter, kept with the agents'
+/// keys on this node; the adapter record and a write grant on the space, in the log; and the
+/// folder in `watches.json`. Whoever should be woken subscribes to the space.
+///
+/// The list is read and written inside one call on the log, which one process at a time makes:
+/// two commands that change it at the same moment both count.
+pub fn add(k: &crate::Kernel, person: &str, folder: &Path, space: &str) -> Result<Watch> {
+    let real = may_add(folder, &k.store.dir, &k.store.state)?;
+    k.batch(|| {
+        let mut all = watches(&k.store.state)?;
+        if all.iter().any(|w| w.folder == real && w.space == space) {
+            return Err(Error::Bad(format!("{} is watched into that space already", real.display())));
+        }
+        let name = format!("watch-{}", &blake3::hash(format!("{}\0{space}", real.display()).as_bytes()).to_hex()[..12]);
+        ensure_watch_adapter(k, person, &name, space)?;
+        let watch = Watch { folder: real, space: space.to_string(), key: name };
+        all.push(watch.clone());
+        set_watches(&k.store.state, &all)?;
+        Ok(watch)
+    })
 }
 
 /// One watched command, as `cmd_watches.json` keeps it on this node.
@@ -527,30 +538,28 @@ pub fn add_cmd(
     if !real_cwd.is_dir() {
         return Err(Error::Bad(format!("{} is not a folder", real_cwd.display())));
     }
-    let mut all = cmd_watches(&k.store.state)?;
-    if all.iter().any(|w| w.command == command && w.cwd == real_cwd && w.space == space) {
-        return Err(Error::Bad("that command is already watched into that space".into()));
-    }
     let sig = format!("{}\0{}\0{space}", real_cwd.display(), command.join("\0"));
     let id = format!("cmd-{}", &blake3::hash(sig.as_bytes()).to_hex()[..12]);
-    ensure_watch_adapter(k, person, &id, space)?;
-    let watch = CmdWatch {
-        id: id.clone(),
-        command,
-        cwd: real_cwd,
-        space: space.to_string(),
-        key: id,
-        every_ms,
-        timeout_ms,
-    };
-    all.push(watch.clone());
-    set_cmd_watches(&k.store.state, &all)?;
-    Ok(watch)
+    k.batch(|| {
+        let mut all = cmd_watches(&k.store.state)?;
+        if all.iter().any(|w| w.command == command && w.cwd == real_cwd && w.space == space) {
+            return Err(Error::Bad("that command is already watched into that space".into()));
+        }
+        ensure_watch_adapter(k, person, &id, space)?;
+        let watch = CmdWatch { id: id.clone(), command, cwd: real_cwd, space: space.to_string(), key: id, every_ms, timeout_ms };
+        all.push(watch.clone());
+        set_cmd_watches(&k.store.state, &all)?;
+        Ok(watch)
+    })
 }
 
 /// Remove a command watch (by id `cmd-...`) or a folder watch (by path) on this node.
 /// Only a person who holds root may remove a watch.
 pub fn remove(k: &crate::Kernel, person: &str, target: &str) -> Result<String> {
+    k.batch(|| remove_inner(k, person, target))
+}
+
+fn remove_inner(k: &crate::Kernel, person: &str, target: &str) -> Result<String> {
     let session = k.session_as(person)?;
     let me = session.id();
     k.tx(|| {

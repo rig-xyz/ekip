@@ -1,0 +1,24 @@
+{
+  "name": "content",
+  "description": "A writer drafts from your brief and the project's own material, and an editor, on another harness when you have one, sends it back or passes it. The finished piece comes in #main, to copy out. Nothing is published",
+  "spaces": [{ "name": "desk" }],
+  "agents": [
+    {
+      "name": "writer",
+      "body": "claude",
+      "writes": false,
+      "seed": "writer.md",
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    },
+    {
+      "name": "editor",
+      "body": "codex",
+      "writes": false,
+      "seed": "editor.md",
+      "wakes_on": { "space": "desk", "tags": ["draft"] },
+      "read": ["main", "desk"],
+      "write": ["desk"]
+    }
+  ]
+}

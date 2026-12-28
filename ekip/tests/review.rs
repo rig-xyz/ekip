@@ -444,7 +444,7 @@ fn item_7_no_secret_and_no_memory_lives_in_the_swarm_folder() {
 
 #[test]
 fn item_8_a_swarm_of_an_unknown_format_is_not_opened() {
-    for (body, named) in [("{\"op\":\"root\",\"format\":4}", "format 4"), ("{\"op\":\"root\",\"format\":1}", "format 1"), ("{\"op\":\"root\"}", "an unknown format")] {
+    for (body, named) in [("{\"op\":\"root\",\"format\":5}", "format 5"), ("{\"op\":\"root\",\"format\":1}", "format 1"), ("{\"op\":\"root\"}", "an unknown format")] {
         let dir = folder("review-format");
         let founder = Identity::generate();
         let draft = Draft { at: At(1, 0), via: None, space: KERNEL_SPACE.into(), prev: None, refs: vec![], tags: vec![], weight: None, verdict: None, body: Body::Text(body.to_string()) };
@@ -454,7 +454,7 @@ fn item_8_a_swarm_of_an_unknown_format_is_not_opened() {
         store.append(&founder.id(), &[serde_json::to_string(&Line { event: root.clone(), stamp: None }).unwrap()]).unwrap();
 
         let opened = Kernel::open(&dir);
-        assert!(matches!(&opened, Err(Error::Bad(why)) if why.contains(named) && why.contains("reads formats 2 and 3")), "a swarm of {named} was opened");
+        assert!(matches!(&opened, Err(Error::Bad(why)) if why.contains(named) && why.contains("reads formats 2, 3 and 4") && why.contains("install the latest release") == (named == "format 5")), "a swarm of {named} was opened");
     }
 }
 
@@ -463,8 +463,8 @@ fn item_8_the_root_says_the_format_and_an_unknown_record_is_not_valid() {
     let w = world("review-format-known");
     let ada = w.k.session_as("ada").unwrap();
     let Item::Event(root) = ada.fetch(&w.k.root()).unwrap() else { panic!("the root is an event") };
-    assert_eq!(root.event.body, Body::Text("{\"op\":\"root\",\"format\":3}".to_string()));
-    assert_eq!(kernel::FORMAT, 3);
+    assert_eq!(root.event.body, Body::Text("{\"op\":\"root\",\"format\":4}".to_string()));
+    assert_eq!(kernel::FORMAT, 4);
 
     // A record of a kind this format does not have, or a known one with a member it does not
     // have, from a writer it rests on nothing for: not valid, does nothing, and still a link of

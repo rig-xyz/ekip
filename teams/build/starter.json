@@ -1,0 +1,40 @@
+{
+  "name": "build",
+  "description": "One briefs, one writes the change, one writes the checks it must pass, one reviews the implementer's commit. The coordinator starts when you have said what to build, and tells you in #main which branch it is on. Nothing is merged or pushed",
+  "spaces": [{ "name": "desk" }],
+  "agents": [
+    {
+      "name": "coordinator",
+      "lead": true,
+      "seed": "coordinator.md",
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    },
+    {
+      "name": "implementer",
+      "body": "claude",
+      "seed": "implementer.md",
+      "wakes_on": { "space": "desk", "tags": ["brief"] },
+      "read": ["main", "desk"],
+      "write": ["desk"]
+    },
+    {
+      "name": "verifier",
+      "body": "agy",
+      "seed": "verifier.md",
+      "wakes_on": { "space": "desk", "tags": ["brief"] },
+      "read": ["main", "desk"],
+      "write": ["desk"]
+    },
+    {
+      "name": "reviewer",
+      "body": "codex",
+      "effort": "high",
+      "writes": false,
+      "seed": "reviewer.md",
+      "wakes_on": { "space": "desk", "tags": ["checked"] },
+      "read": ["main", "desk"],
+      "write": ["desk"]
+    }
+  ]
+}

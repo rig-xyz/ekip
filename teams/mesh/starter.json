@@ -1,0 +1,29 @@
+{
+  "name": "mesh",
+  "description": "Three specialists in one room, with no lead: each knows one side of the project, and they ask each other directly until they agree. The answer comes in #main",
+  "spaces": [{ "name": "room" }],
+  "items": [{ "space": "room", "file": "together.md", "tags": ["reference"] }],
+  "agents": [
+    {
+      "name": "interface",
+      "body": "claude",
+      "seed": "interface.md",
+      "read": ["main", "room"],
+      "write": ["main", "room"]
+    },
+    {
+      "name": "core",
+      "body": "codex",
+      "seed": "core.md",
+      "read": ["main", "room"],
+      "write": ["main", "room"]
+    },
+    {
+      "name": "tests",
+      "body": "agy",
+      "seed": "tests.md",
+      "read": ["main", "room"],
+      "write": ["main", "room"]
+    }
+  ]
+}

@@ -95,7 +95,7 @@ fn swarm(name: &str) -> Bench {
 }
 
 const NOT_A_REPO: &str = "is not a git repository: agents that write share it";
-const DIRTY: &str = "has changes not committed: agents that write start from its last commit, and do not see them";
+const DIRTY: &str = "has changes not committed: each agent that writes works in a copy of its last commit, without them. It can still read them here";
 
 #[test]
 fn a_project_that_is_not_a_repository_is_said_once_at_start() {

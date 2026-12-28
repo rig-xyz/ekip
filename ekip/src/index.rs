@@ -10,7 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
 /// Bump when the tables change: an index made by another version is thrown away and rebuilt.
-pub(crate) const SCHEMA: i64 = 18;
+pub(crate) const SCHEMA: i64 = 21;
 
 /// In a query over `grants`: the holder's grants still count. The key of an agent whose
 /// spawn a person undid holds grants that are valid records and count for nothing: no call
@@ -24,7 +24,9 @@ pub(crate) const SCHEMA: i64 = 18;
 /// nothing from the key it names. And a person's grants count whatever was undone of that
 /// key, before or after it was named a person's: the rule is asked of the index as it
 /// stands, so it holds whichever record's clock came first.
-pub(crate) const HOLDS: &str = "holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id
+///
+/// Nor does a grant a tainted session wrote (`waits`): it is a valid record too.
+pub(crate) const HOLDS: &str = "NOT waits AND holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id
     WHERE a.key NOT IN (SELECT key FROM persons)
       AND EXISTS (SELECT 1 FROM proofs p WHERE p.agent = a.id AND p.by = a.key)
       AND a.seq = (SELECT MIN(b.seq) FROM agents b WHERE b.key = a.key AND EXISTS (SELECT 1 FROM proofs q WHERE q.agent = b.id AND q.by = b.key)))";
@@ -44,15 +46,16 @@ CREATE INDEX events_at ON events(ms, c);
 CREATE INDEX events_blob ON events(blob) WHERE blob IS NOT NULL;
 CREATE TABLE tags(tag TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(tag, seq)) WITHOUT ROWID;
 CREATE TABLE refs(ref TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(ref, seq)) WITHOUT ROWID;
-CREATE TABLE rejected(by TEXT NOT NULL, n INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(by, n)) WITHOUT ROWID;
+CREATE TABLE rejected(by TEXT NOT NULL, n INTEGER NOT NULL, reason TEXT NOT NULL, ms INTEGER, c INTEGER, PRIMARY KEY(by, n)) WITHOUT ROWID;
+CREATE INDEX rejected_at ON rejected(ms, c) WHERE ms IS NOT NULL;
 CREATE TABLE spaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, rule TEXT NOT NULL, owner TEXT) WITHOUT ROWID;
 CREATE TABLE grants(id TEXT PRIMARY KEY, giver TEXT NOT NULL, holder TEXT NOT NULL, what TEXT NOT NULL,
-                    space TEXT, pass INTEGER NOT NULL, bodies TEXT, scripts INTEGER NOT NULL DEFAULT 0, spaces INTEGER, sealed_only INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL) WITHOUT ROWID;
+                    space TEXT, pass INTEGER NOT NULL, bodies TEXT, scripts INTEGER NOT NULL DEFAULT 0, spaces INTEGER, sealed_only INTEGER NOT NULL DEFAULT 0, waits INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX grants_holder ON grants(holder);
 CREATE TABLE persons(id TEXT PRIMARY KEY, key TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE subs(id TEXT PRIMARY KEY, by TEXT NOT NULL, filter TEXT, timer INTEGER, cursor TEXT, repeat INTEGER NOT NULL, count INTEGER) WITHOUT ROWID;
 CREATE TABLE unsubs(of TEXT PRIMARY KEY, id TEXT NOT NULL, by TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE ceilings(id TEXT PRIMARY KEY, per_day INTEGER NOT NULL, day_starts INTEGER NOT NULL, reserve INTEGER NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE ceilings(id TEXT PRIMARY KEY, per_day INTEGER, day_starts INTEGER NOT NULL, reserve INTEGER NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE budgets(id TEXT PRIMARY KEY, per_day INTEGER NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE adapters(id TEXT PRIMARY KEY, key TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX adapters_key ON adapters(key);
@@ -127,6 +130,8 @@ pub(crate) enum Effect {
     Sub { filter: Option<String>, timer: Option<u64>, cursor: Option<String>, repeat: bool, count: Option<u64> },
     /// Step 4: a subscription stops.
     Unsub { of: String },
+    /// Format 4: the ceiling is lifted.
+    NoCeiling,
     /// Step 4: what a day may spend.
     Ceiling { per_day: u64, day_starts: u64, reserve: u64 },
     Budget { per_day: u64 },
@@ -169,6 +174,72 @@ pub(crate) struct Held {
     pub scripts: bool,
     /// Step 6d: on a space grant: how many spaces its holder may make.
     pub spaces: Option<u64>,
+}
+
+/// A grant a tainted session wrote. It counts for nothing: a person who wants it gives the same.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WaitingGrant {
+    pub id: String,
+    pub by: String,
+    pub to: String,
+    pub what: What,
+    pub space: Option<String>,
+    pub pass: bool,
+    pub bodies: Option<Vec<String>>,
+    pub scripts: bool,
+    pub spaces: Option<u64>,
+    /// Limited to sealed agents, for a receiver that is not sealed itself: a grant from a person
+    /// has no such limit.
+    pub sealed_only: bool,
+}
+
+impl WaitingGrant {
+    /// What a person runs to give the same, or none when `ekip grant` cannot say these terms.
+    /// Every word is an id, a number or a body's name.
+    pub fn command(&self) -> Option<String> {
+        if !self.not_said().is_empty() {
+            return None;
+        }
+        let mut line = format!("{} grant {} --to {}", crate::NAME, self.what.as_str(), self.to);
+        if let Some(space) = &self.space {
+            line += &format!(" --in {space}");
+        }
+        for body in self.bodies.iter().flatten() {
+            // with `=`, since the name of a body may start with a dash
+            line += &format!(" --body={body}");
+        }
+        if let Some(cap) = self.spaces {
+            line += &format!(" --cap {cap}");
+        }
+        for (_, flag) in [(self.scripts, " --scripts"), (self.pass, " --pass")].iter().filter(|f| f.0) {
+            line += flag;
+        }
+        Some(line + " --as <you>")
+    }
+
+    /// What to tell a person who wants it given: the command, or why there is none and what to
+    /// do instead.
+    pub fn how(&self) -> String {
+        match self.command() {
+            Some(command) => format!("to give the same, a person runs `{command}`"),
+            None => format!("`{} grant` cannot give it as asked. {}", crate::NAME, self.not_said().join(" ")),
+        }
+    }
+
+    /// The terms `ekip grant` has no words for. Leaving one out would give more than was asked.
+    fn not_said(&self) -> Vec<String> {
+        let mut why = Vec::new();
+        if self.bodies.as_ref().is_some_and(Vec::is_empty) {
+            why.push(match self.scripts {
+                true => "It allows script agents and no body, and a grant that names no body allows every body. Instead, a person can choose the bodies to allow and name each with --body, beside --scripts.".to_string(),
+                false => "It allows no body, so it would let nothing be spawned, and a grant that names no body allows every body. It can be left as it is. To allow some, a person names each with --body.".to_string(),
+            });
+        }
+        if self.sealed_only && matches!(self.what, What::Spawn | What::Root) {
+            why.push(format!("It is limited to sealed agents, and a person's grant to this agent is not. Instead, a person can spawn a sealed agent (`{} spawn --sealed`) and give it the right: all it spawns is sealed.", crate::NAME));
+        }
+        why
+    }
 }
 
 /// Does a spawn grant limited to `have` cover `want`? No limit covers everything; a limit
@@ -289,7 +360,7 @@ impl Kernel {
                         chain.push(line.event.id.clone());
                         read.push(Read { n: n as u64, event: line.event, stamp: line.stamp });
                     }
-                    Err(why) => self.reject(&seen.by, n as u64, why)?,
+                    Err(why) => self.reject(&seen.by, n as u64, why, None)?,
                 }
             }
             match went_backwards(seen_before.get(&seen.by), &chain) {
@@ -321,7 +392,9 @@ impl Kernel {
             };
             if !format.is_some_and(|f| READS.contains(&f)) {
                 let found = format.map(|f| f.to_string()).unwrap_or_else(|| "an unknown format".to_string());
-                return bad(format!("this swarm is written in format {found}, and this build reads formats 2 and 3"));
+                // which release first reads a later format, no build can know: the latest does
+                let newer = if format.is_some_and(|f| f > FORMAT) { ". A newer ekip wrote it: install the latest release (`curl -fsSL https://ekip.sh/install.sh | sh`)" } else { "" };
+                return bad(format!("this swarm is written in format {found}, and ekip {} reads formats 2, 3 and 4{newer}", env!("CARGO_PKG_VERSION")));
             }
         }
         self.set_heads(seen_now);
@@ -330,36 +403,73 @@ impl Kernel {
             .iter()
             .map(|r| {
                 let e = &r.event;
-                // what an event depends on is all in its envelope: no body is read to order events
+                // what an event depends on is all in its envelope; its body only says whether it stands
                 let mut deps: Vec<&str> = e.refs.iter().map(String::as_str).collect();
                 deps.extend(e.prev.as_deref());
                 deps.extend(e.via.as_deref());
                 deps.push(&e.space);
+                // the root says which records there are, so it comes before everything
+                deps.push(&self.root);
                 Node { id: &e.id, by: &e.by, at: e.at, deps }
             })
             .collect();
         let mut seq = 0;
-        for i in merge::order(&nodes) {
+        // A line that can never be allowed is left out as soon as what it names is placed, so its
+        // clock holds back nothing that names it: the live index does not know it is there.
+        let stands = |i: usize| {
             let r = &read[i];
             match self.check(&r.event) {
+                Err(Error::Refused(why)) if why != Refusal::NotUnderstood && !self.may_yet_stand(&r.event)? => {
+                    self.reject(&r.event.by, r.n, &format!("not allowed: {why}"), None)?;
+                    Ok(false)
+                }
+                Ok(_) | Err(Error::Refused(_)) => Ok(true),
+                Err(other) => Err(other),
+            }
+        };
+        merge::walk(&nodes, stands, |i| {
+            let r = &read[i];
+            // an event in a space is judged by what it names alone, so once was enough; a record
+            // of the kernel is judged again at its own place in the order
+            let checked = if r.event.space == KERNEL_SPACE { self.check(&r.event) } else { Ok(Effect::None) };
+            match checked {
                 Ok(effect) => {
                     seq += 1;
                     let (origin, tainted, stamped) = self.effective(r.stamp.as_ref());
-                    self.apply(seq, r.n, &r.event, origin, tainted, stamped, &effect)?;
+                    self.apply(seq, r.n, &r.event, origin, tainted, stamped, &effect)
                 }
                 Err(Error::Refused(Refusal::NotUnderstood)) => {
                     self.conn.execute("INSERT INTO unknown(by, n) VALUES(?1, ?2)", params![r.event.by, r.n as i64])?;
+                    Ok(())
                 }
-                Err(Error::Refused(why)) => self.reject(&r.event.by, r.n, &format!("not allowed: {why}"))?,
-                Err(other) => return Err(other),
+                Err(Error::Refused(why)) => self.reject(&r.event.by, r.n, &format!("not allowed: {why}"), Some(r.event.at)),
+                Err(other) => Err(other),
             }
-        }
+        })?;
         self.mark()
     }
 
-    fn reject(&self, by: &str, n: u64, why: &str) -> Result<()> {
-        self.conn.prepare_cached("INSERT INTO rejected(by, n, reason) VALUES(?1, ?2, ?3)")?.execute(params![by, n as i64, why])?;
+    /// `at` is the clock of a line that was refused in its place in the order, and so may have
+    /// held back others. `admit` counts it; a line without one had no part in the order.
+    fn reject(&self, by: &str, n: u64, why: &str, at: Option<At>) -> Result<()> {
+        self.conn.prepare_cached("INSERT INTO rejected(by, n, reason, ms, c) VALUES(?1, ?2, ?3, ?4, ?5)")?.execute(params![by, n as i64, why, at.map(|a| a.0 as i64), at.map(|a| a.1)])?;
         Ok(())
+    }
+
+    /// May a record that is refused now still be allowed at its own place in the order? Only the
+    /// two that are judged also by what they do not name: a space, by how many its maker and all
+    /// agents have made, and a promotion, by the kinds its outbox was last given. And only when
+    /// the writer holds what either takes. All else is judged by what the record names alone.
+    fn may_yet_stand(&self, e: &Event) -> Result<bool> {
+        let Body::Text(text) = &e.body else { return Ok(false) };
+        Ok(match serde_json::from_str::<Op>(text) {
+            Ok(Op::Space { .. }) if e.space == KERNEL_SPACE => match &e.via {
+                Some(via) => self.grant(via)?.is_some_and(|g| g.holder == e.by && g.what == What::Space),
+                None => false,
+            },
+            Ok(Op::Promote { .. }) if e.space == KERNEL_SPACE => self.root_person(e)?,
+            _ => false,
+        })
     }
 
     fn lose(&self, by: &str, why: &str) -> Result<()> {
@@ -385,6 +495,30 @@ impl Kernel {
                 Ok(Held { holder: r.get(0)?, what: What::parse(&r.get::<_, String>(1)?), space: r.get(2)?, pass: r.get(3)?, bodies: bodies.and_then(|b| serde_json::from_str(&b).ok()), scripts: r.get(5)?, spaces: r.get::<_, Option<i64>>(6)?.map(|n| n as u64), giver: r.get(7)?, sealed_only: r.get(8)? })
             })
             .optional()?)
+    }
+
+    /// The grants that wait for a person, oldest first: written by a tainted session, and not
+    /// given by a person in the same terms. One to an agent that was undone waits for nothing.
+    pub fn waiting_grants(&self) -> Result<Vec<WaitingGrant>> {
+        self.tx(|| {
+            let mut q = self.conn.prepare_cached(
+                "SELECT id, giver, holder, what, space, pass, bodies, scripts, spaces, sealed_only FROM grants g
+                  WHERE waits AND holder NOT IN (SELECT a.key FROM agents a JOIN undone u ON u.undid = a.id)
+                    AND NOT EXISTS (SELECT 1 FROM grants p WHERE p.giver IN (SELECT key FROM persons) AND p.holder = g.holder AND p.what = g.what AND p.space IS g.space
+                                       AND p.pass >= g.pass AND p.bodies IS g.bodies AND p.scripts = g.scripts AND p.spaces IS g.spaces)
+                  ORDER BY seq",
+            )?;
+            let rows = q.query_map([], |r| {
+                let bodies: Option<String> = r.get(6)?;
+                Ok(WaitingGrant { id: r.get(0)?, by: r.get(1)?, to: r.get(2)?, what: What::parse(&r.get::<_, String>(3)?), space: r.get(4)?, pass: r.get(5)?, bodies: bodies.and_then(|b| serde_json::from_str(&b).ok()), scripts: r.get(7)?, spaces: r.get::<_, Option<i64>>(8)?.map(|n| n as u64), sealed_only: r.get(9)? })
+            })?;
+            let mut waiting: Vec<WaitingGrant> = rows.collect::<rusqlite::Result<_>>()?;
+            for g in waiting.iter_mut().filter(|g| g.sealed_only) {
+                // a sealed receiver spawns only sealed agents on any grant
+                g.sealed_only = !self.sealed_key(&g.to)?;
+            }
+            Ok(waiting)
+        })
     }
 
     pub(crate) fn space(&self, id: &str) -> Result<Option<(Rule, Option<String>)>> {
@@ -594,8 +728,12 @@ impl Kernel {
             || (matches!(op, Op::Undo { .. }) && e.via.is_none())
             // open by default, slice 3
             || matches!(op, Op::Agent { sealed: Some(_), .. } | Op::Agent { writes: Some(_), .. });
-        if step5 && self.root_format()? < 3 {
+        let format = self.root_format()?;
+        if step5 && format < 3 {
             return Err(Refusal::Malformed("a record of format 3, in a swarm of format 2").into());
+        }
+        if matches!(op, Op::NoCeiling {}) && format < 4 {
+            return Err(Refusal::Malformed("a record of format 4, in an older swarm").into());
         }
         match op {
             Op::Root { format } => {
@@ -764,6 +902,11 @@ impl Kernel {
                 if script.as_ref().is_some_and(|item| !is_hash(item)) {
                     return Err(Refusal::Malformed("a script is named by the hash of a stored item").into());
                 }
+                if let Some(item) = script.as_ref().filter(|_| format >= 4) {
+                    if !self.script_named(e, item)? {
+                        return Err(Refusal::Malformed("a script agent's record names in refs the item, an event that carries it, and the grant its writer reads that event with").into());
+                    }
+                }
                 if !is_hash(&key) || !crate::agent::name_ok(&body) || seed.len() > crate::kernel::INLINE_MAX {
                     return Err(Refusal::Malformed("an agent names a key and a body, and its seed fits in a line").into());
                 }
@@ -886,6 +1029,12 @@ impl Kernel {
                     return Err(Refusal::Malformed("a budget is at most 2^53 - 1 tokens").into());
                 }
                 Ok(Effect::Budget { per_day })
+            }
+            Op::NoCeiling {} => {
+                if !self.root_person(e)? {
+                    return Err(Refusal::NotPerson.into());
+                }
+                Ok(Effect::NoCeiling)
             }
             Op::Ceiling { per_day, day_starts, reserve } => {
                 if !self.root_person(e)? {
@@ -1033,6 +1182,31 @@ impl Kernel {
         }
     }
 
+    /// Format 4: do the `refs` of a script agent's record show that its writer could fetch the
+    /// item? They name it, an event that is it or carries it (its body, or in its own `refs`),
+    /// and a grant of the writer's to read that event's space. By what is named alone, so every
+    /// node judges it the same; whose stamp the event has is this node's to know, and no rule.
+    fn script_named(&self, e: &Event, item: &str) -> Result<bool> {
+        if !e.refs.iter().any(|r| r == item) {
+            return Ok(false);
+        }
+        let mut held = Vec::new();
+        for id in &e.refs {
+            held.extend(self.grant(id)?.filter(|g| g.holder == e.by));
+        }
+        for id in &e.refs {
+            let space: Option<String> = self
+                .conn
+                .prepare_cached("SELECT v.space FROM events v WHERE v.id = ?1 AND (v.id = ?2 OR v.blob = ?2 OR EXISTS(SELECT 1 FROM refs r WHERE r.ref = ?2 AND r.seq = v.seq))")?
+                .query_row([id.as_str(), item], |r| r.get(0))
+                .optional()?;
+            if space.is_some_and(|space| held.iter().any(|g| g.what == What::Root || (g.what == What::Read && g.space.as_ref() == Some(&space)))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// An admit or a refuse names in refs a claim in its gate's space, and the gate.
     fn judged(&self, e: &Event, claim: &str, gate: &str) -> Result<()> {
         let space: Option<String> = self.conn.prepare_cached("SELECT space FROM gates WHERE id = ?1")?.query_row([gate], |r| r.get(0)).optional()?;
@@ -1076,6 +1250,29 @@ impl Kernel {
         Ok(root)
     }
 
+    /// Is this grant one that counts for nothing (`HOLDS`), because a tainted session wrote it? It
+    /// may have been asked for by what the session read. A person who wants it gives the same.
+    /// Asked where the record is placed, live and in a rebuild alike, from the stamp and what came
+    /// before it.
+    ///
+    /// Two are left out, or a tainted session could no longer delegate: a grant an agent gives
+    /// itself (its journal, a space it made), and one to an agent the giver itself spawned while
+    /// tainted. That is what a spawn hands its child, and the child starts every session tainted,
+    /// so what it passes on to others waits in turn.
+    fn grant_waits(&self, e: &Event, to: &str, origin: Origin, tainted: bool) -> Result<bool> {
+        if !(tainted || origin == Origin::Outside) || to == e.by || self.person_record(&e.by)?.is_some() {
+            return Ok(false);
+        }
+        let own_tainted_child: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agents a JOIN proofs p ON p.agent = a.id AND p.by = a.key JOIN events v ON v.id = a.id
+                  WHERE a.key = ?1 AND a.by = ?2 AND (v.tainted OR v.origin = 'outside'))",
+            )?
+            .query_row([to, &e.by], |r| r.get(0))?;
+        Ok(!own_tainted_child)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply(&self, seq: i64, n: u64, e: &Event, origin: Origin, tainted: bool, stamped: bool, effect: &Effect) -> Result<()> {
         self.conn
@@ -1105,17 +1302,17 @@ impl Kernel {
         for r in &e.refs {
             self.conn.prepare_cached("INSERT OR IGNORE INTO refs(ref, seq) VALUES(?1, ?2)")?.execute(params![r, seq])?;
         }
-        let grant = |holder: &str, what: What, space: &Option<String>, pass: bool, bodies: Option<String>, scripts: bool, spaces: Option<u64>, sealed_only: bool| {
+        let grant = |holder: &str, what: What, space: &Option<String>, pass: bool, bodies: Option<String>, scripts: bool, spaces: Option<u64>, sealed_only: bool, waits: bool| {
             self.conn.execute(
-                "INSERT INTO grants(id, giver, holder, what, space, pass, bodies, scripts, spaces, sealed_only, seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![e.id, e.by, holder, what.as_str(), space, pass, bodies, scripts, spaces.map(|n| n as i64), sealed_only, seq],
+                "INSERT INTO grants(id, giver, holder, what, space, pass, bodies, scripts, spaces, sealed_only, waits, seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![e.id, e.by, holder, what.as_str(), space, pass, bodies, scripts, spaces.map(|n| n as i64), sealed_only, waits, seq],
             )
         };
         let person = |key: &str| self.conn.execute("INSERT INTO persons(id, key, seq) VALUES(?1, ?2, ?3)", params![e.id, key, seq]);
         match effect {
             Effect::None => {}
             Effect::Root => {
-                grant(&e.by, What::Root, &None, true, None, false, None, false)?;
+                grant(&e.by, What::Root, &None, true, None, false, None, false, false)?;
                 person(&e.by)?;
             }
             Effect::Person { key } => {
@@ -1125,7 +1322,7 @@ impl Kernel {
                 self.conn.execute("INSERT INTO spaces(id, name, rule, owner) VALUES(?1, ?2, ?3, ?4)", params![e.id, name, rule.as_str(), owner])?;
             }
             Effect::Grant { holder, what, space, pass, bodies, scripts, spaces, sealed_only } => {
-                grant(holder, *what, space, *pass, bodies.as_ref().map(serde_json::to_string).transpose()?, *scripts, *spaces, *sealed_only)?;
+                grant(holder, *what, space, *pass, bodies.as_ref().map(serde_json::to_string).transpose()?, *scripts, *spaces, *sealed_only, self.grant_waits(e, holder, origin, tainted)?)?;
             }
             Effect::Sub { filter, timer, cursor, repeat, count } => {
                 self.conn.execute("INSERT INTO subs(id, by, filter, timer, cursor, repeat, count) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![e.id, e.by, filter, timer.map(|t| t as i64), cursor, repeat, count.map(|n| n as i64)])?;
@@ -1135,6 +1332,9 @@ impl Kernel {
             }
             Effect::Budget { per_day } => {
                 self.conn.execute("INSERT INTO budgets(id, per_day, seq) VALUES(?1, ?2, ?3)", params![e.id, *per_day as i64, seq])?;
+            }
+            Effect::NoCeiling => {
+                self.conn.execute("INSERT INTO ceilings(id, per_day, day_starts, reserve, seq) VALUES(?1, NULL, 0, 0, ?2)", params![e.id, seq])?;
             }
             Effect::Ceiling { per_day, day_starts, reserve } => {
                 self.conn.execute("INSERT INTO ceilings(id, per_day, day_starts, reserve, seq) VALUES(?1, ?2, ?3, ?4, ?5)", params![e.id, *per_day as i64, *day_starts as i64, *reserve as i64, seq])?;
@@ -1264,10 +1464,12 @@ impl Kernel {
             let line = Line { event: e.clone(), stamp: Some(Stamp::sign(&self.node, &e.id, origin, tainted)) };
             let seq: i64 = self.conn.prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM events")?.query_row([], |r| r.get(0))?;
             // Last in the merged order, unless an event further ahead in time is already there:
-            // then its place is found by reading the files again, once the call is done.
+            // then its place is found by reading the files again, once the call is done. So too
+            // for a line that was refused in its place: what waits for it goes after it. A line
+            // that could never be allowed is not looked at. An accepted one is, whoever wrote it.
             let later: bool = self
                 .conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE (ms, c) >= (?1, ?2))")?
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE (ms, c) >= (?1, ?2)) OR EXISTS(SELECT 1 FROM rejected WHERE ms IS NOT NULL AND (ms, c) >= (?1, ?2))")?
                 .query_row(params![e.at.0 as i64, e.at.1], |r| r.get(0))?;
             self.apply(seq, own.lines as u64, &e, origin, tainted, true, &effect)?;
             self.conn

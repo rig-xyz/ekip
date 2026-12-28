@@ -1,0 +1,25 @@
+{
+  "name": "quality",
+  "description": "Maps what the project promises, questions one area at a time, and has every finding repeated by an agent that did not make it. A script starts the lead within 30 seconds. It goes on until you stop it, and tells you in #main what is worth knowing",
+  "spaces": [{ "name": "desk" }, { "name": "grid" }, { "name": "map" }, { "name": "changes" }, { "name": "artifacts" }],
+  "items": [
+    { "space": "desk", "file": "protocol.md", "tags": ["reference", "protocol"] },
+    { "space": "desk", "file": "survey.md", "tags": ["reference", "survey"] },
+    { "space": "desk", "file": "paths.md", "tags": ["reference", "paths"] },
+    { "space": "desk", "file": "review.md", "tags": ["reference", "review"] },
+    { "space": "desk", "file": "pulse.py", "tags": ["script", "pulse"] }
+  ],
+  "watches": [
+    { "script": { "item_file": "pulse.py", "interpreter": "python" }, "every_ms": 30000, "space": "grid" }
+  ],
+  "agents": [
+    {
+      "name": "lead",
+      "lead": true,
+      "seed": "lead.md",
+      "wakes_on": { "space": "grid", "tags": ["cmd"] },
+      "read": ["main", "desk", "grid", "map", "changes", "artifacts"],
+      "write": ["main", "desk", "grid", "map", "changes", "artifacts"]
+    }
+  ]
+}

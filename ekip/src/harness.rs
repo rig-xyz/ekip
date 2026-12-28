@@ -31,7 +31,7 @@ pub fn adapter(folder: &Path, package: &str) -> PathBuf {
 /// A program on the person's PATH, as a full path with no link in it.
 fn on_path(name: &str) -> Result<PathBuf> {
     let found = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|candidate| candidate.is_file()));
-    let Some(found) = found else { return Err(Error::Bad(format!("no program named \"{name}\" is on your PATH: say where it is"))) };
+    let Some(found) = found else { return Err(Error::Bad(format!("no program named \"{name}\" is on your PATH: install it, or give its path where the command takes one"))) };
     Ok(std::fs::canonicalize(found)?)
 }
 

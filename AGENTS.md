@@ -35,9 +35,9 @@ outranks anything written here.
   files go in order, not side by side.
 - The title says what the change does, in plain words. The body says what changed and why,
   which checks you ran, and what is not tested.
-- Nothing on GitHub checks a pull request: CI here is started by hand, for a release. The
-  checks above, run on your machine on the branch as pushed, are the only ones. Do not wait
-  for checks on GitHub.
+- GitHub runs one check on a pull request: the offline checks of the teams (`teams/check/`,
+  see its README). Clippy and the tests are started by hand there, for a release. The checks
+  above, run on your machine on the branch as pushed, are the ones that count.
 - Never push to `main`.
 
 ## Writing for the person

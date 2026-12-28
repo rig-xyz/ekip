@@ -213,6 +213,11 @@ impl Store {
         }
     }
 
+    /// Does a node of this account serve the swarm now? It holds this file for as long as it does.
+    pub fn is_served(&self) -> bool {
+        fs::File::open(self.state.join("serving")).is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+    }
+
     fn key_path(&self, name: &str) -> Result<PathBuf> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return bad(format!("\"{name}\" is not a usable name: letters, digits, dot, dash and underscore only"));

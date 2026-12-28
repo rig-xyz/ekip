@@ -163,6 +163,11 @@ pub enum Note {
     /// Step 6c: an agent's claims at a gate were refused so many times in a row that a refusal
     /// no longer wakes it. Said once each time it becomes so.
     Stuck { agent: String, gate: String, refused: u64 },
+    /// A tainted session passed a permission on: it gives nothing until a person gives the same.
+    GrantWaits { agent: String, grant: String },
+    /// So many wakes of this agent in a row failed before doing anything that the node no longer
+    /// tries it again: it waits for a person. Said each time a wake leaves it so.
+    GaveUp { agent: String, tries: u32 },
     /// Slice 2: an agent that writes was given a worktree, had it taken back or removed, or
     /// left changes the node committed on its branch.
     Worktree { agent: String, what: String },
@@ -182,7 +187,9 @@ impl std::fmt::Display for Note {
             Note::Judged { claim, admitted: true, .. } => write!(f, "admitted {claim}: its check passed"),
             Note::Judged { claim, admitted: false, why } => write!(f, "did not admit {claim}: {}", why.as_deref().unwrap_or("")),
             Note::Worktree { agent, what } => write!(f, "{agent} {what}"),
+            Note::GaveUp { agent, tries } => write!(f, "{agent} failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why its last session failed (its harness's sign-in, its model's name), then wake it (`{} wake`)", crate::NAME),
             Note::Stuck { agent, gate, refused } => write!(f, "{agent} is stuck on the gate {gate}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it (`{} wake`)", crate::NAME),
+            Note::GrantWaits { agent, .. } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you give it yourself (`{} holds` shows it, and what to do)", crate::NAME),
             Note::Scripts { opened, per_day } => write!(f, "script bodies opened {opened} sessions today, of {per_day} a day: no new one opens but one a person causes, until the day turns"),
             Note::Budget { used, per_day } => write!(f, "the day's budget is spent ({used} of {per_day} tokens, as the harnesses reported them): no new session opens but one a person causes, until the day turns or a person raises it (`{} budget <tokens>/day`)", crate::NAME),
             Note::Ceiling { spent, per_day } => write!(f, "the day's ceiling is all but spent ({spent} of {per_day} millionths of a dollar): no new session opens until the day turns or a person raises it (`{} ceiling`)", crate::NAME),
@@ -321,7 +328,7 @@ pub struct Node {
     /// Consecutive untaken `Failed` closes (0 turns, 0 tool calls, 0 writes) per agent, kept
     /// across retries so exponential backoff grows until a session actually runs.
     untaken_failures: HashMap<String, u32>,
-    // An unused one-shot must not loop on a refusal.
+    // An unused one-shot must not loop on a refusal, nor on a wake that never does anything.
     // Only a new person-triggered wake can resume it.
     needs_review: HashSet<String>,
     /// Harnesses whose last session here, open or sealed, failed because the harness was
@@ -349,6 +356,8 @@ pub struct Node {
     told_scripts: Option<u64>,
     /// Step 6c: the agents and gates the node said were stuck, while they are.
     told_stuck: std::collections::HashSet<(String, String)>,
+    /// The grants waiting for a person that the node has said wait, or found waiting at its start.
+    told_grants: std::collections::HashSet<String>,
     /// Step 4: each watched folder as last looked at, by folder and space, and when the next
     /// look is due.
     watched: HashMap<(PathBuf, String), crate::watch::Baseline>,
@@ -541,6 +550,8 @@ impl Node {
         let mut worktrees = Worktrees::load(&k.store.state);
         let cleaned = worktrees.clean();
         let base_limits = (options.max_agents, options.wake.max_running, options.caps.mentions);
+        // said once, by the node that saw them written; `holds` and Pulse keep showing them
+        let told_grants = k.waiting_grants()?.into_iter().map(|g| g.id).collect();
         let mut node = Node {
             worktrees,
             release_after: HashMap::new(),
@@ -569,6 +580,7 @@ impl Node {
             told_budget: None,
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
+            told_grants,
             watched: HashMap::new(),
             offline: HashMap::new(),
             gapped: HashSet::new(),
@@ -594,12 +606,15 @@ impl Node {
         node.sweep();
         // Recreate stops and provider retry windows from the latest signed close.
         let mut seen = HashSet::new();
-        for sat in node.k.sessions()?.into_iter().rev() {
+        let sessions = node.k.sessions()?;
+        for sat in sessions.iter().rev() {
             if !seen.insert(sat.agent.clone()) || sat.how != Some(How::Failed) || !crate::agent::did_nothing(&sat.usage) {
                 continue;
             }
             if let Some((_,key)) = node.k.agent(&sat.agent)? {
-                if let Ok(signal) = node.k.session_signal(&sat, &key) {
+                if node.k.needs_review(&sessions, &sat.agent, &key).unwrap_or(false) {
+                    node.needs_review.insert(sat.agent.clone());
+                } else if let Ok(signal) = node.k.session_signal(sat, &key) {
                     if signal.no_work {
                         node.restore_retry(&sat.agent, signal.outcome);
                     }
@@ -615,9 +630,7 @@ impl Node {
     }
 
     fn restore_retry(&mut self, agent: &str, outcome: crate::recovery::Outcome) {
-        if outcome.review() {
-            self.needs_review.insert(agent.to_owned());
-        } else if let Some(at) = outcome.retry_at_ms.filter(|at| *at > self.now()) {
+        if let Some(at) = outcome.retry_at_ms.filter(|at| *at > self.now()) {
             let at = at.min(self.now().saturating_add(PROVIDER_HOLD_MAX_MS));
             self.held.insert(agent.to_owned(), (1, at, "provider retry window".into()));
         }
@@ -966,12 +979,7 @@ impl Node {
         let Some(interpreter) = declared.get(&agent.body) else { return Err(format!("no interpreter named \"{}\" is declared on this node", agent.body)) };
         let mut read = interpreter.read.clone();
         read.push(interpreter.path.clone());
-        // a Python runs isolated (`-I`): the files in the script's folder, the user's site
-        // packages and the PYTHON variables cannot stand in for the standard library
-        let mut argv = vec![interpreter.path.display().to_string()];
-        if is_python(&interpreter.path) {
-            argv.push("-I".to_string());
-        }
+        let mut argv = interpreter.command();
         argv.push("script".to_string());
         Ok(Spec { read, caps: body::Limits { ms: Some(SCRIPT_MS), ..body::Limits::default() }, habitat: Some(Profile::Sealed), ..Spec::command(argv, BTreeMap::new()) })
     }
@@ -1031,7 +1039,7 @@ impl Node {
                     Ok(key) => {
                         let mut triggers = self.k.triggers(&agent, &key)?;
                         if self.needs_review.contains(&agent.id) {
-                            triggers.retain(|t| matches!(t, Trigger::Event { person: true, .. }));
+                            self.k.keep_a_persons_news(&agent.id, &mut triggers)?;
                         }
                         let rested = self.k.last_wake(&agent.id)?.and_then(|wake| wake.closed_at);
                         found.push(Found { agent, triggers, rested });
@@ -1083,6 +1091,11 @@ impl Node {
             }
         }
         self.told_stuck = stuck_now;
+        for g in self.k.waiting_grants()? {
+            if self.told_grants.insert(g.id.clone()) {
+                self.notes.push(Note::GrantWaits { agent: g.by, grant: g.id });
+            }
+        }
         // the day, as the log says it, under what open sessions spend and hold
         let day = self.k.day(now)?;
         self.ledger.set(day.ceiling, day.spent);
@@ -1743,12 +1756,16 @@ impl Node {
         // A model session that failed before doing anything (0 turns, 0 tool calls, 0 writes)
         // does not spend a one-shot subscription. If the agent still has live subscriptions that
         // can auto-re-fire, hold it back with exponential backoff so a persistent transport/API
-        // outage cannot tight-loop; if it is unarmed, don't block an explicit person retry.
+        // outage cannot tight-loop; if it is unarmed, don't block an explicit person retry. After
+        // a refusal, or `EMPTY_WAKES_MAX` of these in a row, only a person wakes it again.
         let untaken_fail = how == How::Failed
             && crate::agent::did_nothing(&usage)
             && !self.k.agent_wrote_during(&live.agent.key, &live.wake)?;
-        if untaken_fail && outcome.review() {
-            self.restore_retry(&live.agent.id, outcome);
+        if untaken_fail && self.k.needs_review(&self.k.sessions()?, &live.agent.id, &live.agent.key)? {
+            self.needs_review.insert(live.agent.id.clone());
+            if !outcome.review() {
+                self.notes.push(Note::GaveUp { agent: live.agent.key.clone(), tries: crate::recovery::EMPTY_WAKES_MAX });
+            }
         } else if untaken_fail && !unarmed {
             let failures = self.untaken_failures.get(&live.agent.id).copied().unwrap_or(0) + 1;
             self.untaken_failures.insert(live.agent.id.clone(), failures);
@@ -2634,7 +2651,7 @@ mod prices_tests {
 /// Step 6d: is this interpreter a Python 3, by its file's name: `python`, `python3`, `python3.12`,
 /// a free-threaded `python3.13t`, each maybe with `.exe`. Not `python2.7`, which has no `-I`, and
 /// not a wrapper such as `python-wrapper.sh`, which may not hand `-I` on.
-fn is_python(path: &Path) -> bool {
+pub(crate) fn is_python(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let name = name.to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);

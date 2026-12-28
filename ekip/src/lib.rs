@@ -42,6 +42,7 @@ pub mod watch;
 pub mod worktree;
 
 pub use event::{At, Body, Event, Identity, Line, Origin, Stamp, Verdict, KERNEL_SPACE};
+pub use index::WaitingGrant;
 pub use kernel::{Content, Cursor, Filter, Found, Item, Kernel, Op, Rule, Session, Setup, What};
 
 /// The working name, taken from the package name in Cargo.toml and nowhere else.
@@ -52,13 +53,16 @@ pub const NAME: &str = env!("CARGO_PKG_NAME");
 /// formats it knows. Any change to what a reader must understand is a new number.
 ///
 /// Format 3 (step 5) adds the records of holds and gates: outbox, hold, answer, go, done,
-/// gate, admit, refuse. A new swarm is written in format 3.
-pub const FORMAT: u64 = 3;
+/// gate, admit, refuse.
+///
+/// Format 4 (0.2.3) adds the record that lifts the ceiling, and what a script agent's record
+/// names in `refs`. A new swarm is written in format 4.
+pub const FORMAT: u64 = 4;
 
-/// The formats this build opens. A swarm of format 2 reads and runs as before; the records
-/// of format 3 are not valid in it, so it has no holds and no gates until it is moved, and
-/// nothing moves a swarm yet.
-pub const READS: [u64; 2] = [2, 3];
+/// The formats this build opens. An older swarm reads and runs as before, and stays in its
+/// format: the records of a later one are not valid in it, so a swarm of format 2 has no holds
+/// and no gates. Nothing moves a swarm yet.
+pub const READS: [u64; 3] = [2, 3, 4];
 
 /// What `--version` prints after the program's name: the version in Cargo.toml, the commit the
 /// build was made from, and the format it writes. The commit is read from `EKIP_COMMIT` when

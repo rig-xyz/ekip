@@ -144,6 +144,9 @@ pub enum Op {
     /// new session opens once less than `reserve` is left. Written by a person who holds root,
     /// like an undo. The latest in the merged order counts.
     Ceiling { per_day: u64, day_starts: u64, reserve: u64 },
+    /// Format 4: there is no ceiling, from here until a later `ceiling`. Written as one is.
+    #[serde(rename = "no_ceiling")]
+    NoCeiling {},
     /// Step 6c: the tokens the swarm may use in a day, as its harnesses report them. Written by
     /// a person who holds root; the latest counts. Past it, only a session a person caused opens.
     Budget { per_day: u64 },
@@ -809,6 +812,37 @@ impl Kernel {
         Ok(self.conn.prepare_cached(&sql)?.query_row([hash, who], |r| r.get(0))?)
     }
 
+    /// Format 4: what a script agent's record names in `refs`, so that whoever reads the log can
+    /// check that its writer could fetch the item (`index.rs`): the item, the first event that
+    /// lets `who` fetch it as `fetchable` says, and the grant `who` reads that event's space with.
+    /// None when `who` cannot fetch it.
+    pub(crate) fn script_refs(&self, who: &str, item: &str) -> Result<Option<Vec<String>>> {
+        let carriers: Vec<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT e.id, e.space FROM events e WHERE e.id = ?1 OR (e.stamped AND (e.blob = ?1 OR EXISTS(SELECT 1 FROM refs r WHERE r.ref = ?1 AND r.seq = e.seq)))
+                  ORDER BY e.id != ?1, e.seq",
+            )?
+            .query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (carrier, space) in carriers {
+            if let Some(grant) = self.grant_for(who, What::Read, Some(&space), false)? {
+                let mut refs = vec![item.to_string(), carrier, grant];
+                refs.dedup();
+                return Ok(Some(refs));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An error, which says why, when this swarm has no record that lifts its ceiling.
+    pub fn can_lift_ceiling(&self) -> Result<()> {
+        if self.format()? < 4 {
+            return bad("this swarm was started by an ekip older than 0.2.3 (format 3 or 2), which has no record for \"no ceiling\": the ceiling stays. Set a high one instead");
+        }
+        Ok(())
+    }
+
     pub(crate) fn strings(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
         let mut q = self.conn.prepare_cached(sql)?;
         let rows = q.query_map(params_from_iter(args.iter()), |r| r.get(0))?;
@@ -1218,6 +1252,13 @@ impl Session<'_> {
         self.as_root_person(op, "only a person sets the ceiling")
     }
 
+    /// Lift the ceiling: from here on there is none. For a person who holds root, in a swarm of
+    /// format 4: an older one has no record that says it.
+    pub fn lift_ceiling(&self) -> Result<Event> {
+        self.k.can_lift_ceiling()?;
+        self.as_root_person(Op::NoCeiling {}, "only a person lifts the ceiling")
+    }
+
     /// Step 6c: set the day's budget in tokens. For a person who holds root.
     pub fn set_budget(&self, per_day: u64) -> Result<Event> {
         if per_day > MAX_SAFE {
@@ -1248,7 +1289,18 @@ impl Session<'_> {
         })
     }
 
+    /// 0.2.3: `repeat`, for an agent that is to wait for it before its first session too: a role
+    /// that has nothing to do until another one posts. The record says so with a tag; any other
+    /// subscription leaves an agent its first session at once.
+    pub fn wakes_on(&self, filter: &Filter) -> Result<Event> {
+        self.arm_tagged(Some(filter), None, None, true, None, &[crate::agent::WAITS_FIRST.to_string()])
+    }
+
     fn arm(&self, filter: Option<&Filter>, timer: Option<u64>, cursor: Option<&Cursor>, repeat: bool, count: Option<u64>) -> Result<Event> {
+        self.arm_tagged(filter, timer, cursor, repeat, count, &[])
+    }
+
+    fn arm_tagged(&self, filter: Option<&Filter>, timer: Option<u64>, cursor: Option<&Cursor>, repeat: bool, count: Option<u64>, tags: &[String]) -> Result<Event> {
         let (k, me) = (self.k, self.who.id());
         k.tx(|| {
             let mut fixed = None;
@@ -1298,7 +1350,8 @@ impl Session<'_> {
                 }
             }
             grants.extend(spaces);
-            self.record(None, &Op::Subscribe { filter: filter.cloned(), timer, cursor: cursor.map(Cursor::to_string), repeat: repeat.then_some(true), count }, &grants)
+            let op = Op::Subscribe { filter: filter.cloned(), timer, cursor: cursor.map(Cursor::to_string), repeat: repeat.then_some(true), count };
+            k.write(&self.who, KERNEL_SPACE, None, Body::Text(serde_json::to_string(&op)?), &grants, tags, None, self.tainted.get())
         })
     }
 

@@ -347,6 +347,7 @@ fn record_line(names: &Names, e: &Event) -> Option<Value> {
         Op::Undo { of } => ("undo", format!("undid {}", &of[..of.len().min(12)])),
         Op::Unsubscribe { of } => ("unsubscribe", format!("stopped the subscription {}", &of[..of.len().min(12)])),
         Op::Budget { per_day } => ("budget", format!("set the day's budget to {per_day} tokens")),
+        Op::NoCeiling {} => ("ceiling", "lifted the day's ceiling".to_string()),
         Op::Ceiling { per_day, reserve, .. } => ("ceiling", format!("set the day's ceiling to {}, keeping {} back", dollars(per_day), dollars(reserve))),
         Op::Adapter { key } => ("adapter", format!("named {} an adapter: what it writes came from outside", names.key(&key))),
         Op::Outbox { key, space, kinds } => ("outbox", format!("made {} an outbox, carried by {}, {} kinds", names.space(&space), names.key(&key), kinds.len())),
@@ -447,10 +448,10 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
         let last = sessions.iter().rev().find(|s| s.agent == agent.id);
         let running = last.is_some_and(|s| s.how.is_none());
         let last_signal = last.and_then(|s| k.session_signal(s, &agent.key).ok());
-        let needs_review = last_signal.as_ref().is_some_and(|s| s.no_work && s.outcome.review());
+        let needs_review = k.needs_review(&sessions, &agent.id, &agent.key).unwrap_or(false);
         let mut triggers = k.triggers_of(agent, &agent.key)?;
         if needs_review {
-            triggers.retain(|t| matches!(t, Trigger::Event { person: true, .. }));
+            k.keep_a_persons_news(&agent.id, &mut triggers)?;
         }
         let due: Vec<&Trigger> = triggers.iter().filter(|t| t.fired(now, &config)).collect();
         let timer = triggers.iter().filter_map(|t| t.at(&config)).filter(|at| *at > now).min();
@@ -490,6 +491,11 @@ fn pulse_as(k: &Kernel, recent: usize, trusted: bool, now: u64) -> Result<Value>
     let tainted: Vec<(String, i64, i64, i64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
     for (by, tainted, outside, all) in tainted.into_iter().filter(|_| names.known).filter(|(by, ..)| names.kind(by) != "adapter") {
         eye.push(json!({ "kind": "tainted writer", "key": by, "name": names.key(&by), "tainted": tainted, "outside": outside, "events": all }));
+    }
+    for g in k.waiting_grants()?.into_iter().filter(|_| names.known) {
+        let on = g.space.as_ref().map(|s| format!(" on {}", names.space(s))).unwrap_or_default();
+        eye.push(json!({ "kind": "a grant waits for you", "key": g.by, "name": names.key(&g.by), "grant": g.id,
+                         "why": format!("{}{on} to {}, asked for after reading outside content, gives nothing until a person gives it: {}", g.what.as_str(), names.key(&g.to), g.how()) }));
     }
     // step 6c: an agent stuck on a gate: a refusal no longer wakes it
     for agent in &agents {

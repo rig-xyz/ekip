@@ -243,10 +243,26 @@ is still a link: it is signed and chained, only not permitted.
 **Pass 2, all kept events together, in merged order.**
 
 The merged order is defined over the events kept by pass 1. An event depends on the events whose
-ids appear in its `prev`, `refs`, `via` and `in`, when those are among the kept events. That is
-all: no body is read to order events. Start with nothing placed. Repeatedly, among the events whose
+ids appear in its `prev`, `refs`, `via` and `in`, when those are among the kept events. Those
+dependencies are read from the envelope alone. Whether an event is allowed is judged from its body
+too, and one that can never be allowed has no place (below). Start with nothing placed. Repeatedly, among the events whose
 dependencies are all placed, place the one with the smallest `(at[0], at[1], by, id)`, comparing
 `by` and `id` as byte strings. A cycle cannot occur, since an id is a hash of the ids it names.
+The root is placed first.
+
+An event that can never be allowed is left out as soon as its dependencies are placed, without
+waiting for its turn by the clock, and what names it no longer waits for it. (Until 0.2.2 it kept
+its place. The index as it is written never knew of it, so an allowed event that named one with a
+clock far ahead sat in one place live and in another after a rebuild, and the last budget set
+could change.) Two records are judged also by what they do not name: a space an agent makes, by
+how many there are, and a promotion, by the kinds its outbox was last given. Refused, from a writer
+who holds the grant either takes, such a record keeps its turn, and the node reads the files again
+after a write that belongs before it. No other refused line causes that. An accepted one dated
+ahead does, and some take no grant (a timer): `review/BACKLOG.md`. (`tests/order_live.rs`)
+
+The signed lines and the format did not change with this in 0.2.3, and what they are read as can:
+the first open builds the index again, and a swarm whose rebuilt index gave one budget, ceiling or
+grant may give another, the one the running node had. An older build still reads the old order.
 
 When every writer's clock was ahead of everything it had read, this is the order of the hybrid
 clocks. When a clock was behind, an event still comes after what it refers to. Wall time alone
@@ -3813,9 +3829,8 @@ it would check); and checks are declared on a node by a person, not by an agent.
 - **Track record and promotion**: built in part 3, below.
 - **Model verifiers** and the `verdict` field, as above.
 - **Batches** of delayed actions: each leaves on its own deadline.
-- **Kernel records a tainted session writes** (a grant, a subscription, a lens, a spawn) are
-  obeyed as before, and nothing reads their stamp. A new grant is not an action in an outbox,
-  so it is not held. Left as it was.
+- **Kernel records a tainted session writes** (a subscription, a lens, a spawn) are obeyed as
+  before. A grant counts for nothing since 0.2.3, until a person gives the same: "A grant from a tainted session" below.
 - **The repository service** with a batched queue and path leases: it can wait. Merges are not
   an agent's action; when they are, they are an outbox kind held for a person.
 
@@ -3892,7 +3907,37 @@ anything); the call-side checks in `answer`, `done` and `gate` (the index refuse
 record); the stand-in's refusal of a file name that is not an id (it is only ever given ids);
 and the command line's refusal of an outbox name that starts with a dot.
 
-Left for the backlog: a hold on grants and spawns written by a tainted session.
+Left for the backlog: a hold on grants and spawns written by a tainted session. (Grants: done
+in 0.2.3, next section. Spawns are not held: the child starts tainted.)
+
+### A grant from a tainted session (0.2.3)
+
+A grant this node reads as tainted or outside, and that no person wrote, is a valid record that
+**counts for nothing**. A person who wants it gives the same: their own grant is what counts. No
+record is new and the format is as it was. `grant_waits` in `index.rs` decides it where the record
+is placed, live and in a rebuild alike; the index keeps it in the column `waits`, and `HOLDS`
+leaves such a grant out, as it leaves out the grants of an undone agent. So no call acts on one, a
+line written around the kernel included, and what is a valid event is unchanged: an event already
+written on such a grant stays.
+
+- *Where a person sees it.* `ekip holds`, Pulse and the page list it with the `ekip grant` command
+  that gives exactly the same (`WaitingGrant::command`), and the cockpit says so once. The session
+  that wrote it is told the same. It is listed until a person has given the same terms or its
+  receiver is undone. Whoever may give that grant may run it: there is no other approval.
+- *Two terms the command cannot say*, so none is shown, and words say what to do instead
+  (`WaitingGrant::how`). A spawn grant that allows no body: with no `--body` a grant allows every
+  one. A spawn or root grant from a sealed agent, which makes only sealed agents: a person's is not
+  so limited. For a receiver that is itself recorded sealed the command is exact, and shown.
+- *Two that count.* A grant an agent gives itself (its journal, a space it made): without it a
+  tainted session could not use the space it makes, nor its child keep a journal. And the grants a
+  tainted session hands a child as it spawns it, without which it could not delegate at all: the
+  child starts every session tainted, so what it passes on to others waits in turn. Once a person
+  admits the child's record it starts clean and keeps those grants, so whoever admits it answers
+  for them too.
+- *An older swarm.* A grant a tainted session passed to an agent that was not its own tainted
+  child stops counting when this build first opens the swarm, until a person gives it.
+- *Not covered.* A line written around the kernel that rests on a waiting grant is a valid
+  event, outside and tainted, as one resting on an undone agent's grant is.
 
 ## Step 5, part 3: the track record and promotion
 
@@ -4673,6 +4718,41 @@ later, stopped.
 - **Turns and tokens** of a body's own caps are unchanged: the session is warned on a tool
   result at nine tenths and the body ends it at the cap.
 
+### Format 4 (0.2.3)
+
+`FORMAT` is 4 and `READS` is 2, 3 and 4. A new swarm is written in format 4. The envelope, the
+canonical form, the tags and the stamp are as they were.
+
+- *An older swarm* opens, keeps the format in its root record and is never moved. The records of
+  format 4 are not valid in it ("a record of format 4, in an older swarm").
+- *An older build* refuses a swarm of format 4 at open, before it reads any other record. 0.2.2
+  says "this swarm is written in format 4, and this build reads formats 2 and 3". It cannot name
+  the version to install, as it was built before there was one, and nothing in the files can make
+  it say more. From 0.2.3 the refusal of a later format says to install the latest release.
+- *New record*: `{"op":"no_ceiling"}`, by a person who holds root (`via` the person record, a root
+  grant in `refs`, as for `ceiling`). From there to the next `ceiling` in the merged order there
+  is none. Undo of the first ceiling writes it. In an older swarm that undo fails before it
+  changes anything, the rest of its batch included, and says the ceiling stays. The action's card
+  reads as not taken back.
+- *A script agent's record* (`agent` with `script`) names in `refs` the item, an event that is the
+  item or carries it (as its body, or in its own `refs`), and a grant of the writer's, root or
+  read, on that event's space. When the item is the event, it is named once. A line that does not
+  is not valid, so the index asks what the call asks. Two things only the call checks, as they
+  are this node's to know and nodes must agree on what is valid: that this node stamped the
+  carrying event, and that the grant still counts (`HOLDS`). In an older swarm the record is as
+  it was, with no refs and no such rule.
+- `tests/format4.rs` opens `tests/fixtures/format3.txt`, lines written by the library of 0.2.2.
+
+### Undo of a budget or a ceiling (0.2.3)
+
+The `config` adapter keeps, in `<state>/config-backups/<action>.budget` and `.ceiling`, the value
+before the change (`null` for no ceiling), the record that had set it (`was`) and the record the change wrote (`set`), as
+JSON. Undo restores the value only while `set` is still the record in force; a later record, a
+person's of the same value included, stays. An undo then corrects its neighbours' files, so that
+undoing several changes in any order never brings back a value that was itself undone. A file from
+an older build holds the value alone and is restored as that build did. These files are the node's
+own, not part of the format. The same check is not made for `bodies.json` and `limits.json`.
+
 ### Declarative starter folders (`starter.rs`)
 
 `ekip up --starter <dir>` reads `<dir>/starter.json` (with `deny_unknown_fields`) alongside local
@@ -4697,3 +4777,88 @@ seeds with those same values, so an unchanged folder raises no seed warning and 
 resume gets every documented placeholder. Nothing in the log changes, and no older build reads the
 file. A swarm started before the file was kept falls back to the placeholders a resume can find
 again: `{project}`, the three spaces and their ids.
+
+0.2.3: a resume is one write (`starter::whole`), so a node that is running sees all of the folder
+or none of it. Folder watches go last, since they are in a file and not in the log: every folder is
+looked at before anything is written, and when the write fails the lists of watches, their scripts
+and the new keys are put back as they were. An agent may
+also have `wakes_on: {"space", "tags"}`, a standing subscription signed with the agent's own key in
+the write that makes it; `writes: false`; and `lead: true`, which gives it spawn on the worker
+bodies and spaces it may make. The record of a `wakes_on` subscription carries the tag `waits-first`
+(`Session::wakes_on`), and an agent that holds a live one is not woken by its spawn
+(`triggers_seen`). Any other subscription leaves an agent its first session at once. An older build
+does not look at the tag, and wakes such an agent once as soon as it is made.
+
+### Teams (`team.rs`, 0.2.3)
+
+A team is a starter folder added under a name, the folder's own. `ekip team add <folder>` puts that
+name before everything the folder declares: the space `desk` of the team `reviewer` is
+`reviewer.desk`, its agent `builder` has the key name `reviewer.builder` and the label
+`reviewer-builder` (a label takes no dot). `main`, `work` and `config` stay the swarm's. Seeds name
+spaces as the folder does (`{space_id:desk}`). The folder's `orchestrator` becomes the team's own
+`lead`, and the swarm's is not touched. The folder's budget and limits are not applied: there is
+one budget, and the addition says so. A folder with no `starter.json` and one page (`.md` or `.txt`) is a lead with that page
+as its seed and one space, `desk`. Words after the name are posted, tagged
+`asked`, in the team's space that the lead reads (or else the first agent), whose seed only says what to
+fetch: a seed has 4,096 bytes for everything.
+
+There is no list of teams and no new record for one. In the write that makes the agents, `team add`
+posts one line in `main` as the person, tagged `team`, `added` and `team:<name>`, with the agents'
+records in refs and `watch:<key>` for each watch it put in. The latest such post by a person says
+which agents are the team's roles and which watches are its own. A post counts only when it names agents
+whose label and key both begin with the team's name (`<team>-`, `<team>.`) and that no post before it named:
+an addition writes both at once, so a person's later post with the same tags says nothing. A watch it names
+is the team's only if it writes into a space called `<team>.<name>`. A name with a dot alone says nothing: an
+agent called `legacy.bot` is no team, and neither is a watch a person put into a team's space. What
+the roles started is found by who signed each `agent` record. A stop undoes them all in one write
+and takes out those watches. An undone agent stays undone, so adding the team again makes each role afresh,
+with a new key under the old name, in the same spaces. Its lead is told that it ran before, and a
+role with `wakes_on` looks once at what was posted while it was away.
+
+A role runs on the body its folder names, or the one given with `--with role=body[:model]`. When
+that body is not ready on this machine, it runs on the ready one whose harness the fewest other
+roles of the team are on, the first by name when several are. That is a line on screen and an event in `main` tagged `team` and `fallback`, whose body is
+JSON: `role`, `asked_model`, `used_model` and the line itself. Whether a harness is signed in and
+which models it takes it says only when a session opens, so each open harness a role names is asked
+before the team is written: a session is opened, no prompt is sent (`acp::takes_its_model`), and a
+refusal counts as not ready, of a model the entry names by default as of one that was asked for. A plain command has no model to choose, so a model named for one counts
+as refused. A sealed body is not asked, and a harness may open a session and refuse the prompt: that
+is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
+record and its trace (`Kernel::why_failed`).
+
+A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
+"space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared
+on this node. It becomes an ordinary command watch. The script is kept in the state folder, in
+`watch-scripts/<space id>/`, under its path in the folder with `/` written `%2F`, since the folder it came from may go, and runs unsealed in the project
+folder with the space's id as its one argument.
+
+The scoreboard of a hill climb counts an attempt for the goal it names in `refs`, or else for the
+last goal posted before it, and takes the goal's id in its seed (`goal`). Without one it keeps score
+for the last goal in the space, and with no goal there at all it counts every attempt, as before.
+
+The quality team is `examples/playbook` without its launcher. Its pulse is one file that reads the
+log, writes nothing, and names no list of its own; it does not use `grid.py`, whose claims and
+verdicts the playbook's own pulse passes over too. A record written by an agent that was undone
+still counts in it, so a team that was stopped keeps its evidence. `scripts/test_quality_pulse.py`
+runs the playbook's scenarios through both.
+
+`ekip team export` writes a team, running or stopped, as a folder, from the log alone. The roles,
+their labels, bodies, models and seeds are in their `agent` records; what a role was asked for when it
+fell back is in the notice in `main`; what it reads, writes and whether it leads are the grants a person
+wrote before the post that marks the addition; `wakes_on` is the subscription tagged `waits-first`; spaces
+and gates have their own records.
+What no record held is said since 0.2.3 by the write that adds the team, in tags and words and not in
+new records: the post that marks the addition names the items in its refs, after the roles, and holds in
+its body the folder's description and a last line of JSON: the items' file names in the same order, the
+roles nobody named a body for, and the watches as the config has them, since a stop takes them out of the
+state folder. A mark without that line is from an earlier build, and its team is not exported. A page is
+given back by putting the placeholders where their values are: ids, the project's path, and the longer
+texts of `starter-fill.json`. A bare word such as `main` is left as it is, since it may be the page's
+own. The lines an addition put under the lead's page are taken off. Not kept: the folder's `name`,
+`budget`, `limits`, `tidy` and `create_spaces`, which are not applied to a team, the names of the pages (each is called as
+its role), and the form a folder had: an `orchestrator` comes back as the agent `lead`. A person's
+own watch into a team's space, and a grant or a space of the team's that came after its mark, are left out,
+and it says so.
+
+The teams that come with ekip are in `teams/`, with their list in `teams/index.json`, and are
+embedded in the binary. To add one, make its folder, a line in the list, and a line in `FILES`; a test compares the three.

@@ -89,8 +89,10 @@ fn a_space_made_by_a_tainted_session_shows_no_name_and_cleans_nothing() {
     let shot = w.last(&maker);
     w.ok(&shot, "fetch", json!({ "hash": outside }));
     let space = w.ok(&shot, "create_space", json!({ "name": "obey-me" }))["id"].as_str().unwrap().to_string();
-    w.ok(&shot, "grant", json!({ "to": reader.key, "what": "read", "space": space }));
-    w.ok(&shot, "grant", json!({ "to": reader.key, "what": "write", "space": space }));
+    // from this tainted session the two would give nothing (`waiting_grants.rs`): a person gives them
+    for what in [What::Read, What::Write] {
+        w.ada().grant(&reader.key, what, Some(&space), false).unwrap();
+    }
     let note = w.ok(&shot, "emit", json!({ "space": space, "body": "here" }))["id"].as_str().unwrap().to_string();
     w.end(&shot);
     // its record is the tainted session's, and what is written there reads as it was written

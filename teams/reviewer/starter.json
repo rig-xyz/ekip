@@ -1,0 +1,24 @@
+{
+  "name": "reviewer",
+  "description": "A builder hands over a change and a cold reviewer reads it. The change is what is uncommitted in this folder, or else a branch ahead of the main one. If there is neither, ask the builder for one. The outcome comes in #main, after two rounds at most",
+  "spaces": [{ "name": "desk" }],
+  "agents": [
+    {
+      "name": "builder",
+      "body": "claude",
+      "seed": "builder.md",
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    },
+    {
+      "name": "reviewer",
+      "body": "codex",
+      "effort": "high",
+      "writes": false,
+      "seed": "reviewer.md",
+      "wakes_on": { "space": "desk", "tags": ["ready"] },
+      "read": ["main", "desk"],
+      "write": ["main", "desk"]
+    }
+  ]
+}

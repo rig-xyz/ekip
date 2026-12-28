@@ -14,7 +14,6 @@ One line each. Picked up when a step touches that code, or before anything is sh
 | step-4 | The reservation does not see image references or server-side tools as work done elsewhere, and prices a cache write at the five-minute rate | `src/meter.rs` |
 | step-4 | The proxy writes its answer to a body in several pieces | `src/model.rs` |
 | step-5 part 1 | A handle's size, a query that matches on what it does not return, and the cursor leak a little about tainted events | `src/kernel.rs` |
-| step-5 part 1 | A grant written by a tainted session is obeyed with no hold | `src/kernel.rs` |
 | step-5 part 2 | A failed adapter write is final: nothing retries it | `src/adapter.rs` |
 | step-5 part 2 | Holds and claims re-read the whole log at every look | `src/outbox.rs`, `src/gate.rs` |
 | step-5 part 2 | Delay and expiry are constants, not set per kind of action | `src/holds.rs` |
@@ -24,7 +23,6 @@ One line each. Picked up when a step touches that code, or before anything is sh
 | step-5 part 2 | A person's admit of a blob event another node stamped leaves it unfetchable | `src/kernel.rs` |
 | step-5 part 2 | In a gated outbox the hold is decided before the gate runs, and a typo in `ekip gate` fixes a space's first gate for good | `src/node.rs`, `src/gate.rs` |
 | step-5 part 2 | A claim's size has no cap. (Two slow claims of one writer waiting together no longer fill both check slots; two already running still do until one ends) | `src/gate.rs`, `src/node.rs` |
-| step-5 part 2 | A grant written by a tainted session needs a hold before untrusted agents hold grants they can pass on | `src/kernel.rs` |
 | step-5 part 3 | A person cannot tighten a promoted kind except by a no or an undo of an action | `src/outbox.rs` |
 | step-5 part 3 | The page's promote loosens a kind on one click and takes any looser tier without a proposal | `src/surface.rs`, `src/surface/app.js` |
 | step-5 part 3 | The clean run counts actions, not distinct sessions or time | `src/holds.rs` |
@@ -34,7 +32,6 @@ One line each. Picked up when a step touches that code, or before anything is sh
 | step-6a | A check that starts a process in a session of its own can leave the node's reader thread blocked on the pipe; the node itself waits half a second at most | `src/gate.rs` |
 | stage A | A seed is at most 4096 bytes, and a flow for one kind of work fills most of it. A playbook longer than that needs to be a file or a stored item the orchestrator reads | `starter/` |
 | stage A | The starter's orchestrator reads the builder's notes and writes the outward action itself, so taint from a refusal's output reaches the action. A shipper that reads only admitted artifacts would keep delayed kinds from being held | `ekip-live/stage-a/starter.md` |
-| step-6d | A script's item is checked as fetchable at the call, not in the index: put the item in the record's `refs` so a forged line is held to the same rule | `src/index.rs` |
 
 ## From the owner
 
@@ -121,7 +118,6 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 
 ## Seen in factory run 2, 9 December
 
-- `ekip undo` leaves a dollar ceiling in place when there was none before the change, and undoing an older ceiling or budget change overwrites a newer one. The first half needs a record that means "no ceiling", which is a format change. From the run's own audit and a worker's note; not re-checked from outside.
 - A day's token figure is each session's reported total, else the context size added up at every step, else a flat 100,000. The screen and the budget use all three and mark none; `run-report.py` counts the second and third as nothing.
 - Codex sessions report far fewer tokens than Claude Code's and no cost.
 - A reader spawned with `writes: false` works in the project folder on the default branch: it cannot see the change it reviews, and a test it runs there runs inside a live swarm's folder.
@@ -135,10 +131,16 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 
 ## Seen in the first quality run, 21 December
 
-- The live index and a rebuilt one can disagree on order. `admit` (`src/index.rs`) looks for a later event only among accepted ones, but a rebuild also orders rejected lines: when an accepted event refers to a rejected line with a clock ahead of now, the next event written goes after it live and before it on a rebuild, and the last budget set can flip. Replayed by a test that is not merged. A fix must not let a writer with no grant force a rebuild on every write.
 - A share pass killed between an emit and its save delivers the same event again after a restart. Two ignored tests in `tests/share_order_faults.rs` replay it. A pass that fails without dying is fixed.
 - Six `step6f` tests that make a bare remote fail on a machine with `safe.bareRepository=explicit`. At least two fail in the tests' own git calls; whether the gh_pr path also fails there is not checked.
 - `cargo mutants` gets no passing baseline here: its copy of the tree misses `connectors/gh_pr.py`.
 - Finished agents that are still armed hold slots under `--max-agents`: the lead could not start fixes until they were undone.
 - The quality playbook's launcher sets up no backup workers, so a provider outage still stops its work. `examples/playbook/RECOVERY.md` lists what is missing.
-- In the playbook's grid, a confirmed defect that nobody fixed yet is still dropped when a later run of the same path says "holds".
+
+## Seen while fixing the order of a rebuilt index, 24 December
+
+- An accepted record dated more than five minutes ahead (`CLOCK_AHEAD_MS`) stays last in the order, so `admit` (`src/index.rs`) finds a later event and reads all files again on each write that falls before it. The next local time moves past an accepted event once it is within five minutes, and always past the writer's own last record, so those writes stop reading again then; a refused space or promotion is counted by the reread but not by the clock, so it can force the reread right up to its own time. A timer with no filter and a lens take no grant, so a writer who holds none can cause it. So does a refused space or promotion from a writer who holds the grant it takes; no other refused record does. Writes get slower and nothing is lost, but what names the record, and its writer's later records, come after it: an older budget can win over a newer one, live and rebuilt alike. To repeat: `an_allowed_record_dated_far_ahead_slows_writes_and_holds_back_what_names_it` in `tests/order_live.rs`. Not reading again is no fix: live and rebuilt would then give different budgets.
+
+## Seen while preparing 0.2.3, 24 December
+
+- On Linux with the system's Python, `python_here` (`src/main.rs`) finds no interpreter: its `sys.base_prefix` is `/usr`, which `seal::wide` refuses. So `ekip team add quality` is refused until a person runs `ekip interpreter python /usr/bin/python3`. Naming `sysconfig.get_path('stdlib')` when the prefix is too wide makes it work (tried), but then agents are told that script agents work, and these run sealed, which Linux cannot do: the `hillclimb` lead spawns a scoreboard that never runs. Both need one answer: say that scripts can be watched but not spawned there. To repeat: `teams/check/run.py` in a `rust:1-bookworm` container, eight failures.

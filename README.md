@@ -38,7 +38,15 @@ export PATH="$HOME/.local/bin:$PATH"
 ekip --version
 ```
 
-For the built-in adapters, install Node.js 22 or newer with npm. Sign in to Claude Code or Codex, then run `ekip harness install`. In a trusted project run the following command.
+For the built-in adapters, install Node.js 22 or newer with npm. Sign in to Claude Code or Codex, then run `ekip harness install`. In a trusted project with a change you have not committed yet, run the following command.
+
+```sh
+ekip team add reviewer "look at my change"
+```
+
+A builder hands your change over, and a reviewer that has seen nothing of how it was made says what is wrong, on another harness when you have one. [Teams](docs/teams.md) lists the seven others that come with ekip, and how to make your own.
+
+To start with no team and let an orchestrator pick a shape, run `ekip up`.
 
 ```sh
 ekip up --max-sessions 3 --max-agents 3
@@ -69,6 +77,7 @@ OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) b
 - **Origin and taint.** The node stamps every event with where it came from. A session that reads untrusted outside input is tainted, and so is what it writes, until a gate or a person clears that one artifact.
 - **Holds.** An action that reaches outside is an event tagged `do:<kind>` in an outbox. Each kind is free, delayed or held for approval. A kind earns a looser hold after a clean run, on a person's yes, and loses it on one no.
 - **Gates.** A gated space admits a claim only when a declared check passes. The check runs sealed, with no network, on a copy.
+- **Teams.** `ekip team add reviewer "look at my change"` adds a team to the swarm, running or not, and starts a swarm when there is none. `ekip teams` shows who is in it, what each runs on and what each waits for; `ekip team stop reviewer` ends it and keeps what it wrote, and adding it again goes on from there. `--with reviewer=codex` chooses what a role runs on. Eight come with ekip: `reviewer`, `build`, `quality`, `hillclimb`, `fanout`, `mesh`, `debate` and `content`. Your own is a folder, or just one page of words, and `ekip team export` writes a team as a folder to change or send. [How teams work](docs/teams.md).
 - **Self-organisation.** A starter orchestrator picks a shape per task (alone, a builder with a cold reviewer, a fan-out, sub-leads with their own spaces), passes on spawn and space grants, and reshapes as it goes. The starter can apply configuration requests directly in open mode. In sealed mode a person reviews them.
 - **Views.** A terminal cockpit (`ekip up`), JSON views (`pulse`, `map`, `topology`, `sessions`, `trace`), and a local web page for held actions (`ekip surface`).
 - **Connectors.** Outside systems are separate processes that speak a small JSON protocol. One ships: GitHub pull requests through your own `gh` sign-in (`ekip/connectors/gh_pr.py`).
@@ -184,6 +193,7 @@ Known limits, stated plainly:
 |---|---|
 | `ekip/src/` | The kernel library and the `ekip` binary |
 | `ekip/src/bin/` | `ekip-bridge` (stdio MCP to the kernel), and two test bodies |
+| `teams/` | The teams that come with ekip, one folder each, and their list |
 | `ekip/starter/` | The seeds of the built-in orchestrator and tidy (the periodic look-over), and the reference topologies |
 | `ekip/connectors/` | Connectors that ship with ekip |
 | `ekip/tests/` | Integration tests, one file per step or area |

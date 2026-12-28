@@ -205,6 +205,27 @@ class Playbook(unittest.TestCase):
         self.git("branch", "-f", "qf/red", "main")
         self.assertEqual(self.project()[0]["changes"][0]["decision"], "stale")
 
+    def test_a_confirmed_defect_survives_its_id_used_again(self):
+        self.change()
+        self.check()
+        body = json.loads(self.rows[-4]["body"])
+        self.assertEqual(body["id"], "old")
+        # as coverage on a branch of its own, and as another claim on the first one's branch
+        for branch, stage in (("qf/green", "test"), ("qf/red", "claim")):
+            self.git("branch", "-f", branch, self.green)
+            rows = list(self.rows)
+            again = dict(branch=branch, revision=self.green, test_commit=self.green)
+            self.emit("changes", "again", **{**body, "stage": stage, **again})
+            self.assertEqual(
+                [(o["why"], o["commit"]) for o in self.project()[1]["options"]],
+                [("review", self.green), ("fix", self.red)],
+            )
+            self.rows = rows
+        # and its own repair closes it
+        self.change(True)
+        self.check(True)
+        self.assertEqual(self.project()[1]["options"], [])
+
     def test_drift(self):
         self.change()
         self.check()

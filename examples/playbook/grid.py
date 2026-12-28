@@ -179,7 +179,7 @@ def reduce_grid(rows: list[dict[str, Any]], now_ms: int, started_ms: int = DEFAU
             }
         elif kind == "cell" and isinstance(d.get("area"), str) and isinstance(d.get("path"), str):
             key = (d["area"], d["path"])
-            c = cells.setdefault(key, {"claim": None, "settled": None, "taken": None, "self_checked": 0})
+            c = cells.setdefault(key, {"claim": None, "confirmed": [], "settled": None, "taken": None, "self_checked": 0})
             rec = {
                 "result": str(d.get("result") or ""),
                 "at": ev["at"],
@@ -195,22 +195,34 @@ def reduce_grid(rows: list[dict[str, Any]], now_ms: int, started_ms: int = DEFAU
             elif r == "claimed":
                 c["claim"], c["settled"], c["taken"] = rec, None, None
             elif r in VERDICTS:
-                # Nobody settles their own claim: a verdict counts only from another writer.
-                if c["claim"] is None:
+                # Nobody settles their own claim: a verdict counts only from another writer. With
+                # no claim waiting, "refuted" withdraws the confirmed defect that is dealt, by the
+                # same rule. Confirmed defects wait in line, each with its finder: the first is
+                # dealt until it is fixed or withdrawn, then the next.
+                waiting = c["claim"] or (c["confirmed"][0] if c["confirmed"] and r == "refuted" else None)
+                if waiting is None:
                     continue
-                if rec["by"] == c["claim"]["by"]:
+                if rec["by"] == waiting.get("finder", waiting["by"]):
                     c["self_checked"] += 1
                     continue
-                c["settled"], c["claim"], c["taken"] = rec, None, None
+                if r == "found":
+                    c["confirmed"].append({**rec, "finder": waiting["by"]})
+                elif c["claim"] is None:
+                    c["confirmed"].pop(0)
+                # a later claim that is refuted leaves the defects confirmed before it as they were
+                c["settled"], c["claim"], c["taken"] = (c["confirmed"] or [rec])[0], None, None
             elif r in SETTLING:
-                if c["claim"] is not None:
-                    # A claim is closed only by another writer's verdict. Any other result while
-                    # it waits, a fix or a second run of the path that found nothing, leaves it
-                    # waiting: otherwise a later "holds" would silently drop a claimed defect.
+                if c["claim"] is not None or (c["confirmed"] and r != "fixed"):
+                    # A claim is closed only by another writer's verdict, and a confirmed defect
+                    # only by a fix or by being withdrawn. Any other result, such as a second run
+                    # of the path that found nothing, leaves it: otherwise a later "holds" would
+                    # silently drop a defect.
                     c["passed_over"] = c.get("passed_over", 0) + 1
                     c["taken"] = None
                     continue
-                c["settled"], c["claim"], c["taken"] = rec, None, None
+                # a fix closes the one defect that was dealt; another confirmed one is dealt next
+                c["confirmed"] = c["confirmed"][1:]
+                c["settled"], c["taken"] = (c["confirmed"] or [rec])[0], None
         elif kind == "next":
             last_next = d
 

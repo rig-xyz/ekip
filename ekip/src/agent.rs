@@ -213,6 +213,9 @@ const NOT_UNTAKEN_FAILED: &str = "NOT EXISTS (
       AND NOT EXISTS (SELECT 1 FROM events ew WHERE ew.by = s.by AND ew.seq > w.seq AND ew.seq < c.seq)
 )";
 
+/// The tag on the record of a subscription its agent waits for before its first session.
+pub const WAITS_FIRST: &str = "waits-first";
+
 /// A subscription that can still wake its writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sub {
@@ -268,23 +271,30 @@ pub struct Schedule {
     /// subscriptions (cleared if a person stops the schedule or undoes the agent).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// True when the node does not wake its agent again until a person does: its model refused,
+    /// or too many wakes in a row failed before doing anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_review: bool,
 }
 
 impl Schedule {
     /// Milliseconds past due when this repeating timer should already have fired (after
     /// `OVERDUE_GRACE_MS` so healthy timers never flicker while waiting for the next node tick).
     pub fn overdue_ms(&self, now_ms: u64) -> Option<u64> {
-        if self.stopped || self.last_how.as_deref() == Some("open") {
+        if self.stopped || self.needs_review || self.last_how.as_deref() == Some("open") {
             return None;
         }
         self.next.and_then(|n| now_ms.checked_sub(n).filter(|&d| d >= OVERDUE_GRACE_MS))
     }
 
-    /// Short attention status when a standing subscription stopped itself, is overdue, or ended
-    /// abnormally.
+    /// Short attention status when a standing subscription stopped itself, waits for a person, is
+    /// overdue, or ended abnormally.
     pub fn attention(&self, now_ms: u64) -> Option<&'static str> {
         if self.stopped {
             return Some("stopped");
+        }
+        if self.needs_review {
+            return Some("needs_review");
         }
         match self.last_how.as_deref() {
             Some("failed") => return Some("failed"),
@@ -525,7 +535,11 @@ impl Session<'_> {
                 return bad("sealed is a field of format 3, and this swarm is of format 2");
             }
             let op = Op::Agent { key: key.id(), body: body.to_string(), seed: seed.to_string(), label: label.map(String::from), script: script.map(String::from), model: model.map(String::from), effort: effort.map(String::from), sealed: sealed.then_some(true), writes: narrow.writes };
-            let record = self.record(Some(via), &op, &[])?.id;
+            let rests_on = match script {
+                Some(item) if k.format()? >= 4 => k.script_refs(&me, item)?.ok_or(Refusal::RefNotFetchable)?,
+                _ => Vec::new(),
+            };
+            let record = self.record(Some(via), &op, &rests_on)?.id;
             // what the new key signs here was chosen by the caller: it carries the caller's taint
             let child = k.session(key.clone());
             if self.tainted() {
@@ -603,13 +617,22 @@ impl Kernel {
     /// person's key is never an agent. A key with several such records is the agent of the first.
     /// Slice 3: it is sealed when any such record of its key says so (`Kernel::sealed_key`).
     pub fn agents(&self) -> Result<Vec<Agent>> {
+        self.agents_with("AND a.id NOT IN (SELECT undid FROM undone)")
+    }
+
+    /// The same, and those that were undone too: who started whom, whatever became of them.
+    pub fn agents_ever(&self) -> Result<Vec<Agent>> {
+        self.agents_with("")
+    }
+
+    fn agents_with(&self, only: &str) -> Result<Vec<Agent>> {
         self.tx(|| {
             let answered = "EXISTS (SELECT 1 FROM proofs p WHERE p.agent = {a}.id AND p.by = {a}.key)";
             let sql = format!(
                 "SELECT a.id, a.key, a.body, a.by, a.label, a.script, a.model, a.effort,
                         EXISTS (SELECT 1 FROM agents c WHERE c.key = a.key AND c.sealed = 1 AND EXISTS (SELECT 1 FROM proofs q WHERE q.agent = c.id AND q.by = c.key)),
                         a.writes FROM agents a
-                 WHERE {} AND a.key NOT IN (SELECT key FROM persons) AND a.id NOT IN (SELECT undid FROM undone)
+                 WHERE {} AND a.key NOT IN (SELECT key FROM persons) {only}
                    AND a.seq = (SELECT MIN(b.seq) FROM agents b WHERE b.key = a.key AND {})
                  ORDER BY a.seq",
                 answered.replace("{a}", "a"),
@@ -768,7 +791,9 @@ impl Kernel {
     /// `wakes`, `closes`, and `agents` records.
     pub fn schedules(&self, floor_ms: u64) -> Result<Vec<Schedule>> {
         self.tx(|| {
-            let live_agents: HashSet<String> = self.agents()?.into_iter().map(|a| a.key).collect();
+            let live_agents: HashMap<String, String> = self.agents()?.into_iter().map(|a| (a.key, a.id)).collect();
+            // read once, and only when some agent's last wake failed
+            let mut sessions: Option<Vec<Sat>> = None;
             let by: Vec<String> = self.conn.prepare_cached("SELECT DISTINCT by FROM subs WHERE repeat ORDER BY by")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut wake_q = self.conn.prepare_cached(
                 "SELECT we.ms, (SELECT c.how FROM closes c WHERE c.wake = w.id AND c.by = w.by ORDER BY c.seq LIMIT 1)
@@ -784,7 +809,7 @@ impl Kernel {
             )?;
             let mut out = Vec::new();
             for key in by {
-                let is_live_agent = live_agents.contains(&key);
+                let is_live_agent = live_agents.contains_key(&key);
                 let is_person = !is_live_agent && self.person_record(&key)?.is_some();
                 // Undone agents are never woken again and must not stay overdue forever.
                 if !is_live_agent && !is_person {
@@ -793,6 +818,15 @@ impl Kernel {
                 let label = self.clean_label(&key)?;
                 let subs = self.live_subs(&key)?;
                 let mut had_live_repeat = false;
+                let mut needs_review = false;
+                if let Some(id) = live_agents.get(&key) {
+                    if self.last_wake(id)?.is_some_and(|w| w.closed.as_deref() == Some(How::Failed.as_str())) {
+                        if sessions.is_none() {
+                            sessions = Some(self.sessions()?);
+                        }
+                        needs_review = self.needs_review(sessions.as_deref().unwrap_or_default(), id, &key)?;
+                    }
+                }
                 for s in subs.iter().filter(|s| s.repeat) {
                     had_live_repeat = true;
                     let next = s.timer.map(|t| s.armed().saturating_add(t.max(floor_ms)));
@@ -812,6 +846,7 @@ impl Kernel {
                         last_fired,
                         last_how,
                         stopped: false,
+                        needs_review,
                     });
                 }
                 // Standing agent stopped its own repeating schedule and now holds nothing armed.
@@ -838,6 +873,7 @@ impl Kernel {
                             last_fired,
                             last_how,
                             stopped: true,
+                            needs_review,
                         });
                     }
                 }
@@ -846,13 +882,17 @@ impl Kernel {
         })
     }
 
-    /// Step 4: the ceiling in force: the latest in the merged order.
+    /// Step 4: the ceiling in force: the latest in the merged order, none when that one lifts it.
     pub fn ceiling(&self) -> Result<Option<crate::meter::Ceiling>> {
         Ok(self
             .conn
             .prepare_cached("SELECT per_day, day_starts, reserve FROM ceilings ORDER BY seq DESC LIMIT 1")?
-            .query_row([], |r| Ok(crate::meter::Ceiling { per_day: r.get::<_, i64>(0)? as u64, day_starts: r.get::<_, i64>(1)? as u64, reserve: r.get::<_, i64>(2)? as u64 }))
-            .optional()?)
+            .query_row([], |r| {
+                let (day_starts, reserve) = (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64);
+                Ok(r.get::<_, Option<i64>>(0)?.map(|per_day| crate::meter::Ceiling { per_day: per_day as u64, day_starts, reserve }))
+            })
+            .optional()?
+            .flatten())
     }
 
     /// Step 4: what sessions this node closed between two moments spent, by what the model
@@ -868,6 +908,16 @@ impl Kernel {
     /// Step 6c: the day's budget in tokens, the latest in the merged order.
     pub fn budget(&self) -> Result<Option<u64>> {
         Ok(self.conn.prepare_cached("SELECT per_day FROM budgets ORDER BY seq DESC LIMIT 1")?.query_row([], |r| r.get::<_, i64>(0)).optional()?.map(|n| n as u64))
+    }
+
+    /// The record that set the budget in force.
+    pub fn budget_record(&self) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached("SELECT id FROM budgets ORDER BY seq DESC LIMIT 1")?.query_row([], |r| r.get(0)).optional()?)
+    }
+
+    /// The record that set the ceiling in force.
+    pub fn ceiling_record(&self) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached("SELECT id FROM ceilings ORDER BY seq DESC LIMIT 1")?.query_row([], |r| r.get(0)).optional()?)
     }
 
     /// Step 6c: the tokens this node's sessions used in the day that holds `now`, as their
@@ -1319,12 +1369,28 @@ impl Kernel {
         Ok((triggers, progress))
     }
 
+    /// Is one of these a subscription its agent was made to wait for (`Session::wakes_on`)?
+    fn waits_first(&self, subs: &[Sub]) -> Result<bool> {
+        let mut q = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM events e JOIN tags t ON t.seq = e.seq WHERE e.id = ?1 AND t.tag = ?2)")?;
+        for sub in subs {
+            if q.query_row(params![sub.id, WAITS_FIRST], |r| r.get(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The same, and with them the events that counted toward a subscription with a count: for
     /// `mention_reach`, which must say of one event what this look made of it.
     fn triggers_seen(&self, agent: &Agent, key: &str) -> Result<Seen> {
         self.tx(|| {
-            let Some(last) = self.last_wake(&agent.id)? else { return Ok((vec![Trigger::Spawn], BTreeMap::new(), HashMap::new())) };
             let subs = self.live_subs(&agent.key)?;
+            let last = match self.last_wake(&agent.id)? {
+                Some(last) => last.cursor,
+                // 0.2.3: made to wait for another's post (`Session::wakes_on`): that is its first wake
+                None if self.waits_first(&subs)? => self.before_first(agent)?,
+                None => return Ok((vec![Trigger::Spawn], BTreeMap::new(), HashMap::new())),
+            };
             // one look at the log for each place a subscription starts from: mostly one
             let mut looks: BTreeMap<String, Vec<(Candidate, bool)>> = BTreeMap::new();
             let mut events: BTreeMap<i64, Trigger> = BTreeMap::new();
@@ -1334,7 +1400,7 @@ impl Kernel {
             // was written since. Everything since its last look is read only for an agent
             // that subscribed to something.
             let named = Filter { tags: vec![lens::mention(&agent.key)], origin: Some(Origin::Person), ..Filter::default() };
-            for f in self.query_as(key, &named, &last.cursor, NEWS_MAX, false)?.0 {
+            for f in self.query_as(key, &named, &last, NEWS_MAX, false)?.0 {
                 let seq: i64 = self.conn.prepare_cached("SELECT seq FROM events WHERE id = ?1")?.query_row([&f.event.id], |r| r.get(0))?;
                 events.insert(seq, Trigger::Event { id: f.event.id.clone(), person: true });
             }
@@ -1354,14 +1420,14 @@ impl Kernel {
             // an empty list would match any writer
             if !kin.is_empty() {
                 let from_kin = Filter { tags: vec![lens::mention(&agent.key)], by: kin, ..Filter::default() };
-                for f in self.query_as(key, &from_kin, &last.cursor, NEWS_MAX, false)?.0 {
+                for f in self.query_as(key, &from_kin, &last, NEWS_MAX, false)?.0 {
                     let seq: i64 = self.conn.prepare_cached("SELECT seq FROM events WHERE id = ?1")?.query_row([&f.event.id], |r| r.get(0))?;
                     events.entry(seq).or_insert(Trigger::Event { id: f.event.id.clone(), person: f.origin == Origin::Person });
                 }
             }
             // Step 6b: this node's refusals of the agent's claims since its last wake. Each is
             // past the cursor once, so it wakes once; several in one window are one wake
-            for r in self.refused_since(&agent.key, &last.cursor)? {
+            for r in self.refused_since(&agent.key, &last)? {
                 let (seq, gate): (i64, String) = self.conn.prepare_cached("SELECT r.seq, j.gate FROM judged j JOIN events r ON r.id = j.id WHERE j.claim = ?1 AND j.by = ?2 ORDER BY r.seq LIMIT 1")?.query_row(params![r.claim, self.own], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 // Step 6c: past STUCK_AFTER refusals in a row at one gate, a refusal no longer
                 // wakes it: it is still listed in its digest, and a person's line wakes it
@@ -1371,11 +1437,11 @@ impl Kernel {
                 events.insert(seq, Trigger::Refused { claim: r.claim });
             }
             // Step 6c: and its admissions, in the same way
-            for (a, seq) in self.admitted_since(&agent.key, &last.cursor)? {
+            for (a, seq) in self.admitted_since(&agent.key, &last)? {
                 events.insert(seq, Trigger::Admitted { claim: a.claim });
             }
             // Step 6g: sessions of children this agent spawned that failed or hit their cap
-            for (f, seq) in self.failed_children_since(&agent.key, &last.cursor)? {
+            for (f, seq) in self.failed_children_since(&agent.key, &last)? {
                 // B2: past STUCK_AFTER abnormal closes in a row, a child's failure no longer
                 // wakes its spawner (as with refusals); a person's line to the child resets it
                 if self.child_failure_streak(&f.agent, &f.key, seq)? > STUCK_AFTER {
@@ -1388,7 +1454,7 @@ impl Kernel {
             let mut counted_by: Vec<(&str, String)> = Vec::new();
             for s in &subs {
                 let Some(filter) = &s.filter else { continue };
-                let from = s.cursor.as_ref().unwrap_or(&last.cursor);
+                let from = s.cursor.as_ref().unwrap_or(&last);
                 if let std::collections::btree_map::Entry::Vacant(look) = looks.entry(from.to_string()) {
                     let news = self.news(key, from)?.0;
                     look.insert(news.iter().map(|f| Ok((self.candidate(f, &agent.key)?, f.origin == Origin::Person))).collect::<Result<Vec<_>>>()?);
@@ -1842,10 +1908,11 @@ impl Kernel {
             if !self.reach(to)?.iter().any(|r| r.read && r.id == event.space) {
                 return Ok(reach("no", Some("cannot read"), "it cannot read this space, so this post reaches nobody there"));
             }
-            let Some(last) = self.last_wake(&agent.id)? else {
+            let last = self.last_wake(&agent.id)?;
+            if last.is_none() && !self.waits_first(&self.live_subs(to)?)? {
                 return Ok(reach("yes", Some("pending"), "it has not run yet: its first wake is due and shows it what was written since its seed"));
-            };
-            let running = last.closed.is_none();
+            }
+            let running = last.as_ref().is_some_and(|last| last.closed.is_none());
             let (triggers, _, counted) = self.triggers_seen(&agent, to)?;
             let fired = triggers.iter().any(|t| matches!(t, Trigger::Event { id, .. } if *id == event.id));
             if fired {
@@ -1870,7 +1937,7 @@ impl Kernel {
             }
             // an event its last wake already started past: asked of an older post, as a view does
             let n: i64 = self.conn.prepare_cached("SELECT n FROM events WHERE id = ?1")?.query_row([&event.id], |r| r.get(0))?;
-            if (n as u64) < last.cursor.0.get(&event.by).copied().unwrap_or(0) {
+            if last.is_some_and(|last| (n as u64) < last.cursor.0.get(&event.by).copied().unwrap_or(0)) {
                 return Ok(reach("passed", None, "it has been woken since this post: the post is behind that wake, and whether it was read the kernel cannot say"));
             }
             Ok(if running && previews {

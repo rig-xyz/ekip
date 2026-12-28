@@ -19,7 +19,7 @@ use kernel::agent::Give;
 use kernel::body;
 use kernel::node::{self, NodeLimits};
 use kernel::{Body, Cursor, Error, Filter, Item, Kernel, Op, Result, Rule, What};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -95,15 +95,29 @@ pub struct ItemSpec {
     pub tags: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchSpec {
-    /// Relative path inside the project folder (e.g. `"."` or `"src"`).
-    pub folder: String,
+    /// Relative path inside the project folder (e.g. `"."` or `"src"`). This, or a script.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// A script of this folder, run every `every_ms` in the project folder, unsealed, with the id
+    /// of `space` as its one argument. What it prints is posted there, tagged `cmd`, when it changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
     pub space: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl WatchSpec {
+    /// The folder or the script, as a person reads it.
+    pub fn what(&self) -> &str {
+        self.folder.as_deref().or(self.script.as_ref().map(|s| s.item_file.as_str())).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptSpec {
     /// Must match one of `items[].file` so the script is emitted into the log first.
@@ -131,6 +145,22 @@ pub struct AgentSpec {
     pub pass: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// `false`: it only reads the project, and gets no worktree and no branch of its own.
+    pub writes: Option<bool>,
+    /// It may start helpers on the worker bodies and make spaces for them, and pass on its grants.
+    #[serde(default)]
+    pub lead: bool,
+    /// What it waits for, the first time and every time: without it, it runs once as soon as it is made.
+    pub wakes_on: Option<WakesOn>,
+}
+
+/// A standing subscription: any event in this space that carries all of these tags.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakesOn {
+    pub space: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Effective upper bounds from the node defaults / person's CLI flags that a starter folder may
@@ -153,23 +183,31 @@ pub enum RawSeed {
 }
 
 impl RawSeed {
-    /// Expand placeholders with `expand` and return the seed text an agent is given.
-    pub fn expand(&self, expand: impl Fn(&str) -> String) -> String {
-        fn walk(v: &mut serde_json::Value, expand: &dyn Fn(&str) -> String) {
+    /// The same seed with `change` made to its text, or to each string value inside it.
+    pub fn map(&self, change: impl Fn(&str) -> String) -> RawSeed {
+        fn walk(v: &mut serde_json::Value, change: &dyn Fn(&str) -> String) {
             match v {
-                serde_json::Value::String(s) => *s = expand(s),
-                serde_json::Value::Array(xs) => xs.iter_mut().for_each(|x| walk(x, expand)),
-                serde_json::Value::Object(m) => m.values_mut().for_each(|x| walk(x, expand)),
+                serde_json::Value::String(s) => *s = change(s),
+                serde_json::Value::Array(xs) => xs.iter_mut().for_each(|x| walk(x, change)),
+                serde_json::Value::Object(m) => m.values_mut().for_each(|x| walk(x, change)),
                 _ => {}
             }
         }
         match self {
-            RawSeed::Text(t) => expand(t),
+            RawSeed::Text(t) => RawSeed::Text(change(t)),
             RawSeed::Json(v) => {
                 let mut v = v.clone();
-                walk(&mut v, &expand);
-                serde_json::to_string(&v).expect("a JSON value always serializes")
+                walk(&mut v, &change);
+                RawSeed::Json(v)
             }
+        }
+    }
+
+    /// Expand placeholders with `expand` and return the seed text an agent is given.
+    pub fn expand(&self, expand: impl Fn(&str) -> String) -> String {
+        match self.map(expand) {
+            RawSeed::Text(t) => t,
+            RawSeed::Json(v) => serde_json::to_string(&v).expect("a JSON value always serializes"),
         }
     }
 }
@@ -204,6 +242,12 @@ pub struct ApplyReport {
     pub limits_applied: Option<NodeLimits>,
     pub limits_note: Option<String>,
     pub missing_checks: Vec<(String, String)>,
+    /// The names of the keys the watches it added write with.
+    pub watch_keys: Vec<String>,
+    /// Files outside the log that it changed, each with what was in it before.
+    pub files_were: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// The names of the keys that were there before.
+    pub keys_were: HashSet<String>,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -240,7 +284,7 @@ fn label_ok(label: &str) -> bool {
 }
 
 /// Read the immutable `seed` stored on a live agent's `Op::Agent` log record, if available.
-fn stored_agent_seed(me: &kernel::Session<'_>, agent_id: &str) -> Option<String> {
+pub fn stored_agent_seed(me: &kernel::Session<'_>, agent_id: &str) -> Option<String> {
     let Item::Event(found) = me.fetch(agent_id).ok()? else { return None };
     let Body::Text(raw) = found.event.body else { return None };
     let Op::Agent { seed, .. } = serde_json::from_str(&raw).ok()? else { return None };
@@ -251,7 +295,7 @@ fn stored_agent_seed(me: &kernel::Session<'_>, agent_id: &str) -> Option<String>
 /// were replaced (a value may hold a later placeholder, such as `{work}`). The start keeps them in
 /// `<state>/starter-fill.json`, and a resume fills seeds with the same values, so that an unchanged
 /// folder reads as unchanged and an agent added on resume gets every documented placeholder.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fill(Vec<(String, String)>);
 
 const FILL_FILE: &str = "starter-fill.json";
@@ -263,6 +307,15 @@ impl Fill {
 
     pub fn apply(&self, raw: &str) -> String {
         self.0.iter().fold(raw.to_string(), |text, (from, to)| text.replace(from.as_str(), to))
+    }
+
+    /// The placeholders put back where their values are: the ids, paths and texts that are this
+    /// swarm's own. A bare word, such as `main`, may be the page's and is left.
+    pub fn unapply(&self, filled: &str) -> String {
+        let mut values: Vec<(String, &String)> = self.0.iter().enumerate().map(|(at, (from, to))| (Fill(self.0[at + 1..].to_vec()).apply(to), from)).collect();
+        values.retain(|(value, _)| value.len() >= 64 || value.contains(['/', ' ']));
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        values.iter().fold(filled.to_string(), |text, (value, from)| text.replace(value.as_str(), from))
     }
 
     pub fn save(&self, store: &kernel::store::Store) -> Result<()> {
@@ -306,7 +359,11 @@ impl LoadedStarter {
             return Err(bad(format!("{} is too large", manifest_path.display())));
         }
         let manifest: Manifest = serde_json::from_slice(&raw).map_err(|e| bad(format!("{}: {e}", manifest_path.display())))?;
+        Self::check(root, manifest, project)
+    }
 
+    /// The same checks for a manifest at hand, whose files are in the folder `root`.
+    pub fn check(root: PathBuf, manifest: Manifest, project: &Path) -> Result<Self> {
         let budget_tokens = manifest.budget.as_deref().map(tokens).transpose()?;
         if let Some(b) = budget_tokens {
             if b == 0 {
@@ -410,27 +467,35 @@ impl LoadedStarter {
         let mut seen_watches = HashSet::new();
         for w in &manifest.watches {
             if !known_spaces.contains(&w.space) {
-                return Err(bad(format!("starter watch \"{}\" targets unknown space \"{}\"", w.folder, w.space)));
+                return Err(bad(format!("starter watch \"{}\" targets unknown space \"{}\"", w.what(), w.space)));
             }
-            let wp = Path::new(&w.folder);
+            let folder = match (&w.folder, &w.script) {
+                (Some(folder), None) if w.every_ms.is_none() => folder,
+                (None, Some(sc)) if !item_contents.contains_key(&sc.item_file) => {
+                    return Err(bad(format!("starter watch runs the script \"{}\", which is not in `items`", sc.item_file)));
+                }
+                (None, Some(_)) if w.every_ms.is_none_or(|ms| ms >= kernel::watch::CMD_EVERY_MIN_MS) => continue,
+                _ => return Err(bad("a starter watch has a `folder`, or a `script` with, if you want, an `every_ms` of 1000 or more")),
+            };
+            let wp = Path::new(folder);
             if wp.is_absolute() {
-                return Err(bad(format!("starter watch folder \"{}\" must be relative to the project folder", w.folder)));
+                return Err(bad(format!("starter watch folder \"{folder}\" must be relative to the project folder")));
             }
             let joined = canon_project.join(wp);
-            let canon = std::fs::canonicalize(&joined).map_err(|e| bad(format!("starter watch \"{}\": {e}", w.folder)))?;
+            let canon = std::fs::canonicalize(&joined).map_err(|e| bad(format!("starter watch \"{folder}\": {e}")))?;
             if !canon.starts_with(&canon_project) {
-                return Err(bad(format!("starter watch folder \"{}\" escapes the project folder", w.folder)));
+                return Err(bad(format!("starter watch folder \"{folder}\" escapes the project folder")));
             }
             if !canon.is_dir() {
-                return Err(bad(format!("starter watch \"{}\" is not a folder", w.folder)));
+                return Err(bad(format!("starter watch \"{folder}\" is not a folder")));
             }
             let own_dir = canon_project.join(format!(".{NAME}"));
             let git_dir = canon_project.join(".git");
             if canon.starts_with(&own_dir) || canon.starts_with(&git_dir) {
-                return Err(bad(format!("starter watch \"{}\" cannot watch .{NAME} or .git", w.folder)));
+                return Err(bad(format!("starter watch \"{folder}\" cannot watch .{NAME} or .git")));
             }
             if !seen_watches.insert((canon.clone(), w.space.clone())) {
-                return Err(bad(format!("starter watch \"{}\" into \"{}\" is listed twice", w.folder, w.space)));
+                return Err(bad(format!("starter watch \"{folder}\" into \"{}\" is listed twice", w.space)));
             }
             watch_folders.push((canon, w.space.clone()));
         }
@@ -472,7 +537,7 @@ impl LoadedStarter {
                 (Some(rel), None) => RawSeed::Text(safe_read_inside(&root, rel, kernel::kernel::INLINE_MAX)?),
                 (None, Some(val)) => RawSeed::Json(val.clone()),
             };
-            for s in a.read.iter().chain(&a.write) {
+            for s in a.read.iter().chain(&a.write).chain(a.wakes_on.as_ref().map(|w| &w.space)) {
                 if !known_spaces.contains(s) {
                     return Err(bad(format!("starter agent \"{}\" references unknown space \"{s}\"", a.name)));
                 }
@@ -548,6 +613,7 @@ impl LoadedStarter {
 
     /// Pre-check every standing agent's body/interpreter availability before mutating the swarm.
     pub fn check_bodies_and_interpreters(&self, bodies: &[String], interpreters: &[String]) -> Result<()> {
+        self.check_watch_interpreters(|name| interpreters.iter().any(|i| i == name))?;
         for a in &self.manifest.agents {
             if let Some(sc) = &a.script {
                 if !interpreters.iter().any(|i| i == &sc.interpreter) {
@@ -567,6 +633,18 @@ impl LoadedStarter {
             }
         }
         Ok(())
+    }
+
+    fn check_watch_interpreters(&self, there: impl Fn(&str) -> bool) -> Result<()> {
+        match self.manifest.watches.iter().filter_map(|w| w.script.as_ref()).find(|sc| !there(&sc.interpreter)) {
+            Some(sc) => Err(bad(format!("the watched script \"{}\" runs on \"{}\", an interpreter this node does not have: `{NAME} interpreter {} /full/path/to/it` declares it", sc.item_file, sc.interpreter, sc.interpreter))),
+            None => Ok(()),
+        }
+    }
+
+    /// Pre-check every folder to watch, for the swarm in `swarm` whose node keeps its state in `state`.
+    pub fn check_watch_folders(&self, swarm: &Path, state: &Path) -> Result<()> {
+        self.watch_folders.iter().try_for_each(|(folder, _)| kernel::watch::may_add(folder, swarm, state).map(drop))
     }
 
     /// Pre-check every standing agent's expanded seed size before writing anything to the log.
@@ -610,7 +688,7 @@ impl LoadedStarter {
             .iter()
             .map(|i| &i.space)
             .chain(self.manifest.watches.iter().map(|w| &w.space))
-            .chain(self.manifest.agents.iter().flat_map(|a| a.read.iter().chain(&a.write)));
+            .chain(self.manifest.agents.iter().flat_map(|a| a.read.iter().chain(&a.write).chain(a.wakes_on.as_ref().map(|w| &w.space))));
         for s in refs {
             if !declared.contains(s.as_str()) && !present.contains_key(s) {
                 return Err(bad(format!(
@@ -718,18 +796,6 @@ impl LoadedStarter {
         report.is_resume = is_resume;
         let me = k.session_as(person)?;
 
-        // Folder watches (additive, idempotent).
-        let current_watches = kernel::watch::watches(&k.store.state)?;
-        for (folder, sp_name) in &self.watch_folders {
-            let sid = space_ids.get(sp_name).ok_or_else(|| bad(format!("space \"{sp_name}\" not found for starter watch")))?;
-            if current_watches.iter().any(|w| &w.folder == folder && &w.space == sid) {
-                report.watches_kept.push(format!("{} -> #{sp_name}", folder.display()));
-                continue;
-            }
-            kernel::watch::add(k, person, folder, sid)?;
-            report.watches_added.push(format!("{} -> #{sp_name}", folder.display()));
-        }
-
         // Budget: applied on fresh start only; resume never overwrites the person's own edits.
         if let Some(wanted) = self.budget_tokens {
             if is_resume {
@@ -807,15 +873,21 @@ impl LoadedStarter {
                 return Err(bad(format!("starter agent name \"{}\" collides with a non-agent key on this node", a.name)));
             }
 
+            let pass = a.pass || a.lead;
             let sid_of = |s: &String| space_ids.get(s).ok_or_else(|| bad(format!("space \"{s}\" not found for starter agent \"{}\"", a.name)));
             let mut gives = Vec::new();
             for s in &a.read {
-                gives.push(Give::new(What::Read, Some(sid_of(s)?), a.pass));
+                gives.push(Give::new(What::Read, Some(sid_of(s)?), pass));
             }
             for s in &a.write {
-                gives.push(Give::new(What::Write, Some(sid_of(s)?), a.pass));
+                gives.push(Give::new(What::Write, Some(sid_of(s)?), pass));
             }
-            if let Some(sc) = &a.script {
+            if a.lead {
+                // the body `up` keeps for its orchestrator is not one to make workers on
+                let workers = available_bodies.keys().filter(|b| *b != "orchestrator").cloned().collect();
+                gives.push(Give { what: What::Spawn, space: None, pass: true, bodies: Some(workers), scripts: !available_interpreters.is_empty() });
+            }
+            let made = if let Some(sc) = &a.script {
                 if !available_interpreters.contains_key(&sc.interpreter) {
                     return Err(bad(format!(
                         "starter script agent \"{}\" requires interpreter \"{}\", which is not declared on this node",
@@ -823,7 +895,7 @@ impl LoadedStarter {
                     )));
                 }
                 let item_id = &item_ids[&sc.item_file];
-                me.spawn_script(Some(&a.name), Some(label), &seed, &sc.interpreter, item_id, &gives, None)?;
+                me.spawn_script(Some(&a.name), Some(label), &seed, &sc.interpreter, item_id, &gives, None)?
             } else {
                 let body_name = a.body.as_deref().expect("validated");
                 if !available_bodies.contains_key(body_name) {
@@ -834,11 +906,55 @@ impl LoadedStarter {
                         known.join(", ")
                     )));
                 }
-                me.spawn_tuned(Some(&a.name), Some(label), &seed, body_name, a.model.as_deref(), a.effort.as_deref(), &gives, None)?;
-            }
+                let narrow = kernel::agent::Narrow { sealed: false, writes: a.writes.filter(|w| !w) };
+                me.spawn_narrowed(Some(&a.name), Some(label), &seed, body_name, a.model.as_deref(), a.effort.as_deref(), narrow, &gives, None)?
+            };
             report.agents_spawned.push(a.name.clone());
+            if a.lead {
+                me.grant_spaces_passable(&made.key, None, true)?;
+            }
+            if let Some(on) = &a.wakes_on {
+                // written with the agent's own key, in the write that makes it: it is armed before it runs
+                let filter = Filter { spaces: vec![sid_of(&on.space)?.clone()], tags: on.tags.clone(), ..Filter::default() };
+                k.session(k.store.load_agent_key(&a.name)?).wakes_on(&filter)?;
+            }
         }
 
+        // Folder watches (additive, idempotent). Last: they go to a file and not to the log, and a
+        // refusal above must leave none behind.
+        self.check_watch_interpreters(|name| available_interpreters.contains_key(name))?;
+        let current_watches = kernel::watch::watches(&k.store.state)?;
+        for (folder, sp_name) in &self.watch_folders {
+            let sid = space_ids.get(sp_name).ok_or_else(|| bad(format!("space \"{sp_name}\" not found for starter watch")))?;
+            if current_watches.iter().any(|w| &w.folder == folder && &w.space == sid) {
+                report.watches_kept.push(format!("{} -> #{sp_name}", folder.display()));
+                continue;
+            }
+            report.watch_keys.push(kernel::watch::add(k, person, folder, sid)?.key);
+            report.watches_added.push(format!("{} -> #{sp_name}", folder.display()));
+        }
+        // Command watches. The script is kept in the node's state folder, under the space's id: the
+        // folder it came from may go, and a newer version of it takes the place of the one before
+        let project = std::fs::canonicalize(k.store.dir.parent().unwrap_or(&k.store.dir))?;
+        for w in &self.manifest.watches {
+            let Some(sc) = &w.script else { continue };
+            let sid = space_ids.get(&w.space).ok_or_else(|| bad(format!("space \"{}\" not found for starter watch", w.space)))?;
+            let dir = k.store.state.join("watch-scripts").join(sid);
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join(sc.item_file.replace('%', "%25").replace('/', "%2F"));
+            report.files_were.push((file.clone(), std::fs::read(&file).ok()));
+            std::fs::write(&file, &self.item_contents[&sc.item_file])?;
+            let mut command = available_interpreters[&sc.interpreter].command();
+            command.extend([file.display().to_string(), sid.clone()]);
+            let said = format!("{} -> #{}", sc.item_file, w.space);
+            if kernel::watch::cmd_watches(&k.store.state)?.iter().any(|c| c.command == command && &c.space == sid) {
+                report.watches_kept.push(said);
+                continue;
+            }
+            let watch = kernel::watch::add_cmd(k, person, command, &project, sid, w.every_ms.unwrap_or(kernel::watch::CMD_EVERY_DEFAULT_MS), kernel::watch::CMD_TIMEOUT_DEFAULT_MS)?;
+            report.watch_keys.push(watch.key);
+            report.watches_added.push(said);
+        }
         Ok(())
     }
 
@@ -886,7 +1002,13 @@ impl LoadedStarter {
         if report.is_resume {
             println!("    note: resume is additive (items, spaces, watches, and agents removed from starter.json are left in the swarm)");
         }
-        for (sp, check) in &report.missing_checks {
+        report.say_missing_checks();
+    }
+}
+
+impl ApplyReport {
+    pub fn say_missing_checks(&self) {
+        for (sp, check) in &self.missing_checks {
             eprintln!(
                 "{NAME}: starter space \"{}\" is gated by check \"{}\", which is not declared on this node yet: `{NAME} check {} -- /full/path/to/program ...`",
                 prompt::for_terminal(sp),
@@ -939,6 +1061,61 @@ pub fn resume_person(k: &Kernel, who: Option<&str>) -> Result<String> {
     Err(bad("no local person key with root found: pass --as <who>"))
 }
 
+/// The built-in spaces this swarm has, by name.
+pub fn builtin_spaces(k: &Kernel) -> BTreeMap<String, String> {
+    [prompt::FIRST_SPACE, WORK_SPACE, config_outbox::SPACE].iter().filter_map(|name| Some((name.to_string(), k.space_id(name).ok()?))).collect()
+}
+
+/// The values the start filled seeds with; a swarm started before they were kept gets the ones
+/// that can be found again here.
+pub fn fill_here(k: &Kernel, project: &Path, spaces: &BTreeMap<String, String>) -> Fill {
+    let id = |name: &str, or: &str| spaces.get(name).cloned().unwrap_or_else(|| or.to_string());
+    Fill::load(&k.store).unwrap_or_else(|| {
+        Fill::new(vec![
+            ("{project}", project.display().to_string()),
+            ("{main_id}", id(prompt::FIRST_SPACE, "")),
+            ("{work_id}", id(WORK_SPACE, "")),
+            ("{config_id}", id(config_outbox::SPACE, "none")),
+            ("{main}", prompt::FIRST_SPACE.to_string()),
+            ("{work}", WORK_SPACE.to_string()),
+            ("{config}", config_outbox::SPACE.to_string()),
+        ])
+    })
+}
+
+/// Everything `f` writes, in one write: a node that is running sees all of it or nothing, and so
+/// wakes no agent before the rest is there. When it fails, what is not in the log is put back too:
+/// the lists of watches, their scripts, and the keys that were made.
+pub fn whole(k: &Kernel, report: &mut ApplyReport, f: impl FnOnce(&mut ApplyReport) -> Result<()>) -> Result<()> {
+    let done = k.batch(|| {
+        report.files_were = ["watches.json", "cmd_watches.json"].map(|name| k.store.state.join(name)).map(|file| (file.clone(), std::fs::read(file).ok())).into();
+        report.keys_were = k.store.agent_keys()?.into_iter().map(|(name, _)| name).collect();
+        let done = f(report);
+        if done.is_err() {
+            // before another command may change the same files
+            put_back(k, report);
+        }
+        done
+    });
+    if done.is_err() {
+        put_back(k, report);
+    }
+    done
+}
+
+fn put_back(k: &Kernel, report: &mut ApplyReport) {
+    for (file, was) in report.files_were.drain(..).rev() {
+        let _ = match was {
+            Some(bytes) if std::fs::read(&file).is_ok_and(|now| now == bytes) => Ok(()),
+            Some(bytes) => std::fs::write(file.with_extension("back"), bytes).and_then(|()| std::fs::rename(file.with_extension("back"), &file)),
+            None => std::fs::remove_file(&file),
+        };
+    }
+    for name in report.agents_spawned.drain(..).chain(report.watch_keys.drain(..).filter(|name| !report.keys_were.contains(name))) {
+        let _ = k.store.remove_agent_key(&name);
+    }
+}
+
 /// Idempotently reconcile a declarative starter folder against an existing swarm on resume.
 pub fn resume_starter_dir(folder: &Path, who: Option<&str>, starter_dir: &Path) -> Result<ApplyReport> {
     let project = std::fs::canonicalize(folder)?;
@@ -946,33 +1123,12 @@ pub fn resume_starter_dir(folder: &Path, who: Option<&str>, starter_dir: &Path) 
     let k = Kernel::open(folder)?;
     let person = resume_person(&k, who)?;
 
-    let mut space_ids = BTreeMap::new();
-    for builtin in [prompt::FIRST_SPACE, WORK_SPACE, config_outbox::SPACE] {
-        if let Ok(id) = k.space_id(builtin) {
-            space_ids.insert(builtin.to_string(), id);
-        }
-    }
+    let mut space_ids = builtin_spaces(&k);
     loaded.check_builtins_present(&space_ids)?;
-    let main_id = space_ids.get(prompt::FIRST_SPACE).cloned().unwrap_or_default();
-    let work_id = space_ids.get(WORK_SPACE).cloned().unwrap_or_default();
-    let config_id = space_ids.get(config_outbox::SPACE).cloned().unwrap_or_else(|| "none".into());
-    let project_str = project.display().to_string();
-
-    // The values the start filled seeds with; a swarm started before they were kept gets the ones
-    // that can be found again here.
-    let fill = Fill::load(&k.store).unwrap_or_else(|| {
-        Fill::new(vec![
-            ("{project}", project_str),
-            ("{main_id}", main_id),
-            ("{work_id}", work_id),
-            ("{config_id}", config_id),
-            ("{main}", prompt::FIRST_SPACE.to_string()),
-            ("{work}", WORK_SPACE.to_string()),
-            ("{config}", config_outbox::SPACE.to_string()),
-        ])
-    });
+    let fill = fill_here(&k, &project, &space_ids);
     let base_expand = |raw: &str| fill.apply(raw);
     loaded.check_seed_sizes(base_expand)?;
+    loaded.check_watch_folders(&k.store.dir, &k.store.state)?;
 
     let mut report = ApplyReport::default();
     // Pre-check bodies & interpreters for any agents not yet created (strictly by key name).
@@ -1003,34 +1159,36 @@ pub fn resume_starter_dir(folder: &Path, who: Option<&str>, starter_dir: &Path) 
         }
     }
 
-    let item_ids = loaded.apply_spaces_and_items(&k, &person, &mut space_ids, &mut report)?;
-    // Grant newly added declared spaces to the existing orchestrator, and warn if its seed changed.
-    if let Ok(orch_key) = k.store.load_agent_key("orchestrator") {
-        let me = k.session_as(&person)?;
-        if !report.spaces_created.is_empty() {
-            let wanted: HashSet<String> = loaded.orchestrator_extra_spaces().into_iter().collect();
-            for sp in &report.spaces_created {
-                if wanted.contains(sp) {
-                    if let Some(sid) = space_ids.get(sp) {
-                        me.grant(&orch_key.id(), What::Read, Some(sid), true)?;
-                        me.grant(&orch_key.id(), What::Write, Some(sid), true)?;
+    whole(&k, &mut report, |report| {
+        let item_ids = loaded.apply_spaces_and_items(&k, &person, &mut space_ids, report)?;
+        // Grant newly added declared spaces to the existing orchestrator, and warn if its seed changed.
+        if let Ok(orch_key) = k.store.load_agent_key("orchestrator") {
+            let me = k.session_as(&person)?;
+            if !report.spaces_created.is_empty() {
+                let wanted: HashSet<String> = loaded.orchestrator_extra_spaces().into_iter().collect();
+                for sp in &report.spaces_created {
+                    if wanted.contains(sp) {
+                        if let Some(sid) = space_ids.get(sp) {
+                            me.grant(&orch_key.id(), What::Read, Some(sid), true)?;
+                            me.grant(&orch_key.id(), What::Write, Some(sid), true)?;
+                        }
+                    }
+                }
+            }
+            if let Some(orch_raw) = &loaded.orchestrator_seed {
+                let existing_agents = k.agents()?;
+                if let Some(live_orch) = existing_agents.iter().find(|ex| ex.key == orch_key.id()) {
+                    let expected = LoadedStarter::expand_ids(&base_expand(orch_raw), &space_ids, &item_ids);
+                    if let Some(old_seed) = stored_agent_seed(&me, &live_orch.id) {
+                        if old_seed != expected {
+                            report.agents_stale.push(("orchestrator".to_string(), "seed"));
+                        }
                     }
                 }
             }
         }
-        if let Some(orch_raw) = &loaded.orchestrator_seed {
-            let existing_agents = k.agents()?;
-            if let Some(live_orch) = existing_agents.iter().find(|ex| ex.key == orch_key.id()) {
-                let expected = LoadedStarter::expand_ids(&base_expand(orch_raw), &space_ids, &item_ids);
-                if let Some(old_seed) = stored_agent_seed(&me, &live_orch.id) {
-                    if old_seed != expected {
-                        report.agents_stale.push(("orchestrator".to_string(), "seed"));
-                    }
-                }
-            }
-        }
-    }
-    loaded.apply_rest(&k, &person, &space_ids, &item_ids, base_expand, true, &mut report)?;
+        loaded.apply_rest(&k, &person, &space_ids, &item_ids, base_expand, true, report)
+    })?;
     loaded.print_report(&report);
     Ok(report)
 }

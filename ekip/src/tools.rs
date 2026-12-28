@@ -659,7 +659,12 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
         "grant" => {
             let a: Grant = args(tool, value)?;
             let give = Give { what: a.what, space: a.space, pass: a.pass, bodies: a.bodies, scripts: a.scripts };
-            Ok(json!({ "id": session.give_with(&a.to, &give)?.id }))
+            let id = session.give_with(&a.to, &give)?.id;
+            let mut reply = json!({ "id": id });
+            if let Some(g) = session.k.waiting_grants()?.iter().find(|g| g.id == id) {
+                reply["waiting"] = json!(crate::prompt::grant_waits(&g.how()));
+            }
+            Ok(reply)
         }
         "undo" => {
             #[derive(Deserialize)]

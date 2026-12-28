@@ -1,0 +1,15 @@
+{
+  "name": "hillclimb",
+  "description": "A lead that measures a number, sends out attempts to better it, keeps score and stops by itself",
+  "spaces": [{ "name": "climb" }],
+  "items": [{ "space": "climb", "file": "scoreboard.py", "tags": ["script", "scoreboard"] }],
+  "agents": [
+    {
+      "name": "lead",
+      "lead": true,
+      "seed": "lead.md",
+      "read": ["main", "climb"],
+      "write": ["main", "climb"]
+    }
+  ]
+}
