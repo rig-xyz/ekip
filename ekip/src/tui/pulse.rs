@@ -1156,11 +1156,11 @@ fn draw_topology(buf: &mut Buffer, body: Rect, p: &mut PulseView) -> String {
     y += 2;
     let (before, after) = s.paths.unwrap_or((0, 0));
     let mut gauges: Vec<(&str, String, Option<f64>, Color)> = vec![
-        (if w >= 110 { "Linked agents" } else { "Linked" }, ratio(s.linked, s.agents), (s.agents > 0).then(|| s.linked as f64 / s.agents as f64), Color::Green),
-        (if w >= 110 { "Two-way links" } else { "Two-way" }, ratio(s.two_way, s.edges), (s.edges > 0).then(|| s.two_way as f64 / s.edges as f64), Color::Cyan),
+        (if w >= 110 { "Linked agents" } else { "Linked" }, ratio(s.linked, s.agents), (s.agents > 0).then_some(s.linked as f64 / s.agents as f64), Color::Green),
+        (if w >= 110 { "Two-way links" } else { "Two-way" }, ratio(s.two_way, s.edges), (s.edges > 0).then_some(s.two_way as f64 / s.edges as f64), Color::Cyan),
         (if w >= 105 { "Centralization" } else { "Central" }, pct(s.centralization), s.centralization, Color::LightMagenta),
         (if w >= 78 { "Hub share" } else { "Hub" }, pct(s.hub_share), s.hub_share, Color::Yellow),
-        (if w >= 110 { "Paths w/o hub" } else { "Paths" }, if before > 0 { format!("{after}/{before}") } else { "-".into() }, (before > 0).then(|| after as f64 / before as f64), Color::Green),
+        (if w >= 110 { "Paths w/o hub" } else { "Paths" }, if before > 0 { format!("{after}/{before}") } else { "-".into() }, (before > 0).then_some(after as f64 / before as f64), Color::Green),
     ];
     if w < 88 {
         gauges.remove(2);
@@ -1232,8 +1232,8 @@ fn draw_routes(buf: &mut Buffer, area: Rect, p: &mut PulseView, s: &model::Summa
             put_right(buf, contacts.x + 49, y, &p.model.received(k).to_string(), 8, Style::default().fg(Color::White));
             if cw >= 64 {
                 let gw = cw - 52 - 6;
-                gauge(buf, contacts.x + 51, y, gw, (n1 > 0).then(|| d as f64 / n1 as f64), Color::LightMagenta);
-                put_right(buf, contacts.x + cw as u16 - 1, y, &pct((n1 > 0).then(|| d as f64 / n1 as f64)), 5, label_style());
+                gauge(buf, contacts.x + 51, y, gw, (n1 > 0).then_some(d as f64 / n1 as f64), Color::LightMagenta);
+                put_right(buf, contacts.x + cw as u16 - 1, y, &pct((n1 > 0).then_some(d as f64 / n1 as f64)), 5, label_style());
             }
         }
     }
@@ -1276,7 +1276,7 @@ fn draw_routes(buf: &mut Buffer, area: Rect, p: &mut PulseView, s: &model::Summa
         put(buf, x + 23, y, &p.name(b), 20, Style::default().fg(Color::Cyan));
         put_right(buf, x + 50, y, &count.to_string(), 6, Style::default().fg(Color::LightMagenta));
         put_right(buf, x + 57, y, &p.model.route(b, a).to_string(), 6, label_style());
-        let share = (s.directed > 0).then(|| *count as f64 / s.directed as f64);
+        let share = (s.directed > 0).then_some(*count as f64 / s.directed as f64);
         put_right(buf, x + 64, y, &pct(share), 6, Style::default().fg(Color::White));
         let meter_w = (rw as u16).saturating_sub(66 + recent_w + 2) as usize;
         if meter_w >= 6 {

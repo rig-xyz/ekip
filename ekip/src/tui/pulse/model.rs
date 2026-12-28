@@ -461,7 +461,7 @@ fn summarize(agents: &[String], directed: &HashMap<(String, String), u64>, conta
         hub_share: hub.filter(|_| total > 0).map(|(_, v)| v as f64 / total as f64),
         paths,
         density: (n >= 2).then(|| 2.0 * edges as f64 / (n * (n - 1)) as f64),
-        avg_degree: (n > 0).then(|| 2.0 * edges as f64 / n as f64),
+        avg_degree: (n > 0).then_some(2.0 * edges as f64 / n as f64),
         shape: shape(contacts),
         tainted,
     }
@@ -740,7 +740,7 @@ fn series(m: &Model, now: u64, columns: usize) -> Series {
         s.peak_open = s.peak_open.max(count.max(0) as usize);
         last = t;
     }
-    s.parallel = (occupied > 0).then(|| parallel as f64 / occupied as f64);
+    s.parallel = (occupied > 0).then_some(parallel as f64 / occupied as f64);
 
     for x in m.samples.iter().filter(|x| x.at >= start) {
         if let (Some(i), Some(f)) = (col(x.at), x.ctx_max) {
