@@ -65,6 +65,8 @@ from pathlib import Path
 from typing import Any
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# A whole commit id, of either kind of repository.
+COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # What gh prints when GitHub refuses a question because the account's hourly allowance is spent.
 RATE_LIMITED = re.compile(r"rate limit", re.IGNORECASE)
 # How often a merge looks again while GitHub has not yet worked out whether it can merge.
@@ -179,6 +181,28 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def commit_at(where: Path, name: str) -> str:
+    """The whole id of the commit `name` is, or "": what git is given from there on, so that no
+    branch or tag of the person's that reads the same is taken for it."""
+    got = run([*GIT, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"], cwd=where)
+    full = got.stdout.decode("utf-8", "replace").strip()
+    return full if got.returncode == 0 and COMMIT.fullmatch(full) else ""
+
+
+def on_remote(repo: Path, remote: str, branch: str) -> str:
+    """The commit `branch` is at on the remote now, fetched. Neither a local branch, which may be
+    called `<remote>/<branch>` too, nor what was last seen of the remote: either may hold commits
+    that are not there, and a push on top would send them."""
+    ref = f"refs/remotes/{remote}/{branch}"
+    fetch = run([*GIT, "fetch", "--no-tags", remote, f"+refs/heads/{branch}:{ref}"], cwd=repo)
+    if fetch.returncode != 0:
+        raise RuntimeError(f"{branch} could not be fetched from {remote}: {fetch.stderr.decode('utf-8', 'replace').strip()}")
+    full = commit_at(repo, ref)
+    if not full:
+        raise RuntimeError(f"{branch} could not be read after it was fetched from {remote}")
+    return full
+
+
 def apply_diff_and_push(
     repo: Path,
     remote: str,
@@ -193,11 +217,12 @@ def apply_diff_and_push(
 
     No branch of the repository is moved: the work is done on no branch. A new one is made at the
     commit, only if it is not there, and removed again if the push fails. A push to a branch
-    already on the remote leaves the local one, which may hold commits of its own."""
+    already on the remote starts from the commit it is at there, and leaves the local one, which
+    may hold commits of its own. What is pushed is the new commit, by its id."""
+    start_ref = on_remote(repo, remote, branch) if reuse_existing_branch else base_ref
     tmp_dir = Path(tempfile.mkdtemp(prefix="ekip-gh-wt-"))
     wt = tmp_dir / "worktree"
     try:
-        start_ref = f"{remote}/{branch}" if reuse_existing_branch else base_ref
         wt_add = run([*GIT, "worktree", "add", "--detach", str(wt), start_ref], cwd=repo)
         if wt_add.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {wt_add.stderr.decode('utf-8', 'replace').strip()}")
@@ -226,7 +251,9 @@ def apply_diff_and_push(
             raise RuntimeError(f"git commit failed: {cm.stderr.decode('utf-8', 'replace').strip()}")
 
         sha = run([*GIT, "rev-parse", "--short", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
-        full = run([*GIT, "rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
+        full = commit_at(wt, "HEAD")
+        if not full:
+            raise RuntimeError("the new commit could not be read")
         ref = f"refs/heads/{branch}"
         if not reuse_existing_branch:
             # the empty old value: only when there is no such branch
@@ -234,12 +261,14 @@ def apply_diff_and_push(
             if made.returncode != 0:
                 raise RuntimeError(f"{branch} could not be made: {made.stderr.decode('utf-8', 'replace').strip()}")
         if not dry_run:
-            what = [remote, f"HEAD:{ref}"] if reuse_existing_branch else ["-u", remote, f"{ref}:{ref}"]
-            push = run([*GIT, "push", "--no-verify", *what], cwd=wt)
+            push = run([*GIT, "push", "--no-verify", remote, f"{full}:{ref}"], cwd=wt)
             if push.returncode != 0:
                 if not reuse_existing_branch:
                     run([*GIT, "update-ref", "-d", ref, full], cwd=wt)
                 raise RuntimeError(f"git push failed: {push.stderr.decode('utf-8', 'replace').strip()}")
+            if not reuse_existing_branch:
+                # a convenience, for a later `git pull` on it: without it nothing is lost
+                run([*GIT, "branch", f"--set-upstream-to=refs/remotes/{remote}/{branch}", branch], cwd=repo)
         return sha, full
     finally:
         run([*GIT, "worktree", "remove", "--force", str(wt)], cwd=repo)
@@ -454,13 +483,11 @@ def revert_push(act: str, args: argparse.Namespace, repo: Path, state: dict[str,
         entry["reverted"] = "dry-run"
         save_state(state_path, state)
         return
-    fetch = run([*GIT, "fetch", "--no-tags", args.remote, f"+refs/heads/{branch}:refs/remotes/{args.remote}/{branch}"], cwd=repo)
-    if fetch.returncode != 0:
-        fail(f"{branch} could not be fetched from {args.remote}: {fetch.stderr.decode('utf-8', 'replace').strip()}")
+    start = on_remote(repo, args.remote, branch)
     tmp_dir = Path(tempfile.mkdtemp(prefix="ekip-gh-wt-"))
     wt = tmp_dir / "worktree"
     try:
-        add = run([*GIT, "worktree", "add", "--detach", str(wt), f"{args.remote}/{branch}"], cwd=repo)
+        add = run([*GIT, "worktree", "add", "--detach", str(wt), start], cwd=repo)
         if add.returncode != 0:
             fail(f"git worktree add failed: {add.stderr.decode('utf-8', 'replace').strip()}")
         if run([*GIT, "merge-base", "--is-ancestor", sha, "HEAD"], cwd=wt).returncode != 0:
@@ -468,9 +495,11 @@ def revert_push(act: str, args: argparse.Namespace, repo: Path, state: dict[str,
         rv = run([*GIT, *BOT, "revert", "--no-edit", sha], cwd=wt)
         if rv.returncode != 0:
             fail(f"later pushes to {branch} changed the same lines: this push cannot be taken back cleanly")
-        new = run([*GIT, "rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
+        new = commit_at(wt, "HEAD")
+        if not new:
+            fail("the commit that takes the push back could not be read")
         # a plain push of one more commit: nothing is rewritten, and a branch that moved refuses it
-        push = run([*GIT, "push", "--no-verify", args.remote, f"HEAD:refs/heads/{branch}"], cwd=wt)
+        push = run([*GIT, "push", "--no-verify", args.remote, f"{new}:refs/heads/{branch}"], cwd=wt)
         if push.returncode != 0:
             fail(f"git push failed: {push.stderr.decode('utf-8', 'replace').strip()}")
         entry["reverted"] = new

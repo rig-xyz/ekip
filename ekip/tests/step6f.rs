@@ -1294,6 +1294,9 @@ fn pr_open_leaves_an_unpushed_local_branch_as_it_was() {
     }
     assert_eq!(g.remote_branches(), "ekip/free\nmain\n");
     assert_eq!(local(&g, "ekip/free"), g.remote_log("ekip/free")[0]);
+    // which follows the remote's, for a later `git pull` on it
+    let follows = Command::new("git").args(["for-each-ref", "--format=%(upstream)", "refs/heads/ekip/free"]).current_dir(&g.b.dir).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&follows.stdout).trim(), "refs/remotes/origin/ekip/free");
 }
 
 /// Nor does a push to a pull request the connector opened move the local branch, which may have
@@ -1310,6 +1313,67 @@ fn pr_push_leaves_unpushed_commits_on_the_local_branch() {
     assert_eq!(g.carry(&push)["state"], "done", "{}", g.card(&push));
     assert_eq!(g.remote_file("ekip/greeting", "hello.txt"), "hello world\nhello ekip\nand more\n");
     assert_eq!(local(&g, "ekip/greeting"), before, "the local branch was moved");
+}
+
+const MORE: &str = "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,3 @@\n hello world\n hello ekip\n+and more\n";
+
+/// A push sends its own commit, on what the remote has, and nothing else of this repository: not
+/// the commits of a local branch or tag that reads as the remote's branch, nor those the remote
+/// had once and was made to forget. Undoing it is the same.
+#[test]
+fn pr_push_and_its_undo_send_no_other_commit_of_this_repository() {
+    let g = Gh::new("only-its-own", &["pr_open=approval", "pr_push=approval"]);
+    let d = g.diff(GREETING, "ada");
+    let open = g.act("pr_open", &json!({ "diff": d, "branch": "ekip/demo" }), &[&d]);
+    assert_eq!(g.carry(&open)["state"], "done");
+    let opened = g.remote_log("ekip/demo");
+    let demo = opened[0].as_str();
+    let commit = |file: &str| {
+        git(&g.b.dir, &["checkout", "-q", "--detach", demo]);
+        std::fs::write(g.b.dir.join(file), "not to be sent\n").unwrap();
+        git(&g.b.dir, &["add", file]);
+        git(&g.b.dir, &["-c", "user.name=fen", "-c", "user.email=fen@example.com", "commit", "-q", "-m", file]);
+        let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&g.b.dir).output().unwrap();
+        git(&g.b.dir, &["checkout", "-q", "main"]);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let private = commit("private.txt");
+    for ambiguous in ["refs/heads/origin/ekip/demo", "refs/tags/origin/ekip/demo", "refs/tags/ekip/demo"] {
+        git(&g.b.dir, &["update-ref", ambiguous, &private]);
+    }
+    // as this repository last saw the branch, before it was made shorter from elsewhere
+    let withdrawn = commit("withdrawn.txt");
+    git(&g.b.dir, &["update-ref", "refs/remotes/origin/ekip/demo", &withdrawn]);
+
+    let more = g.diff(MORE, "ada");
+    let push = g.act("pr_push", &json!({ "diff": more, "branch": "ekip/demo" }), &[&more]);
+    let card = g.carry(&push);
+    assert_eq!(card["state"], "done", "{card}");
+    let pushed = g.remote_log("ekip/demo");
+    assert_eq!(pushed[1..], opened[..], "the push sent more than its own commit");
+    assert_eq!(g.remote_file("ekip/demo", "hello.txt"), "hello world\nhello ekip\nand more\n");
+
+    g.b.ok(&["undo", &push, "--as", "ada"]);
+    g.b.node_step();
+    g.adapter();
+    assert_eq!(g.card(&push)["state"], "reverted", "{}", g.card(&push));
+    assert_eq!(g.remote_log("ekip/demo")[1..], pushed[..], "the undo sent more than its own commit");
+    assert_eq!(g.remote_branches(), "ekip/demo\nmain\n");
+}
+
+/// A branch that is no longer on the remote is not made again by a push, from whatever this
+/// repository still has of it.
+#[test]
+fn pr_push_to_a_branch_gone_from_the_remote_sends_nothing() {
+    let g = Gh::new("gone", &["pr_open=approval", "pr_push=approval"]);
+    let d = g.diff(GREETING, "ada");
+    let open = g.act("pr_open", &json!({ "diff": d, "branch": "ekip/demo" }), &[&d]);
+    assert_eq!(g.carry(&open)["state"], "done");
+    git(&g.remote, &["update-ref", "-d", "refs/heads/ekip/demo"]);
+    let more = g.diff(MORE, "ada");
+    let card = g.carry(&g.act("pr_push", &json!({ "diff": more, "branch": "ekip/demo" }), &[&more]));
+    assert!(card["state"] == "failed" && card["error"].as_str().is_some_and(|e| e.contains("could not be fetched")), "{card}");
+    assert_eq!(g.remote_branches(), "main\n");
 }
 
 /// A `pr_open` that fails leaves no branch behind, so the same name can be asked for again.
