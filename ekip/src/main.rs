@@ -403,6 +403,9 @@ enum Command {
     Teams {
         #[arg(long)]
         json: bool,
+        /// Count tokens on this basis: the one given to `up` or `serve`, when one was.
+        #[arg(long, value_enum, default_value = "total")]
+        budget_basis: kernel::usage::Basis,
     },
     /// Create an agent: a key, a journal, grants no wider than yours, a seed. A running node wakes it.
     Spawn {
@@ -535,7 +538,7 @@ enum Command {
         #[arg(long = "read")]
         read: Vec<PathBuf>,
     },
-    /// Step 6c: the day's budget in tokens, as the harnesses report them: as 50000000/day, 50M or 500k. Past it, no new session opens but one a person causes, by a line of their own or `wake`. A guard against a blowup, not accounting. With no amount, the budget and what was used today.
+    /// Step 6c: the day's budget in tokens, as the harnesses report them: as 50000000/day, 50M or 500k. Past it, no new session opens but one a person causes, by a line of their own or `wake`. A guard against a blowup, not accounting. With no amount, the budget and what was used today: `used_today` is the sessions that are over, and `used_with_open_sessions` adds an estimate for those still open. The second is what the budget is held against.
     Budget {
         /// Read today's usage on this basis. For enforcement, supply the same option to up or serve.
         #[arg(long, value_enum, default_value = "total", conflicts_with = "amount")]
@@ -2795,16 +2798,20 @@ fn run(cli: &Cli) -> Result<()> {
     if let Command::Harness { json, action } = &cli.command {
         return harness_cmd(&folder, action.as_ref(), *json);
     }
-    if matches!(cli.command, Command::Teams { json: false }) && kernel::store::find(&folder).is_none() {
+    if matches!(cli.command, Command::Teams { json: false, .. }) && kernel::store::find(&folder).is_none() {
         team::none();
         return Ok(());
     }
-    let k = Kernel::open(&folder)?;
+    let mut k = Kernel::open(&folder)?;
+    if let Command::Teams { budget_basis, .. } = &cli.command {
+        k.budget_basis = *budget_basis;
+    }
+    let k = k;
     match &cli.command {
         Command::Team { action: TeamAction::Add { .. } } => unreachable!("handled above"),
         Command::Team { action: TeamAction::Stop { team, who } } => team::stop(&k, who.as_deref(), team)?,
         Command::Team { action: TeamAction::Export { team, folder, who } } => team::export(&k, who.as_deref(), team, folder)?,
-        Command::Teams { json } => team::list(&k, *json)?,
+        Command::Teams { json, .. } => team::list(&k, *json)?,
         Command::Init { .. } | Command::Serve(_) | Command::Up { .. } | Command::Secret { .. } | Command::Login { .. } | Command::Harness { .. } => unreachable!("handled above"),
         Command::Pulse { .. } | Command::Map { .. } | Command::Topology { .. } | Command::Surface { .. } | Command::Share { .. } | Command::Join { .. } => unreachable!("handled above"),
         Command::Spawn { seed, body: runs, script, interpreter, name, label, grants, lens, sealed, no_writes, who } => {
@@ -3459,8 +3466,10 @@ fn run(cli: &Cli) -> Result<()> {
             println!("{}", terminal_json(&serde_json::to_string(&body::interpreters(&k.store)?[name])?));
         }
         Command::Budget { amount: None, budget_basis, .. } => {
-            let usage = k.usage_today(now_ms())?;
-            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": usage.charged(*budget_basis), "closed_usage": usage }).to_string()));
+            let used = kernel::node::UsedToday::read(&k, &k.sessions()?, now_ms())?;
+            let closed = used.closed.charged(*budget_basis);
+            let all = used.all(*budget_basis);
+            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": closed, "closed_usage": used.closed, "used_by_finished_sessions": closed, "used_by_open_sessions": used.open, "used_with_open_sessions": all, "open_sessions": used.open_sessions, "open_sessions_with_no_figure": used.open_silent }).to_string()));
         }
         Command::Budget { amount: Some(amount), who, .. } => {
             let who = who.clone().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "me".to_string());

@@ -158,6 +158,9 @@ pub enum Note {
     /// Step 6c: the day's tokens reached the budget: only a session a person caused opens until
     /// the day turns or a person raises it. Said once each time the day closes.
     Budget { used: u64, per_day: u64 },
+    /// 0.2.4: this agent has a reason to wake and is held back, as the day's budget is spent.
+    /// Said once for each reason, while it is.
+    HeldForBudget { name: String, about: About },
     /// Step 6d: script bodies opened as many sessions today as a day allows. Said once a day.
     Scripts { opened: u64, per_day: u64 },
     /// Step 6c: an agent's claims at a gate were refused so many times in a row that a refusal
@@ -174,6 +177,37 @@ pub enum Note {
     /// Slice 2: an agent that writes was given a worktree, had it taken back or removed, or
     /// left changes the node committed on its branch.
     Worktree { agent: String, what: String },
+}
+
+/// What a wake that is held back was for, as far as the person here can read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum About {
+    /// The latest post it would read: who wrote it, in which space, its first words, and how many
+    /// more wait with it.
+    Post { by: String, space: String, words: String, more: usize },
+    /// Something that is no post the person can read.
+    Other(&'static str),
+}
+
+/// How many characters of a post a notice shows.
+const FIRST_WORDS: usize = 200;
+
+impl About {
+    /// The notice, without the post's own words.
+    pub fn says(&self, name: &str) -> String {
+        let what = match self {
+            About::Post { by, space, more: 0, .. } => format!("a post by {by} in {space}"),
+            About::Post { by, space, more, .. } => format!("a post by {by} in {space}, and {more} more"),
+            About::Other(what) => what.to_string(),
+        };
+        format!("{name} is not started, as the day's budget is spent. What waits for it: {what}")
+    }
+    pub fn words(&self) -> Option<&str> {
+        match self {
+            About::Post { words, .. } => Some(words),
+            About::Other(_) => None,
+        }
+    }
 }
 
 /// What a person is told of an agent a stop cut off, after its name.
@@ -204,6 +238,10 @@ impl std::fmt::Display for Note {
             Note::GrantWaits { agent, .. } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you give it yourself (`{} holds` shows it, and what to do)", crate::NAME),
             Note::Scripts { opened, per_day } => write!(f, "script bodies opened {opened} sessions today, of {per_day} a day: no new one opens but one a person causes, until the day turns"),
             Note::Budget { used, per_day } => write!(f, "the day's budget is spent ({used} of {per_day} tokens, as the harnesses reported them): no new session opens but one a person causes, until the day turns or a person raises it (`{} budget <tokens>/day`)", crate::NAME),
+            Note::HeldForBudget { name, about } => match about.words() {
+                Some(words) => write!(f, "{}: \"{words}\"", about.says(name)),
+                None => write!(f, "{}", about.says(name)),
+            },
             Note::Ceiling { spent, per_day } => write!(f, "the day's ceiling is all but spent ({spent} of {per_day} millionths of a dollar): no new session opens until the day turns or a person raises it (`{} ceiling`)", crate::NAME),
         }
     }
@@ -364,6 +402,8 @@ pub struct Node {
     told_ceiling: Option<u64>,
     /// Step 6c: the day for which the node said the budget was reached.
     told_budget: Option<u64>,
+    /// 0.2.4: the agents held back for the budget, each with the reason the node said, while it is spent.
+    told_held: HashSet<(String, String)>,
     /// Step 6d: the day for which the node said script sessions reached their cap.
     told_scripts: Option<u64>,
     /// Step 6c: the agents and gates the node said were stuck, while they are.
@@ -442,6 +482,42 @@ pub struct LiveSession {
 pub fn read_live(state: &Path) -> Vec<LiveSession> {
     let path = state.join("live.json");
     std::fs::read(&path).ok().filter(|b| b.len() < 256 << 10).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The sessions among `sessions` that are open, as the node last described them.
+pub fn open_now(k: &Kernel, sessions: &[crate::agent::Sat]) -> Vec<LiveSession> {
+    let mut live = read_live(&k.store.state);
+    live.retain(|row| sessions.iter().any(|s| s.how.is_none() && s.agent == row.agent && s.wake == row.wake));
+    live
+}
+
+/// What the day's budget is held against: the tokens of the sessions that are over, and an estimate
+/// for those still open.
+pub struct UsedToday {
+    pub closed: crate::usage::DailyUsage,
+    pub open: u64,
+    /// The open sessions of agents that run on a model, and how many of them gave no figure yet.
+    pub open_sessions: u64,
+    pub open_silent: u64,
+}
+
+impl UsedToday {
+    pub fn read(k: &Kernel, sessions: &[crate::agent::Sat], now: u64) -> Result<UsedToday> {
+        let scripts: HashSet<String> = k.agents_ever()?.into_iter().filter(|a| a.script.is_some()).map(|a| a.id).collect();
+        let live = open_now(k, sessions);
+        let mut used = UsedToday { closed: k.usage_today(now)?, open: 0, open_sessions: 0, open_silent: 0 };
+        for sat in sessions.iter().filter(|s| s.how.is_none() && !scripts.contains(&s.agent)) {
+            used.open_sessions += 1;
+            match live.iter().find(|l| l.wake == sat.wake).and_then(|l| l.budget_estimate).filter(|n| *n > 0) {
+                Some(n) => used.open = used.open.saturating_add(n),
+                None => used.open_silent += 1,
+            }
+        }
+        Ok(used)
+    }
+    pub fn all(&self, basis: crate::usage::Basis) -> u64 {
+        self.closed.charged(basis).saturating_add(self.open)
+    }
 }
 
 /// Hand a body the credentials its entry names: variables into `env`, files into its habitat.
@@ -591,6 +667,7 @@ impl Node {
             ledger: Arc::new(Ledger::default()),
             told_ceiling: None,
             told_budget: None,
+            told_held: HashSet::new(),
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
             told_grants,
@@ -1157,16 +1234,23 @@ impl Node {
             let used = self.k.tokens_today(now)?.saturating_add(self.open_budget_tokens());
             if used >= per_day {
                 let script_agents: std::collections::HashSet<String> = self.k.agents()?.into_iter().filter(|a| a.script.is_some()).map(|a| a.id).collect();
-                plan.start.retain(|a| {
-                    script_agents.contains(a)
-                        || waiting.iter().find(|w| w.agent == *a).is_some_and(|w| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. })))
-                });
+                let by_person = |w: &Waiting| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. }));
+                let due: Vec<&Waiting> = waiting.iter().filter(|w| plan.start.contains(&w.agent) || w.due.is_some_and(|at| at <= now)).collect();
+                let held: Vec<&Waiting> = due.into_iter().filter(|w| !script_agents.contains(&w.agent) && !by_person(w)).collect();
+                plan.start.retain(|a| !held.iter().any(|w| w.agent == *a));
                 if self.told_budget != Some(day.start) {
                     self.told_budget = Some(day.start);
                     self.notes.push(Note::Budget { used, per_day });
                 }
+                for w in held {
+                    let fired: Vec<&Trigger> = w.triggers.iter().filter(|t| t.fired(now, &self.options.wake)).collect();
+                    if self.told_held.insert((w.agent.clone(), format!("{:?}", fired.last()))) {
+                        self.say_held(&w.agent, &fired)?;
+                    }
+                }
             } else {
                 self.told_budget = None;
+                self.told_held.clear();
             }
         }
         for agent in plan.cancel {
@@ -1187,6 +1271,26 @@ impl Node {
             plan.next
         };
         Ok(next)
+    }
+
+    /// 0.2.4: say what the wake of an agent that is held back for the budget was for. A post is
+    /// quoted when every person whose key is here may read it, and nothing is written.
+    fn say_held(&mut self, agent: &str, fired: &[&Trigger]) -> Result<()> {
+        let Some((_, key)) = self.k.agent(agent)? else { return Ok(()) };
+        let name = self.k.store.agent_keys()?.into_iter().find(|(_, id)| *id == key).map_or_else(|| key[..key.len().min(8)].to_string(), |(name, _)| name);
+        let posts: Vec<&String> = fired.iter().filter_map(|t| if let Trigger::Event { id, .. } = t { Some(id) } else { None }).collect();
+        let about = match (posts.last().map(|id| self.k.first_words(id, FIRST_WORDS)).transpose()?.flatten(), fired.last()) {
+            (Some((by, space, words)), _) => About::Post { by, space, words, more: posts.len() - 1 },
+            (None, Some(Trigger::Spawn)) => About::Other("its first session"),
+            (None, Some(Trigger::Timer { .. })) => About::Other("its timer, which has run out"),
+            (None, Some(Trigger::Count { .. })) => About::Other("the posts it waited for, which are all in"),
+            (None, Some(Trigger::CutOff { .. })) => About::Other("the work it was cut off from when ekip stopped"),
+            (None, Some(Trigger::ChildFailed { .. })) => About::Other("a session of a helper of its, which did not end well"),
+            (None, Some(Trigger::Refused { .. } | Trigger::Admitted { .. })) => About::Other("the answer of a check to what it claimed"),
+            (None, _) => About::Other("a post"),
+        };
+        self.notes.push(Note::HeldForBudget { name, about });
+        Ok(())
     }
 
     /// Write current open-session activity to `<state>/live.json` when changed.

@@ -182,6 +182,29 @@ pub struct Names {
     records: HashMap<String, String>,
 }
 
+impl Kernel {
+    /// Who wrote a post, in which space, and its first words on one line: for the screen of this
+    /// node. None when there is no such post, or a person whose key is here may not read it.
+    pub(crate) fn first_words(&self, id: &str, max: usize) -> Result<Option<(String, String, String)>> {
+        let Some(event) = self.strings("SELECT event FROM events WHERE id = ?1", &[&id])?.pop() else { return Ok(None) };
+        let event: Event = serde_json::from_str(&event)?;
+        for (_, key) in self.store.keys()? {
+            if self.is_person(&key)? && !self.can_read(&key, &event.space)? {
+                return Ok(None);
+            }
+        }
+        let text = match &event.body {
+            Body::Text(text) => text.clone(),
+            Body::Blob(b) => String::from_utf8_lossy(&self.store.get(&b.blob)?.unwrap_or_default()).into_owned(),
+        };
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = if line.chars().count() > max { format!("{}…", line.chars().take(max).collect::<String>()) } else { line };
+        let names = Names::of(self, true)?;
+        let agent = self.store.agent_keys()?.into_iter().find(|(_, key)| *key == event.by).map(|(name, _)| name);
+        Ok(Some((agent.unwrap_or_else(|| names.key(&event.by)), names.space(&event.space), words)))
+    }
+}
+
 impl Names {
     /// Every space known to this view as `(id, name)`.
     pub fn all_spaces(&self) -> Vec<(String, String)> {

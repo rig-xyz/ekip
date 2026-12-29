@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Added
+
+- When the day's token budget is spent, `ekip teams` says which roles wait for it and how to raise it, and the screen shows what each held wake was for: who posted, where, and the first words. `ekip budget` also shows what open sessions have used, which the budget already counted (`used_with_open_sessions`). `ekip teams --json` gains `budget_spent` for a team and `held_by_budget` for a role.
+
 ### Fixed
 
 - An agent whose session was cut off because ekip stopped or crashed is woken again by `ekip up`, with nobody typing `ekip wake`. This closes the known issue of 0.2.3 about a team's role. What to know:

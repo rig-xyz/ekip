@@ -996,6 +996,57 @@ fn a_cut_off_team_that_is_stopped_stays_stopped_until_it_is_added_again() {
     assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1));
 }
 
+/// The day's budget is spent while a team works: who waits for it is said, with how to raise it, and
+/// the screen quotes what each held wake was for. Raised, the team goes on by itself.
+#[test]
+fn a_spent_budget_is_said_where_a_person_looks() {
+    let b = Bench::crew("spent", &["codex"]);
+    let _node = b.serve();
+    until("a session that counts is over", || b.k().wakes().unwrap().iter().any(|w| w.closed.is_some()));
+    b.ok(&["budget", "50k/day", "--as", "ada"]);
+    b.ok(&["team", "add", "reviewer"]);
+    let k = b.k();
+    let desk = k.space_id("reviewer.desk").unwrap();
+    k.session_as("reviewer.builder").unwrap().emit(&desk, "The flag\n is in \u{1b}[31msrc/lib.rs", &[], &["ready".into()], None, None).unwrap();
+    until("both are held", || b.team("reviewer")["roles"].as_array().unwrap().iter().all(|r| r["held_by_budget"] == true));
+    let t = b.team("reviewer");
+    assert!(t["roles"].as_array().unwrap().iter().all(|r| r["state"] == "waiting" && r["waiting_for"].as_str().unwrap().contains("the day's budget")), "{t}");
+    assert_eq!((&t["budget_spent"]["used"], &t["budget_spent"]["per_day"]), (&json!(100_000), &json!(50_000)));
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("waiting: the day's budget, which is spent") && said.contains("budget is spent (100k of 50k tokens)") && said.contains("`ekip budget 1M/day --as ada`"), "{said}");
+    let screen = || std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
+    until("the notice quotes the post", || screen().contains("reviewer.reviewer is not started, as the day's budget is spent. What waits for it: a post by reviewer.builder in reviewer.desk: \"The flag is in src/lib.rs\""));
+    until("and says what is no post", || screen().contains("reviewer.builder is not started, as the day's budget is spent. What waits for it: its first session"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(screen().matches("reviewer.reviewer is not started").count(), 1, "said once");
+    assert!(b.events("main", &[]).iter().all(|f| !text(f).contains("The flag")), "nothing is posted again");
+    b.ok(&["budget", "5M/day", "--as", "ada"]);
+    until("it goes on by itself", || !b.events("main", &["settled"]).is_empty());
+    let t = b.team("reviewer");
+    assert!(t["budget_spent"].is_null() && !b.ok(&["teams"]).contains("budget is spent"), "{t}");
+}
+
+/// `ekip budget` counts the sessions that are over and those still open apart, and says both.
+#[test]
+fn the_budget_shows_what_open_sessions_use_too() {
+    let b = Bench::made("open-use", &["claude"], "idle");
+    b.stand_in_for("orchestrator", "steered");
+    let _node = b.serve();
+    until("a session is open", || b.wakes("orchestrator") == 1);
+    let k = b.k();
+    // the node's own account of it, with a figure: a stand-in gives none
+    let read = || serde_json::from_str::<Value>(&b.ok(&["budget"])).unwrap();
+    let silent = read();
+    assert_eq!((&silent["used_today"], &silent["open_sessions"], &silent["open_sessions_with_no_figure"]), (&json!(0), &json!(1), &json!(1)), "{silent}");
+    let live = k.store.state.join("live.json");
+    let mut rows: Value = serde_json::from_slice(&std::fs::read(&live).unwrap()).unwrap();
+    rows[0]["budget_estimate"] = json!(1_970_000);
+    std::fs::write(&live, rows.to_string()).unwrap();
+    let said = read();
+    assert_eq!((&said["used_today"], &said["used_by_finished_sessions"], &said["used_by_open_sessions"], &said["used_with_open_sessions"]), (&json!(0), &json!(0), &json!(1_970_000), &json!(1_970_000)), "{said}");
+    assert!(said["closed_usage"].is_object() && said["basis"] == "total");
+}
+
 /// What a person reads about a team says what to do next, and what they are told to type works.
 #[test]
 fn what_is_said_of_a_team_can_be_acted_on() {
