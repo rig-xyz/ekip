@@ -603,6 +603,24 @@ fn a_model_the_harness_refuses_falls_back_with_the_same_notice() {
     assert_eq!(records, b.records());
 }
 
+/// A team whose script needs Python says so where there is none, before a swarm is made or a
+/// harness is opened, with the command that names it.
+#[test]
+fn a_team_that_needs_python_asks_for_it_before_anything_is_made() {
+    let b = Bench::new("no-python", &["claude"]);
+    std::fs::remove_file(b.base.join("bin/python3")).unwrap();
+    write(&b.base.join("bin/python3"), "#!/bin/sh\nexit 1\n");
+    std::fs::set_permissions(b.base.join("bin/python3"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let quality = b.copy_of("quality", "quality", |_| ());
+    let (ok, said) = b.run(&["up", "--as", "ada", "--team", &quality]);
+    assert!(!ok && said.contains("ekip interpreter python") && said.contains("ekip up --make"), "{said}");
+    assert!(!said.contains("checking") && !b.dir.join(".ekip").exists() && b.state.read_dir().unwrap().next().is_none(), "{said}");
+
+    b.ok(&["up", "--make", "--as", "ada", "--no-tidy"]);
+    let (ok, said) = b.run(&["team", "add", &quality]);
+    assert!(!ok && said.contains("ekip interpreter python") && !said.contains("checking"), "{said}");
+}
+
 /// A team's script runs on a schedule in the project's folder, posts in the team's own space, and
 /// is gone with the team. It runs on an interpreter this node has, and is a file of the folder.
 #[test]

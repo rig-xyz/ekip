@@ -81,7 +81,8 @@ fn a_sealed_entry_on_an_open_node_and_a_plain_node_keep_their_own_environment() 
     let agent = b.spawn("sia", "shut", "");
     b.run(1);
     let (env, cwd, _) = environment(&b, &agent);
-    assert_eq!(env.get("HOME").map(PathBuf::from), Some(b.habitat(&agent)));
+    // a sealed session is told its folder by the path with no link in it, as `/private/var` for `/var`
+    assert_eq!(PathBuf::from(&env["HOME"]).canonicalize().unwrap(), b.habitat(&agent).canonicalize().unwrap());
     assert_eq!(cwd.canonicalize().unwrap(), b.habitat(&agent).canonicalize().unwrap());
     assert!(!env.contains_key("USER"), "{env:?}");
 }

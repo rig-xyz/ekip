@@ -2729,6 +2729,9 @@ fn run(cli: &Cli) -> Result<()> {
             return serve_talking(&folder, options_here(&folder, args)?, false);
         }
         let options = options(args)?;
+        if let Some(team) = &team {
+            team.check_new(python_here().is_some())?;
+        }
         // a new swarm: said once, before anything is made
         let open = options.profile == Profile::Open;
         if open {

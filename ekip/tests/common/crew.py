@@ -22,6 +22,12 @@ def find(space, tag):
     return [found["event"] for found in call("query", filter={"in": [space], "tags": [tag]}, limit=100)["events"]]
 
 
+def a_space():
+    # the first id the page names, and not a folder of the project's path that is called like one
+    named = re.search(r"(?<![/\w])[0-9a-f]{64}(?![/\w])", seed)
+    return named and named[0]
+
+
 def words():
     # what the person asked, which the seed points to
     asked = re.search(r"asks of this team is (\w{64})", seed)
@@ -76,7 +82,7 @@ def climber():
 
 def builds(role):
     # the four of the build team, by who is woken by what. The commits are what the test made
-    desk, asked = re.findall(r"\b[0-9a-f]{64}\b", seed)[0], words()
+    desk, asked = a_space(), words()
 
     def post(tag, body, *refs):
         call("emit", space=desk, body=body if isinstance(body, str) else json.dumps(body), tags=[tag], refs=[r["id"] for r in refs])
@@ -287,6 +293,6 @@ elif seed.startswith(("{", "REVIEW ")):
         busy(page)
 else:
     # a page of words: it shows what it was told
-    space = re.search(r"\b[0-9a-f]{64}\b", seed)
+    space = a_space()
     if space:
-        call("emit", space=space[0], body=seed + words(), tags=["told"])
+        call("emit", space=space, body=seed + words(), tags=["told"])

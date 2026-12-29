@@ -640,6 +640,9 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
                     if a.writes == Some(true) {
                         return bad("spawn: a script body never writes in the project");
                     }
+                    if !crate::seal::available() {
+                        return bad("spawn: scripts are off here: a script body runs sealed, and this system cannot seal one. Do its work yourself, or spawn a body");
+                    }
                     if sealed && !host.narrowing.as_ref().is_some_and(|n| n.scripts_sealed) {
                         return bad(format!("spawn: {why}, and a script body does not run sealed on this node, whose habitats are plain"));
                     }

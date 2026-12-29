@@ -635,7 +635,8 @@ impl LoadedStarter {
         Ok(())
     }
 
-    fn check_watch_interpreters(&self, there: impl Fn(&str) -> bool) -> Result<()> {
+    /// Pre-check that every watched script has its interpreter on this node.
+    pub fn check_watch_interpreters(&self, there: impl Fn(&str) -> bool) -> Result<()> {
         match self.manifest.watches.iter().filter_map(|w| w.script.as_ref()).find(|sc| !there(&sc.interpreter)) {
             Some(sc) => Err(bad(format!("the watched script \"{}\" runs on \"{}\", an interpreter this node does not have: `{NAME} interpreter {} /full/path/to/it` declares it", sc.item_file, sc.interpreter, sc.interpreter))),
             None => Ok(()),

@@ -124,6 +124,13 @@ impl Team {
         Ok(Team { name: name.to_string(), loaded, words: words.join(" "), with, kept, any: Vec::new() })
     }
 
+    /// Before a swarm is made for the team: has this machine what its scripts run on?
+    pub fn check_new(&self, python: bool) -> Result<()> {
+        self.loaded
+            .check_watch_interpreters(|name| python && name == "python")
+            .map_err(|why| bad(format!("{why}. Nothing was made. In this new folder, first `{NAME} up --make`, then that command, then add the team again")))
+    }
+
     /// Add the team to the swarm in `folder`, its node running or not: all of it in one write.
     pub fn add(mut self, folder: &Path, who: Option<&str>) -> Result<()> {
         let k = Kernel::open(folder)?;
@@ -140,7 +147,10 @@ impl Team {
         let (mut fell_back, mut added) = (Vec::new(), false);
         let before = Log::read(&k, &me)?;
         if !before.roles(&self.name).iter().any(|(_, a)| before.live.contains(&a.id)) {
-            // before the write: a harness is asked whether it takes the model a role names
+            // before the write, and before a harness is opened: a script of the team needs its interpreter
+            let declared = body::interpreters(&k.store)?;
+            self.loaded.check_watch_interpreters(|name| declared.contains_key(name))?;
+            // and a harness is asked whether it takes the model a role names
             fell_back = self.choose_bodies(&k, &project)?;
         }
         let done = starter::whole(&k, &mut report, |report| {
