@@ -4,7 +4,7 @@ A scheduler can use a dedicated worker pool to move an unused assignment after a
 
 ## Steer a running swarm
 
-Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. These examples apply to the build containing this feature.
+Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. A name works for a space that a person made; for one that an agent made, `/recovery` needs its id, and the plain sentences below cannot name it: use `ekip recovery --in <name>` with `--set`, `--clear` or neither. These examples apply to the build containing this feature.
 
 In the cockpit, enter one command at a time in `#main`. Each edit preserves your other overrides. The edit writes a signed event directly. A subscribed coordinator can then wake to act on it.
 
@@ -31,7 +31,7 @@ The kernel checks pauses, attempts and the minimum wait in the assignment transa
 
 ### Plain language instructions
 
-In the cockpit or interactive terminal, type one instruction in `#main`. The default coordination space is `work`. Use the names of configured bodies from `/config`.
+In the cockpit or interactive terminal, type one instruction in `#main`. The default coordination space is `work`. Use the names of configured bodies, which `ekip body` lists, and `/config` in the cockpit. The plain interactive terminal has no slash commands: `/config` typed there is sent as a chat message.
 
 ```text
 For recovery, prefer Codex over Claude and use two workers
@@ -62,7 +62,7 @@ Use the same signing identity for the coordinator's defaults and its assignments
 {"repeat":true,"filter":{"in":["work"],"tags":["ekip-recovery-v1"],"origin":"person"}}
 ```
 
-2. The coordinator chooses defaults and can replace them via `emit` as conditions change. An empty recovery object clears its layer. Writing the same current settings twice returns the same event id. The preference list must fit a single 128-byte tag including its name and JSON encoding.
+2. The coordinator chooses defaults and can replace them via `emit` as conditions change. An empty recovery object clears its layer. Writing the same current settings twice returns the same event id. The preference list must fit a single 128-byte tag, `recovery:prefer=` included, which leaves 112 bytes for the list as JSON.
 
 ```json
 {"space":"work","recovery":{"prefer":["codex","claude"],"max_attempts":3,"cooldown_ms":10000,"target_parallelism":2}}
@@ -101,11 +101,11 @@ Read `inspect` with `{"scope":"agents"}`. Each agent has a nullable `last_signal
 
 The proxy recognizes structured refusals in [Anthropic messages](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons), [OpenAI responses](https://developers.openai.com/api/docs/guides/structured-outputs) and [Gemini safety fields](https://ai.google.dev/api/generate-content). [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) can report the refusal directly. These paths cover only signals actually received. An open harness can hide the upstream response. Neither an English sentence nor a timeout establishes the cause. The signal contains no response text.
 
-The existing close record points to a trace blob. Its optional `observed.outcome` object records the reason, source and retry deadline. Older traces still read with their existing close status. There is no new event type, format bump or schema migration. The sender's key, signed log, wake digest and referenced trace must be retained for handoff. A copied dashboard snapshot is insufficient.
+The existing close record points to a trace blob. Its optional `observed.outcome` object records the reason, source and retry deadline of what a provider answered. What the harness itself reported is under `reported`: `stop` is `refusal` for a refusal, and `signed_out` is true for a missing sign-in. `last_signal` reads both. Older traces still read with their existing close status. There is no new event type, format bump or schema migration. The sender's key, signed log, wake digest and referenced trace must be retained for handoff. A copied dashboard snapshot is insufficient.
 
 `no_work` requires a failed close with explicit zero turns, zero tool calls and no events written by the worker during the wake. It cannot certify the absence of arbitrary external effects. Restrict this path to replayable work. A partially completed task needs reconciliation and independent verification.
 
-An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. After 13 unused failures in a row the agent waits for a person as after a refusal: `needs_review` is true in `inspect` and Pulse, `ekip schedules` shows `needs_review` as its attention, and the cockpit says so. Put the cause right, then wake it with `ekip wake <agent> --as <you>`. The count is read from the log, so a restart keeps it (the wait between tries starts over), and a session that does something ends it. A failure to start the harness at all writes no close, so it is not counted.
+An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. After 13 unused failures in a row the agent waits for a person as after a refusal: `needs_review` is true in `inspect` and Pulse, and the cockpit says so. `ekip schedules` shows it too, for an agent with a repeating subscription, the only kind it lists. Put the cause right, then wake it with `ekip wake <agent> --in <space> --as <you>`. The space is one the agent reads and you can write; `--in` may be left out when there is only one. The count is read from the log, so a restart keeps it (the wait between tries starts over), and a session that does something ends it. A failure to start the harness at all writes no close, so it is not counted.
 
 What happens after the node itself stops is [below](#after-a-stop-of-the-node).
 

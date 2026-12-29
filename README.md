@@ -79,9 +79,9 @@ OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) b
 - **Gates.** A gated space admits a claim only when a declared check passes. The check runs sealed, with no network, on a copy.
 - **Teams.** `ekip team add reviewer "look at my change"` adds a team to the swarm, running or not, and starts a swarm when there is none. `ekip teams` shows who is in it, what each runs on and what each waits for; `ekip team stop reviewer` ends it and keeps what it wrote, and adding it again goes on from there. `--with reviewer=codex` chooses what a role runs on. Eight come with ekip: `reviewer`, `build`, `quality`, `hillclimb`, `fanout`, `mesh`, `debate` and `content`. Your own is a folder, or just one page of words, and `ekip team export` writes a team as a folder to change or send. [How teams work](docs/teams.md).
 - **Self-organisation.** A starter orchestrator picks a shape per task (alone, a builder with a cold reviewer, a fan-out, sub-leads with their own spaces), passes on spawn and space grants, and reshapes as it goes. The starter can apply configuration requests directly in open mode. In sealed mode a person reviews them.
-- **Views.** A terminal cockpit (`ekip up`), JSON views (`pulse`, `map`, `topology`, `sessions`, `trace`), and a local web page for held actions (`ekip surface`).
+- **Views.** A terminal cockpit (`ekip up`), views for scripts (`pulse` and `map` print JSON, `topology` and `sessions` with `--json`, and `trace`), and a local web page for held actions (`ekip surface`).
 - **Connectors.** Outside systems are separate processes that speak a small JSON protocol. One ships: GitHub pull requests through your own `gh` sign-in (`ekip/connectors/gh_pr.py`).
-- **Shared rooms.** `ekip share` gives a teammate's swarm, or any agent with a link, a room to read tasks from and send patches to. Patches land in a gated space on your side.
+- **Shared rooms.** `ekip share` gives a teammate's swarm, or any agent with a link, a room to read tasks from and send patches to. Patches land in the space `patches` on your side. Nothing checks them there unless you gate that space, as in [the example below](#steering-a-run).
 
 </details>
 
@@ -151,30 +151,32 @@ Try “For recovery in #work, prefer Codex over Claude and wait 30 seconds betwe
 
 With the built-in starter you can also ask in ordinary language, for example “Set the daily budget to 15M and use high effort for Codex workers.” The agent submits a configuration request. The default open starter applies it directly. A sealed starter asks for approval.
 
-When an action waits for you, the cockpit says so. `/approve <id>` lets it go and `/reject <id>` refuses it. From another terminal:
+When an action waits for you, the cockpit says so. `/hold <id>` shows the whole of it. Once you have scrolled to its end, `/approve <id>` lets it go; `/reject <id>` refuses it at any time. From another terminal:
 
 ```bash
 ekip holds                      # what is held, and what each action would do
 ekip answer <id> yes --as $USER
 ekip pulse                      # the swarm on one screen, as JSON
-ekip sessions                   # every session, how it ended, what it used
-ekip topology                   # who leads, who talks to whom
+ekip sessions                   # every session, how it ended, what it used (--json for scripts)
+ekip topology                   # who leads, who talks to whom (--json for scripts)
 ```
 
 To make the swarm check its own work before anything is proposed to you, declare a check, gate a space with it, and add a held outbox:
 
 ```bash
 ekip space patches --as $USER
-ekip check builds --project . -- /bin/sh ./your-check.sh
+ekip check builds --project . -- /bin/sh "$PWD/your-check.sh"
 ekip gate patches --check builds --as $USER
 ekip outbox out --kind apply=approval --as $USER
 ```
+
+The check runs in a folder of its own that holds only the claim, so name your script by its full path, as `$PWD` does here.
 
 Every command explains itself with `--help`.
 
 ## Safety, in short
 
-- Agents are open by default: they run as you and can do what you can. Holds, taint and the outbox bind sealed agents only, and a swarm whose agents are all open declares no outbox. `ekip share` and `ekip join` refuse a swarm with an open agent unless told `--allow-open-agents`.
+- Agents are open by default: they run as you and can do what you can. Holds, taint and the outbox bind sealed agents only, and a swarm whose agents are all open declares no outbox. `ekip share` and `ekip join` refuse a swarm that has an open body, in use or not, unless told `--allow-open-agents`.
 - On macOS, sealed agents (`--sealed`) work in a separate folder with restricted access. Review what you share with them. A sealed agent spawns only sealed agents, and a configuration request from an agent cannot turn a body open: only the command line does.
 - In your checkout the node itself only reads and adds or removes worktrees: it never switches branch, stashes, resets or cleans there, and never deletes a branch with work on it. An open agent is you, though, and can do any of these.
 - Sealed sessions can reach allowed hosts, including model providers. Configure the outbox to hold specific external actions for approval.
