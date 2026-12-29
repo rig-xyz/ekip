@@ -235,7 +235,9 @@ fn undo_of_a_body_change_leaves_the_other_bodies() {
 }
 
 /// Two requests on one body are taken back newest first. The older one alone is not: the newer
-/// one was made on top of it.
+/// one was made on top of it. The adapter is asked for the older one twice here, to show that a
+/// refusal changes nothing it needs; a person has one undo of a request
+/// (`tests/open_configure.rs`).
 #[test]
 fn two_requests_on_one_body_are_undone_newest_first() {
     let mut s = with_bodies("stacked", &["worker"]);
@@ -301,4 +303,81 @@ fn a_request_run_twice_is_undone_whole() {
     assert!(s.bodies() == once && s.limits().max_agents == Some(7));
     s.undo('a');
     assert!(s.bodies() == was && s.limits() == Default::default());
+}
+
+/// Two requests for one limit, as (before, first, second), values that repeat included. Undoing
+/// the older one first is refused, and undoing the newer one goes back to what it found: never
+/// is an undo said to be done whose value a later undo brings back.
+#[test]
+fn requests_for_one_limit_are_undone_newest_first_even_when_values_repeat() {
+    for (i, (start, first, second)) in [(5, 40, 5), (5, 40, 40), (5, 40, 7), (5, 5, 40)].into_iter().enumerate() {
+        let mut s = Swarm::new(&format!("repeat-{i}"));
+        let ask = |n: usize| format!(r#"{{"op":"set_limits","max_agents":{n}}}"#);
+        s.limit(|l| l.max_agents = Some(start));
+        s.apply('a', &ask(first));
+        s.apply('b', &ask(second));
+        if first == start {
+            // the older one changed nothing, so its undo has nothing to do in either order
+            s.undo('a');
+            s.undo('b');
+            assert_eq!(s.limits().max_agents, Some(start));
+            continue;
+        }
+        let said = s.refused('a');
+        assert!(said.contains("asked for the limit max_agents too") && said.contains("newest first"), "{start} {first} {second}: {said}");
+        assert_eq!(s.limits().max_agents, Some(second), "a refused undo changed the limit");
+        s.undo('b');
+        assert_eq!(s.limits().max_agents, Some(first));
+        s.undo('a');
+        assert_eq!(s.limits().max_agents, Some(start), "{start} {first} {second}");
+    }
+}
+
+/// The same for bodies: one changed and changed back, and one added and then changed.
+#[test]
+fn requests_for_one_body_are_undone_newest_first_even_when_values_repeat() {
+    let mut s = with_bodies("repeat-body", &["worker", "other"]);
+    s.edit("worker", |spec| spec.caps.turns = Some(5));
+    let was = s.bodies();
+    s.apply('a', r#"{"op":"set_body","body":"worker","turns":40}"#);
+    s.apply('b', r#"{"op":"batch","changes":[{"op":"set_body","body":"worker","turns":5},{"op":"set_limits","max_agents":7}]}"#);
+    assert!(s.bodies() == was);
+    let said = s.refused('a');
+    assert!(said.contains("asked for the body \"worker\" too"), "{said}");
+    // a later request for something else is no obstacle
+    s.apply('c', r#"{"op":"set_body","body":"other","turns":3}"#);
+    s.undo('b');
+    assert_eq!(s.bodies()["worker"].caps.turns, Some(40));
+    s.undo('a');
+    assert_eq!(s.bodies()["worker"].caps.turns, Some(5));
+    s.undo('c');
+    assert!(s.bodies() == was && s.limits() == Default::default());
+}
+
+/// Nor does a request an older build applied slip past a later one, when the later one set the
+/// value back.
+#[test]
+fn an_older_builds_request_is_not_undone_before_a_later_one() {
+    let mut s = Swarm::new("legacy-order");
+    s.limit(|l| l.max_agents = Some(5));
+    s.apply('a', r#"{"op":"set_limits","max_agents":40}"#);
+    let bdir = ConfigApplier::backup_dir(&Kernel::open(&s.folder).unwrap());
+    std::fs::remove_file(bdir.join(format!("{}.applied", Swarm::act('a')))).unwrap();
+    s.apply('b', r#"{"op":"set_limits","max_agents":5}"#);
+    assert!(s.refused('a').contains("newest first"));
+    assert_eq!(s.limits().max_agents, Some(5));
+}
+
+/// A request run again keeps its place among the others.
+#[test]
+fn a_request_run_twice_keeps_its_place() {
+    let mut s = Swarm::new("place");
+    s.limit(|l| l.max_agents = Some(5));
+    s.apply('a', r#"{"op":"set_limits","max_agents":40}"#);
+    s.apply('a', r#"{"op":"set_limits","max_agents":40}"#);
+    s.apply('b', r#"{"op":"set_limits","max_agents":5}"#);
+    s.refused('a');
+    s.undo('b');
+    s.undo('a');
+    assert_eq!(s.limits().max_agents, Some(5));
 }

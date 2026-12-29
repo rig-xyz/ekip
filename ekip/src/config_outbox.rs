@@ -18,7 +18,7 @@ use kernel::body::{self, Spec};
 use kernel::registry;
 use kernel::{Kernel, What};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The outbox space name for live swarm configuration proposals.
@@ -491,12 +491,20 @@ impl Kept {
 }
 
 /// What a request left in `bodies.json` and `limits.json`, in `config-backups/<act>.applied`, for
-/// each of the two it changed. What was there before is in `<act>` and `<act>.limits`. An older
-/// build kept no such file.
+/// each of the two it changed. What was there before is in `<act>` and `<act>.limits`. The file
+/// is there until the request is undone. An older build kept no such file.
 #[derive(Default, Serialize, Deserialize)]
 struct Applied {
     bodies: Option<BTreeMap<String, Spec>>,
     limits: Option<BTreeMap<String, serde_json::Value>>,
+    /// The place of the request among those applied here: a later one has a higher number.
+    /// 0 for one an older build applied, which is before all of them.
+    #[serde(default)]
+    seq: u64,
+    /// The bodies and limits the request asked for, by `body_entry` and `limit_entry`, those that
+    /// had the value it asked for already included.
+    #[serde(default)]
+    named: BTreeSet<String>,
 }
 
 const APPLIED: &str = "applied";
@@ -506,7 +514,7 @@ const APPLIED: &str = "applied";
 /// later request: the error is its name.
 fn take_back<T: Clone + PartialEq>(now: &BTreeMap<String, T>, was: &BTreeMap<String, T>, applied: &BTreeMap<String, T>) -> std::result::Result<BTreeMap<String, T>, String> {
     let mut out = now.clone();
-    for name in was.keys().chain(applied.keys()).filter(|name| was.get(*name) != applied.get(*name) && now.get(*name) != was.get(*name)) {
+    for name in differ(was, applied).filter(|name| now.get(*name) != was.get(*name)) {
         if now.get(name) != applied.get(name) {
             return Err(name.clone());
         }
@@ -524,21 +532,96 @@ fn by_name(limits: &kernel::node::NodeLimits) -> std::result::Result<BTreeMap<St
 }
 
 /// Why a request of an older build is not undone when what it changed is not as it was before it.
-const NOT_KEPT: &str = "an older ekip applied this request and did not keep what it changed, so undoing it could take back a later change too. Nothing of it was undone";
+const NOT_KEPT: &str = "an older ekip applied this request and did not keep what it changed, so undoing it could take back a later change too";
+/// What a person can do after an undo that failed: the undo is in the log, and there is no second.
+const BY_HAND: &str = "Nothing of this request was undone, and it cannot be undone again: set a body as you want it with `ekip body`, or ask for the change you want";
+
+fn body_entry(name: &str) -> String {
+    format!("the body \"{name}\"")
+}
+
+fn limit_entry(name: &str) -> String {
+    format!("the limit {name}")
+}
+
+/// Every body and limit a request asks for.
+fn named(op: &ConfigOp, out: &mut BTreeSet<String>) {
+    match op {
+        ConfigOp::SetBody { body, .. } | ConfigOp::AddBody { body, .. } => {
+            out.insert(body_entry(body));
+        }
+        ConfigOp::SetLimits { max_agents, max_running, max_mentions, .. } => {
+            let asked = [("max_agents", max_agents), ("max_running", max_running), ("max_mentions", max_mentions)];
+            out.extend(asked.iter().filter(|(_, n)| n.is_some()).map(|(name, _)| limit_entry(name)));
+        }
+        ConfigOp::Batch { changes, .. } => changes.iter().for_each(|c| named(c, out)),
+        ConfigOp::SetBudget { .. } | ConfigOp::SetCeiling { .. } => {}
+    }
+}
+
+/// The names whose value is not the same in the two maps.
+fn differ<'a, T: PartialEq>(was: &'a BTreeMap<String, T>, applied: &'a BTreeMap<String, T>) -> impl Iterator<Item = &'a String> {
+    was.keys().chain(applied.keys()).filter(|name| was.get(*name) != applied.get(*name))
+}
 
 impl Applied {
     fn load(bdir: &Path, act: &str) -> std::result::Result<Applied, String> {
         Ok(backup(&bdir.join(format!("{act}.{APPLIED}")))?.unwrap_or_default())
     }
+
+    /// Those of every other request applied here and not undone.
+    fn others(bdir: &Path, act: &str) -> std::result::Result<Vec<Applied>, String> {
+        let mut out = Vec::new();
+        if !bdir.is_dir() {
+            return Ok(out);
+        }
+        for entry in std::fs::read_dir(bdir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let file = entry.file_name().to_string_lossy().to_string();
+            if file.strip_suffix(&format!(".{APPLIED}")).is_some_and(|other| other != act) {
+                out.extend(backup::<Applied>(&entry.path())?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Requests that ask for the same body or limit are undone newest first. The values alone do
+    /// not tell: after 5, 40 and 5 again, undoing the older request finds nothing to do, and
+    /// undoing the newer one then brings back the 40 that was undone.
+    fn is_newest(&self, bdir: &Path, act: &str) -> std::result::Result<(), String> {
+        let bodies = backup::<BTreeMap<String, Spec>>(&bdir.join(act))?;
+        let limits = backup::<kernel::node::NodeLimits>(&bdir.join(format!("{act}.limits")))?;
+        // an older build did not keep which: any of them
+        let any_body = bodies.is_some() && self.bodies.is_none();
+        let any_limit = limits.is_some() && self.limits.is_none();
+        let mut changed = BTreeSet::new();
+        if let (Some(was), Some(applied)) = (&bodies, &self.bodies) {
+            changed.extend(differ(was, applied).map(|name| body_entry(name)));
+        }
+        if let (Some(was), Some(applied)) = (&limits, &self.limits) {
+            changed.extend(differ(&by_name(was)?, applied).map(|name| limit_entry(name)));
+        }
+        let taken = |entry: &String| changed.contains(entry) || (any_body && entry.starts_with("the body ")) || (any_limit && entry.starts_with("the limit "));
+        for later in Self::others(bdir, act)?.iter().filter(|other| other.seq > self.seq) {
+            if let Some(entry) = later.named.iter().find(|entry| taken(entry)) {
+                return Err(format!("a later request that is not undone asked for {entry} too, and such requests are undone newest first. {BY_HAND}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn changed_since(entry: &str) -> String {
+    format!("{entry} was changed after this request, and undoing it would take that back too. {BY_HAND}")
 }
 
 /// The bodies `now` with the request `act` taken back. None when it changed none.
 fn bodies_without(bdir: &Path, act: &str, now: BTreeMap<String, Spec>, applied: &Applied) -> std::result::Result<Option<BTreeMap<String, Spec>>, String> {
     let Some(was) = backup::<BTreeMap<String, Spec>>(&bdir.join(act))? else { return Ok(None) };
     match &applied.bodies {
-        Some(applied) => take_back(&now, &was, applied).map(Some).map_err(|name| format!("the body \"{name}\" was changed after this request, and undoing it would take that back too. Nothing of this request was undone. Set the body as you want it with `ekip body {name}`")),
+        Some(applied) => take_back(&now, &was, applied).map(Some).map_err(|name| changed_since(&body_entry(&name))),
         None if now == was => Ok(Some(now)),
-        None => Err(NOT_KEPT.into()),
+        None => Err(format!("{NOT_KEPT}. {BY_HAND}")),
     }
 }
 
@@ -547,11 +630,11 @@ fn limits_without(bdir: &Path, act: &str, now: &kernel::node::NodeLimits, applie
     let Some(was) = backup::<kernel::node::NodeLimits>(&bdir.join(format!("{act}.limits")))? else { return Ok(None) };
     match &applied.limits {
         Some(applied) => {
-            let back = take_back(&by_name(now)?, &by_name(&was)?, applied).map_err(|name| format!("the limit {name} was changed after this request, and undoing it would take that back too. Nothing of this request was undone"))?;
+            let back = take_back(&by_name(now)?, &by_name(&was)?, applied).map_err(|name| changed_since(&limit_entry(&name)))?;
             serde_json::to_value(back).and_then(serde_json::from_value).map(Some).map_err(|e| e.to_string())
         }
         None if *now == was => Ok(Some(was)),
-        None => Err(NOT_KEPT.into()),
+        None => Err(format!("{NOT_KEPT}. {BY_HAND}")),
     }
 }
 
@@ -582,6 +665,12 @@ impl Outside for ConfigApplier {
         // goes back past both.
         let bdir = Self::backup_dir(&k);
         let earlier = Applied::load(&bdir, act)?;
+        let mut asked = BTreeSet::new();
+        named(&op, &mut asked);
+        let seq = match earlier.seq {
+            0 => Applied::others(&bdir, act)?.iter().map(|other| other.seq).max().unwrap_or(0) + 1,
+            seq => seq,
+        };
         let now = body::bodies(&k.store).map_err(|e| e.to_string())?;
         let before = bodies_without(&bdir, act, now.clone(), &earlier).ok().flatten().unwrap_or(now);
         let mut after = before.clone();
@@ -618,8 +707,10 @@ impl Outside for ConfigApplier {
         }
 
         // Save backups before mutating bodies.json / limits.json so `undo` can revert cleanly.
-        let applied = Applied { bodies: (after != before).then(|| after.clone()), limits: if after_limits != before_limits { Some(by_name(&after_limits)?) } else { None } };
-        if applied.bodies.is_some() || applied.limits.is_some() {
+        // What it asked for is kept even when nothing changed: it stands after an earlier request.
+        let limits = if after_limits != before_limits { Some(by_name(&after_limits)?) } else { None };
+        let applied = Applied { bodies: (after != before).then(|| after.clone()), limits, seq, named: asked };
+        if !applied.named.is_empty() {
             std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
             let json = serde_json::to_vec(&applied).map_err(|e| e.to_string())?;
             kernel::inside::write(&bdir, &format!("{act}.{APPLIED}"), &json).map_err(|e| e.to_string())?;
@@ -675,6 +766,7 @@ impl Outside for ConfigApplier {
         // first, and write nothing until every step is known to pass.
         let applied_name = format!("{act}.{APPLIED}");
         let applied = Applied::load(&bdir, act)?;
+        applied.is_newest(&bdir, act)?;
         let bodies = bodies_without(&bdir, act, body::bodies(&k.store).map_err(|e| e.to_string())?, &applied)?;
         let limits = limits_without(&bdir, act, &kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?, &applied)?;
         let budget_now = k.budget_record().map_err(|e| e.to_string())?;
