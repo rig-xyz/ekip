@@ -4846,7 +4846,9 @@ or more: a shorter one is found by chance in honest text.) An open harness signs
 know with what, so what a name says is a credential goes by the name alone, with no look at the value: after
 `password=`, `"token":`, `--key`, `Bearer`, and the whole line after `Authorization:` or `Cookie:` with another
 scheme. So do what begins as a known kind does, the sign-in part of a link, and what is long and unbroken, a
-commit's id too; a path that begins with `/`, `~` or `.` loses only the part that is. The end of its error output that is kept starts at a whole
+commit's id too; a path that begins with `/`, `~` or `.` loses only the part that is. All of these are looked for in
+the words as they came and taken out together, so that a value of one letter does not break the name that
+another credential is known by. The end of its error output that is kept starts at a whole
 line, and when it is all one line it is left out and the message says so. Not found: a short credential nobody
 handed over with no such name before it, the later words of one that has spaces and no quotes, and one written
 another way (encoded, split, backwards).

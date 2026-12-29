@@ -970,12 +970,15 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
         ("its-own", "echo 'refused with Authorization: Bearer abc123def456, key sk-ant-short99 and TOKEN=hunter2' >&2".to_string()),
         // whatever its length and its signs: one handed over, and three that are named
         ("short", "echo \"it was given $TINY\" 'password=correcthorse Bearer abcdefghijkl password=p@ssword!' >&2".to_string()),
+        // one letter was handed over, and it stands in both names
+        ("letter", "echo 'password=rosebud Bearer violet' >&2".to_string()),
         // the name of what is kept was in the part that was not, and no line starts after it
         ("one-line", format!("echo 'password: {}after-the-name' >&2", " ".repeat(2_048))),
     ];
     k.store.save_secret("tiny", b"tiny777").unwrap();
+    k.store.save_secret("letter", b"a").unwrap();
     for (name, says) in &words {
-        let spec = Spec { secret_env: BTreeMap::from([("SAMPLE".to_string(), "sample".to_string()), ("TINY".to_string(), "tiny".to_string())]), ..Spec::command(vec!["/bin/sh".into(), "-c".into(), format!("{says}; exit 1")], BTreeMap::new()) };
+        let spec = Spec { secret_env: BTreeMap::from([("SAMPLE".to_string(), "sample".to_string()), ("TINY".to_string(), if *name == "letter" { "letter" } else { "tiny" }.to_string())]), ..Spec::command(vec!["/bin/sh".into(), "-c".into(), format!("{says}; exit 1")], BTreeMap::new()) };
         all.insert(name.to_string(), spec);
     }
     body::set_bodies(&k.store, &all).unwrap();
@@ -991,7 +994,7 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
     let screen = std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
     for (place, said) in [("the traces", traces.join("\n")), ("the JSON", b.team("leaky").to_string()), ("the list", b.ok(&["teams"])), ("the screen", screen)] {
         // no piece of it either
-        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "after-the-name"] {
+        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "rosebud", "violet", "after-the-name"] {
             assert!(!said.contains(piece), "{place} says {piece}: {said}");
         }
     }

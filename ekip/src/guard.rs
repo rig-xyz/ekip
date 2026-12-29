@@ -105,7 +105,7 @@ impl Handed {
             Ok(value @ (Value::Object(_) | Value::Array(_))) => named_strings(&value, false, &mut self.every),
             _ => self.every.extend(text.lines().map(|line| line.trim().to_string())),
         }
-        self.every.retain(|value| !value.is_empty());
+        self.every.retain(|value| !value.trim().is_empty());
     }
 }
 
@@ -137,44 +137,67 @@ const BEGINS: [&str; 21] = ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_",
 /// known kind does, the sign-in part of a link, and what is long and unbroken, a commit's id too.
 /// This takes out honest words now and then ("token: expired"), which is the price.
 ///
+/// Everything is looked for in the words as they came, and only then taken out, all of it at once.
+/// So no value that was handed over, however short, hides a name by being taken out of it, and
+/// nothing taken out leaves a piece of what it overlaps.
+///
 /// Not found: a short credential nobody handed over with no such name before it, the later words of
 /// one that has spaces and no quotes, and one that is written another way.
 pub fn clean(text: &str, every: &[String]) -> String {
-    // while the text is read, one sign stands for each mark, so that no mark is read as words
-    let text = text.replace([HANDED_HERE, MASKED_HERE], " ").replace(CUT, &HANDED_HERE.to_string()).replace(MASKED, &MASKED_HERE.to_string());
-    let text = cut_as(&text, every, &HANDED_HERE.to_string(), 1);
-    unnamed(&text).replace(HANDED_HERE, CUT).replace(MASKED_HERE, MASKED)
+    // one sign stands for each mark that is there already, so that no mark is read as words
+    let signs = |text: &str| text.replace([HANDED_HERE, MASKED_HERE], " ").replace(CUT, &HANDED_HERE.to_string()).replace(MASKED, &MASKED_HERE.to_string());
+    let (text, every) = (signs(text), every.iter().map(|v| signs(v)).collect::<Vec<_>>());
+    take_out(&text, handed_in(&text, &every, 1), unnamed_in(&text)).replace(HANDED_HERE, CUT).replace(MASKED_HERE, MASKED)
 }
 
 const HANDED_HERE: char = '\u{1}';
 const MASKED_HERE: char = '\u{2}';
 
-fn unnamed(text: &str) -> String {
+/// A place in a text: where it begins, and where it is over.
+type Place = (usize, usize);
+
+/// The text without these places. Those that overlap go as one, with one mark: that of a value
+/// handed over when such a value is all there is to it.
+fn take_out(text: &str, handed: Vec<Place>, masked: Vec<Place>) -> String {
+    let mut places: Vec<(Place, char)> = handed.into_iter().map(|p| (p, HANDED_HERE)).chain(masked.into_iter().map(|p| (p, MASKED_HERE))).collect();
+    places.sort_unstable_by_key(|((from, to), sign)| (*from, std::cmp::Reverse(*to), *sign));
+    let (mut out, mut done, mut places) = (String::with_capacity(text.len()), 0, places.into_iter().peekable());
+    while let Some(((from, mut to), mut sign)) = places.next() {
+        while let Some(((_, end), other)) = places.next_if(|((at, _), _)| *at < to) {
+            if end > to {
+                (to, sign) = (end, sign.max(other));
+            }
+        }
+        out.push_str(&text[done..from]);
+        out.push(if &text[from..to] == "\u{1}" { HANDED_HERE } else { sign });
+        done = to;
+    }
+    out + &text[done..]
+}
+
+/// Where a text has what may be a credential, by a name before it or by its looks.
+fn unnamed_in(text: &str) -> Vec<Place> {
     let part = |c: char| c.is_ascii_alphanumeric() || "-_.+/~%".contains(c);
-    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
-    while !rest.is_empty() {
-        let between = rest.find(part).unwrap_or(rest.len());
-        out.push_str(&rest[..between]);
-        rest = &rest[between..];
+    let (mut found, mut at) = (Vec::new(), 0);
+    while let Some(from) = text[at..].find(part).map(|n| at + n) {
+        let rest = &text[from..];
         let piece = &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())];
-        if piece.starts_with("//") && out.ends_with(':') {
+        if piece.starts_with("//") && text[..from].ends_with(':') {
             let link = &rest[..rest.find(|c: char| c.is_whitespace() || "\"'`".contains(c)).unwrap_or(rest.len())];
-            if let Some(at) = link.rfind('@').filter(|at| link[2..*at].contains(':') || !link[2..*at].contains('/')) {
-                out.push_str("//");
-                out.push(MASKED_HERE);
-                rest = &rest[at..];
+            if let Some(end) = link.rfind('@').filter(|end| link[2..*end].contains(':') || !link[2..*end].contains('/')) {
+                if end > 2 {
+                    found.push((from + 2, from + end));
+                }
+                at = from + end;
                 continue;
             }
         }
-        out.push_str(&by_looks(piece));
-        rest = &rest[piece.len()..];
-        if let Some((from, to)) = value_of(piece, rest) {
-            out.push_str(&rest[..from]);
-            out.push(if &rest[from..to] == "\u{1}" { HANDED_HERE } else { MASKED_HERE });
-            rest = &rest[to..];
-        }
+        by_looks(piece, from, &mut found);
+        // what stands after it is looked at too, as a value and then as a name itself: "Bearer Bearer …"
+        at = from + piece.len();
+        found.extend(value_of(piece, &text[at..]).map(|(a, b)| (at + a, at + b)));
     }
-    out
+    found
 }
 
 /// Where the credential is that a name says comes after it, when the name says so.
@@ -214,13 +237,15 @@ fn value_of(name: &str, after: &str) -> Option<(usize, usize)> {
     (end > 0).then_some((start, start + end))
 }
 
-/// An unbroken piece of text, with what looks like a credential by itself taken out. A path loses
-/// only the folder or the file that does.
-fn by_looks(piece: &str) -> String {
-    let one = |piece: &str| if looks_like_one(piece) { MASKED_HERE.to_string() } else { piece.to_string() };
-    match piece.contains('/') && (piece.starts_with(['/', '~', '.']) || piece.contains("//")) {
-        true => piece.split('/').map(one).collect::<Vec<_>>().join("/"),
-        false => one(piece),
+/// What looks like a credential by itself in an unbroken piece of text, which begins at `at`. Of a
+/// path that is only the folder or the file that does.
+fn by_looks(piece: &str, mut at: usize, found: &mut Vec<Place>) {
+    let path = piece.contains('/') && (piece.starts_with(['/', '~', '.']) || piece.contains("//"));
+    for name in piece.split(|c| path && c == '/') {
+        if looks_like_one(name) {
+            found.push((at, at + name.len()));
+        }
+        at += name.len() + 1;
     }
 }
 
@@ -239,50 +264,43 @@ fn looks_like_one(piece: &str) -> bool {
 }
 
 /// A text with every one of the values cut out, and what is left of one where the text was
-/// shortened: `clip_text` says so with a mark, and the piece before the mark may begin a value.
+/// shortened.
 pub fn cut(text: &str, values: &[String]) -> String {
-    cut_as(text, values, CUT, PIECE_MIN)
+    // a text of the log may hold the sign itself, which is not a mark there
+    let (mut out, mut done) = (String::with_capacity(text.len()), 0);
+    let mut places = handed_in(text, values, PIECE_MIN);
+    places.sort_unstable();
+    for (from, to) in places {
+        if from >= done {
+            out.push_str(&text[done..from]);
+            out.push_str(CUT);
+        }
+        done = done.max(to);
+    }
+    out + &text[done..]
 }
 
 /// In an ordinary text a beginning of a value shorter than this is not looked for at a cut.
 const PIECE_MIN: usize = 4;
 
-fn cut_as(text: &str, values: &[String], mark: &str, piece_min: usize) -> String {
-    let mut text = cut_whole(text, values, mark);
-    let mut from = 0;
-    while let Some(at) = text[from..].find(" bytes more]").map(|at| from + at) {
-        from = at + 1;
-        let Some(open) = text[..at].rfind('[').filter(|open| text[open + 1..at].bytes().all(|b| b.is_ascii_digit())) else { continue };
-        let left = |v: &String| (piece_min..v.len()).rev().find(|n| v.is_char_boundary(*n) && text[..open].ends_with(&v[..*n]));
-        if let Some(n) = values.iter().filter_map(left).max() {
-            text.replace_range(open - n..open, mark);
-            from = from - n + mark.len();
-        }
-    }
-    text
-}
-
-/// Every place where one of the values stands is found first and then taken out, so that values
-/// that overlap leave nothing of each other, and none is looked for in a mark.
-fn cut_whole(text: &str, values: &[String], mark: &str) -> String {
-    let mut places: Vec<(usize, usize)> = Vec::new();
-    for value in values.iter().filter(|v| !v.is_empty()) {
+/// Every place where one of the values stands, also those that overlap. `clip_text` says with a mark
+/// that it shortened a text, and the piece before the mark may begin a value: at least `piece_min` of it.
+fn handed_in(text: &str, values: &[String], piece_min: usize) -> Vec<Place> {
+    let values = || values.iter().filter(|v| !v.trim().is_empty());
+    let mut places = Vec::new();
+    for value in values() {
         let mut from = 0;
         while let Some(at) = text[from..].find(value.as_str()).map(|at| from + at) {
             places.push((at, at + value.len()));
             from = at + text[at..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    places.sort_unstable();
-    let (mut out, mut done) = (String::with_capacity(text.len()), 0);
-    for (at, end) in places {
-        if at >= done {
-            out.push_str(&text[done..at]);
-            out.push_str(mark);
-        }
-        done = done.max(end);
+    for (at, _) in text.match_indices(" bytes more]") {
+        let Some(open) = text[..at].rfind('[').filter(|open| text[open + 1..at].bytes().all(|b| b.is_ascii_digit())) else { continue };
+        let left = |v: &String| (piece_min..v.len()).rev().find(|n| v.is_char_boundary(*n) && text[..open].ends_with(&v[..*n]));
+        places.extend(values().filter_map(left).max().map(|n| (open - n, open)));
     }
-    out + &text[done..]
+    places
 }
 
 /// A value with every one of the values cut out of every text in it.
@@ -335,6 +353,7 @@ mod tests {
             ("{\"pin\":1234,\"n\":1}", "1234"),
             ("{\"api_keys\": [\"k1\", \"k2\"]}", "k2"),
             ("Bearer abcdefghijkl", "abcd"),
+            ("Bearer Bearer abcdef", "abcd"),
             ("token: Bearer abcdef", "abcd"),
             ("authorization: Digest username=ada, response=xyz", "xyz"),
             ("Set-Cookie: a=b; c=dee", "dee"),
@@ -378,6 +397,31 @@ mod tests {
         // values that overlap, and one that is in the mark itself
         let every = ["abX", "Xyz123", "a", "credential"].map(String::from);
         assert_eq!(clean("-abXyz123- a", &every), format!("-{CUT}- {CUT}"));
+    }
+
+    /// A value handed over that stands in a name, in a mark, in another value or across the end of one
+    /// hides nothing: what is named goes whole, and so does every value.
+    #[test]
+    fn no_value_handed_over_hides_a_credential_from_its_name() {
+        assert_eq!(clean("password=rosebud Bearer violet", &["a".into()]), format!("p{CUT}ssword={MASKED} Be{CUT}rer {MASKED}"));
+        assert_eq!(clean("a  b", &["".into(), " ".into(), "\t\n".into()]), "a  b", "blanks are no value");
+        // the capitals are the two credentials, and stand nowhere else
+        let said = "refused: password=QXJ, \"api_key\": \"XQ ZJ\" and Bearer ZQWX in 3 tries";
+        let letters: Vec<char> = "abdeikoprswy_".chars().collect();
+        let mut values: Vec<String> = letters.iter().flat_map(|a| letters.iter().map(move |b| format!("{a}{b}")).chain([a.to_string()])).collect();
+        // over the ends of a name and of a value, the signs, and pieces of the marks
+        values.extend(["d=", "=Q", "=", ":", "\"", "J,", "XJ, \"a", "r Z", "Bearer", "Bearer Z", "password=QX", "QW", "X", "[", "]", "it may be", "\u{1}", "\u{2}", CUT, MASKED].map(String::from));
+        for (n, value) in values.iter().enumerate() {
+            // alone, and with others that it may hold or overlap
+            for every in [vec![value.clone()], vec![value.clone(), values[(n * 7 + 3) % values.len()].clone(), values[(n * 31 + 11) % values.len()].clone()]] {
+                let left = clean(said, &every);
+                let words = left.replace(CUT, "\n").replace(MASKED, "\n");
+                assert!(!words.contains(['Q', 'X', 'J', 'Z', 'W']), "{every:?}: {left}");
+                assert!(every.iter().all(|v| !words.contains(v.as_str())), "{every:?}: {left}");
+                let twice = clean(&left, &every).replace(CUT, "\n").replace(MASKED, "\n");
+                assert!(!twice.contains(['Q', 'X', 'J', 'Z', 'W']), "{every:?}: {twice}");
+            }
+        }
     }
 
     #[test]
