@@ -69,6 +69,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+# Which repository git works on is the folder it is started in, never what the connector was
+# started with: git sets these for a hook, and with one of them a push takes its files, its commits
+# or its branch from another repository. Gone before any git or gh is started, for both.
+for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"):
+    os.environ.pop(name, None)
+
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # A whole commit id, of either kind of repository.
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")

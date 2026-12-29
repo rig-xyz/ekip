@@ -1578,6 +1578,78 @@ fn pr_open_that_fails_leaves_no_local_branch() {
     assert_eq!(open(&d).0, "done");
 }
 
+/// The connector works on the repository it was told and no other: each of the variables that
+/// point git elsewhere is set for it alone, to the person's checkout with a commit of their own
+/// not pushed, or to another repository. The remote gets the diff on its own history, and the
+/// person's branch, index and files stay as they were. So for a push and for its undo.
+#[test]
+fn the_connector_is_not_pointed_at_another_repository_by_its_environment() {
+    for name in plain::OF_THE_CALLER {
+        let (g, _, log, last) = pushed_twice(&format!("env-{}", name.to_lowercase()));
+        // the person's checkout, on the branch of the pull request: a commit not pushed, a file
+        // staged, and one neither
+        let private = unpushed(&g, "ekip/demo", false);
+        git(&g.b.dir, &["checkout", "-q", "ekip/demo"]);
+        std::fs::write(g.b.dir.join("staged.txt"), "staged\n").unwrap();
+        git(&g.b.dir, &["add", "staged.txt"]);
+        std::fs::write(g.b.dir.join("loose.txt"), "loose\n").unwrap();
+        let elsewhere = g.b.base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        git(&elsewhere, &["init", "-q", "-b", "main"]);
+        let checkout = || {
+            let out = |args: &[&str]| String::from_utf8(plain::command("git").args(args).current_dir(&g.b.dir).output().unwrap().stdout).unwrap();
+            (local(&g, "ekip/demo"), out(&["symbolic-ref", "HEAD"]), out(&["ls-files", "--stage"]), out(&["status", "--porcelain", "--untracked-files=all"]), out(&["diff", "HEAD"]))
+        };
+        let before = checkout();
+        assert_eq!(before.0, private);
+        let value = match name {
+            "GIT_DIR" => g.b.dir.join(".git"),
+            "GIT_WORK_TREE" => g.b.dir.clone(),
+            "GIT_INDEX_FILE" => g.b.dir.join(".git").join("index"),
+            "GIT_OBJECT_DIRECTORY" => elsewhere.join(".git").join("objects"),
+            _ => elsewhere.join(".git"),
+        };
+        let env = [(name, value)];
+        let diff = g.b.base.join("last.diff");
+        std::fs::write(&diff, LAST).unwrap();
+        let act = "a".repeat(64);
+        let body = json!({ "diff": last, "branch": "ekip/demo" }).to_string();
+        let said = g.ask(&json!({ "op": "apply", "act": act, "kind": "pr_push", "body": body, "refs": [{ "id": last, "size": LAST.len(), "path": diff }] }), &env);
+        assert_eq!(said["ok"], true, "{name}: {said}");
+        let pushed = g.remote_log("ekip/demo");
+        assert_eq!(pushed[1..], log[..], "{name}: the push sent another history");
+        let changed = |from: &str| String::from_utf8(plain::command("git").args(["diff", "--name-status", from, "refs/heads/ekip/demo"]).current_dir(&g.remote).output().unwrap().stdout).unwrap();
+        assert_eq!(changed(&log[0]), "M\thello.txt\n", "{name}: the push sent other files");
+        assert_eq!(g.remote_file("ekip/demo", "hello.txt"), "hello world\nhello ekip\nand more\nand the last\n", "{name}");
+        assert!(checkout() == before, "{name}: the push changed the person's checkout: {:?}", checkout());
+
+        let said = g.ask(&json!({ "op": "revert", "act": act, "kind": "pr_push", "outside": said["outside"] }), &env);
+        assert_eq!(said["ok"], true, "{name}: {said}");
+        assert_eq!(g.remote_log("ekip/demo")[1..], pushed[..], "{name}: the undo sent another history");
+        assert_eq!(changed(&log[0]), "", "{name}: the undo sent other files");
+        assert!(checkout() == before, "{name}: the undo changed the person's checkout: {:?}", checkout());
+        assert_eq!(std::fs::read_dir(elsewhere.join(".git/objects")).unwrap().flatten().filter(|e| e.file_name().len() == 2).count(), 0, "{name}: commits were written elsewhere");
+    }
+}
+
+/// Nor does the adapter hand any of them to a connector, whichever it runs.
+#[test]
+fn the_adapter_hands_no_connector_the_variables_that_point_git_elsewhere() {
+    let b = Bench::new("adapter-env");
+    b.ok(&["init", "--as", "ada"]);
+    b.ok(&["outbox", "out", "--kind", "go=free", "--as", "ada"]);
+    for name in plain::OF_THE_CALLER {
+        let act = b.ok(&["emit", "--in", "out", "--tag", "do:go", "--body", name, "--as", "ada"]).trim().to_string();
+        b.node_step();
+        let seen = b.base.join(name);
+        let script = format!("cat >/dev/null; env > '{}'; echo '{{\"ok\":true,\"outside\":\"x\"}}'", seen.display());
+        let out = b.command(&["adapter", "out", "--once", "--", "sh", "-c", &script]).env(name, b.base.join("nowhere")).env("KEPT", "yes").output().unwrap();
+        assert!(out.status.success(), "{act}: {}", String::from_utf8_lossy(&out.stderr));
+        let env = std::fs::read_to_string(&seen).unwrap();
+        assert!(env.contains("KEPT=yes") && !env.lines().any(|l| l.starts_with(&format!("{name}="))), "{name}: {env}");
+    }
+}
+
 /// Started from a git hook or a rebase, neither the tests nor the connector they start do
 /// anything to the repository they were started from.
 #[test]

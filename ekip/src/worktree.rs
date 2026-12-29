@@ -169,6 +169,10 @@ fn locked(said: &str) -> bool {
         || (said.contains("is locked") && said.contains("worktree"))
 }
 
+/// The variables that make git work on another repository, or parts of one, than the folder it is
+/// started in. Git sets them for a hook.
+pub(crate) const ANOTHER_REPOSITORY: [&str; 5] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"];
+
 /// One git call, with nothing of the person's git setup that could ask a question, sign, run a
 /// hook or point git elsewhere: no prompt, no hooks, no signing, and no `GIT_DIR` from outside.
 fn plain_git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -187,13 +191,11 @@ fn git_with(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     command
         .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "user.name=ekip", "-c", "user.email=ekip@localhost"])
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_COMMON_DIR")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
+    for name in ANOTHER_REPOSITORY {
+        command.env_remove(name);
+    }
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
