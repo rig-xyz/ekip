@@ -14,6 +14,10 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 logs="$root/target/gate"
+# Every step uses the program in target/ here, whatever the shell says. Removed and not set: a
+# test of worktrees leaves its check out when it finds one (ekip/tests/worktree.rs).
+unset CARGO_TARGET_DIR EKIP_BIN CARGO_BUILD_TARGET
+target_dir=(--target-dir "$root/target")
 
 die() { echo "gate: $*" >&2; exit 1; }
 
@@ -49,7 +53,7 @@ toolchain() {
 # What teams/check/run.py runs, with the teams and the cases twelve at a time: a case that
 # passes alone can fail on a busy machine.
 teams() {
-  cargo build --locked --bin ekip
+  cargo build --locked "${target_dir[@]}" --bin ekip
   python3 -I -B teams/check/selftest.py
   python3 -I -B teams/check/guards.py --base "${GATE_BASE:-origin/main}"
   local list="$logs/teams.list" team
@@ -66,17 +70,36 @@ for name in cases.CASES: print("teams/check/cases.py --case", name)' >> "$list"
   echo "$(wc -l < "$list") teams and cases passed"
 }
 
+# The end-to-end trial leaves itself out when it finds no program or FACTORY_SKIP_TRIAL=1, and
+# unittest calls that a pass. Here it is not one.
+factory() {
+  local ekip="$root/target/debug/ekip"
+  [ -x "$ekip" ] || { echo "no program at $ekip"; return 1; }
+  FACTORY_SKIP_TRIAL=0 EKIP_BIN="$ekip" python3 -I -B examples/factory/test_factory.py
+  if grep -q '^OK (.*skipped=' "$logs/factory.log"; then echo "NOT RUN: a test of the factory was skipped"; return 1; fi
+}
+
+# The musl that comes with this Rust, for both Linux targets, is the one the notices name.
+linux_notices() {
+  local target
+  for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+    rustup target add "$target"
+    python3 -I -B scripts/release_guard.py --runtime "$(rustc --print target-libdir --target "$target")/self-contained/libc.a"
+  done
+}
+
 [ "$(uname -s)" = Darwin ] || die "this runs on a Mac (see the top of this file)"
 mkdir -p "$logs"
 begin=$SECONDS
 echo "gate: $(git rev-parse --short=7 HEAD)$([ -z "$(git status --porcelain)" ] || echo ", with changes not committed")"
 
 step toolchain toolchain
-step clippy cargo clippy --locked --all-targets -- -D warnings
-[ $slow = 0 ] || step cargo-test cargo test --locked
+step clippy cargo clippy --locked "${target_dir[@]}" --all-targets -- -D warnings
+[ $slow = 0 ] || step cargo-test cargo test --locked "${target_dir[@]}"
 step script-tests python3 -I -B -m unittest discover -s scripts
 [ $slow = 0 ] || step teams teams
-[ $slow = 0 ] || step factory env EKIP_BIN="$root/target/debug/ekip" python3 -I -B examples/factory/test_factory.py
+[ $slow = 0 ] || step factory factory
+step linux-notices linux_notices
 step release-guard python3 -I -B scripts/release_guard.py
 
 if [ $slow = 1 ]; then
