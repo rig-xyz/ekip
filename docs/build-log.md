@@ -4844,10 +4844,14 @@ message is shortened, kept or shown, `guard::clean` takes credentials out of the
 not look at what the credential is like:
 
 - For a nonblank secret, ekip looks for the trimmed whole text. For plain text it also looks for each trimmed line.
-  For JSON it looks for each nonblank string value and number. It also checks the JSON-escaped spelling of these
-  forms. None of them has a least length. Of plain text each word goes too, between blanks and `=`, `:`, `@`, `,`, `;`
-  and quotes; a number goes as it was written and as it is read. The names of JSON's members are not looked for, and a
-  string that is itself JSON is not looked into. (A post is refused, and the rest of a trace is cut, only for values
+  For a single JSON document ekip looks for nonblank string values and numbers, including at the root. It checks
+  strings as written and decoded, and numbers as written and in some common decimal and exponent forms. No minimum
+  length applies. For plain text it also checks words separated by whitespace, `=`, `:`, `@`, `,`, `;`, quotes or
+  backticks. It checks minimal JSON escaping and variants escaping non-ASCII characters with lowercase hex digits,
+  slashes, both, or the three characters `<>&`. Do not count on it finding other spellings or encodings, including
+  uppercase Unicode escapes, URL encoding or base64. It does not specifically seek JSON member names, booleans or
+  null, or parse JSON inside a string. For broken JSON or several documents together, only the plain-text checks are
+  assured. (A post is refused, and the rest of a trace is cut, only for values
   of eight bytes or more: a shorter one is found by chance in honest text.)
 - What stands after a credential's name goes, from the sign (`:` or `=`) that follows the name on its line to the end
   of that line, with the indented lines below it. When the line does not plainly end the value (nothing but signs on
