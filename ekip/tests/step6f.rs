@@ -1,6 +1,9 @@
 //! Step 6f: generic Ring-0 external adapter protocol (`apply`, `revert`, `poll` -> Outside/tainted)
 //! and end-to-end verification of the Ring-2 `ekip/connectors/gh_pr.py` GitHub PR + CodeRabbit connector.
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use kernel::node::{Node, Options};
 use kernel::Kernel;
 use serde_json::{json, Value};
@@ -37,7 +40,7 @@ impl Bench {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(EKIP);
+        let mut c = plain::command(EKIP);
         c.current_dir(&self.dir).env("EKIP_STATE", &self.state).args(args);
         c
     }
@@ -187,18 +190,18 @@ fn gh_pr_connector_opens_pr_closes_on_undo_and_polls_coderabbit_reviews() {
 
     // 1. Set up a real bare git remote and a clean local repo inside b.dir
     let remote = b.base.join("remote.git");
-    assert!(Command::new("git").args(["init", "--bare"]).arg(&remote).status().unwrap().success());
-    assert!(Command::new("git").args(["init", "-b", "main"]).current_dir(&b.dir).status().unwrap().success());
+    assert!(plain::command("git").args(["init", "--bare"]).arg(&remote).status().unwrap().success());
+    assert!(plain::command("git").args(["init", "-b", "main"]).current_dir(&b.dir).status().unwrap().success());
     std::fs::write(b.dir.join("hello.txt"), "hello world\n").unwrap();
-    assert!(Command::new("git").args(["add", "hello.txt"]).current_dir(&b.dir).status().unwrap().success());
-    assert!(Command::new("git")
+    assert!(plain::command("git").args(["add", "hello.txt"]).current_dir(&b.dir).status().unwrap().success());
+    assert!(plain::command("git")
         .args(["-c", "user.name=ada", "-c", "user.email=ada@example.com", "commit", "-m", "initial"])
         .current_dir(&b.dir)
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git").args(["remote", "add", "origin"]).arg(&remote).current_dir(&b.dir).status().unwrap().success());
-    assert!(Command::new("git").args(["push", "-u", "origin", "main"]).current_dir(&b.dir).status().unwrap().success());
+    assert!(plain::command("git").args(["remote", "add", "origin"]).arg(&remote).current_dir(&b.dir).status().unwrap().success());
+    assert!(plain::command("git").args(["push", "-u", "origin", "main"]).current_dir(&b.dir).status().unwrap().success());
 
     // 2. Create a mock `gh` CLI binary that logs calls and returns deterministic PR/CodeRabbit JSON
     let gh_log = b.base.join("gh-calls.log");
@@ -308,7 +311,7 @@ else:
 
     // Verify branch `ekip/<act[:12]>` was pushed to bare remote with patched content
     let branch = format!("ekip/{}", &act[..12]);
-    let pushed = Command::new("git").args(["show", &format!("{branch}:hello.txt")]).current_dir(&remote).output().unwrap();
+    let pushed = plain::command("git").args(["show", &format!("{branch}:hello.txt")]).current_dir(&remote).output().unwrap();
     assert!(pushed.status.success(), "branch {branch} not pushed to remote");
     assert_eq!(String::from_utf8_lossy(&pushed.stdout), "hello world\nhello ekip\n");
 
@@ -383,7 +386,7 @@ else:
 // mock `gh` that logs its arguments, and a swarm with a `github` outbox.
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    let out = plain::command("git").args(args).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -404,7 +407,7 @@ impl Gh {
         let connector = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("connectors").join("gh_pr.py");
         let remote = b.base.join("remote.git");
         let marker = b.base.join("hook-ran");
-        assert!(Command::new("git").args(["init", "--bare", "-b", "main"]).arg(&remote).status().unwrap().success());
+        assert!(plain::command("git").args(["init", "--bare", "-b", "main"]).arg(&remote).status().unwrap().success());
         git(&b.dir, &["init", "-b", "main"]);
         std::fs::write(b.dir.join("hello.txt"), "hello world\n").unwrap();
         // hooks kept in the tree, as husky and pre-commit keep them; a harmless one to start
@@ -616,7 +619,7 @@ else:
     fn poll_with(&self, cursor: &Value, args: &[&str]) -> Value {
         use std::io::Write;
         let dir = self.adapter_state();
-        let mut child = Command::new("python3")
+        let mut child = plain::command("python3")
             .arg(&self.connector)
             .args(["--repo", self.b.dir.to_str().unwrap()])
             .args(args)
@@ -633,19 +636,19 @@ else:
 
     /// A file on a branch of the remote, as the remote holds it.
     fn remote_file(&self, branch: &str, path: &str) -> String {
-        let out = Command::new("git").args(["show", &format!("refs/heads/{branch}:{path}")]).current_dir(&self.remote).output().unwrap();
+        let out = plain::command("git").args(["show", &format!("refs/heads/{branch}:{path}")]).current_dir(&self.remote).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     /// The commits of a branch of the remote, newest first.
     fn remote_log(&self, branch: &str) -> Vec<String> {
-        let out = Command::new("git").args(["rev-list", &format!("refs/heads/{branch}")]).current_dir(&self.remote).output().unwrap();
+        let out = plain::command("git").args(["rev-list", &format!("refs/heads/{branch}")]).current_dir(&self.remote).output().unwrap();
         String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
     }
 
     fn remote_branches(&self) -> String {
-        let out = Command::new("git").args(["for-each-ref", "--format=%(refname:short)", "refs/heads"]).current_dir(&self.remote).output().unwrap();
+        let out = plain::command("git").args(["for-each-ref", "--format=%(refname:short)", "refs/heads"]).current_dir(&self.remote).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 }
@@ -695,7 +698,7 @@ fn c4_hostile_branch_base_and_pr_are_refused() {
     git(&g.b.dir, &["checkout", "-q", "main"]);
     // a branch under ekip/ that someone else pushed: the connector did not open it
     git(&g.b.dir, &["push", "-q", "origin", "main:refs/heads/ekip/someone-else"]);
-    let main_before = String::from_utf8(Command::new("git").args(["rev-parse", "main"]).current_dir(&g.remote).output().unwrap().stdout).unwrap();
+    let main_before = String::from_utf8(plain::command("git").args(["rev-parse", "main"]).current_dir(&g.remote).output().unwrap().stdout).unwrap();
 
     let d = g.diff(GREETING, "ada");
     let hostile = [
@@ -722,11 +725,11 @@ fn c4_hostile_branch_base_and_pr_are_refused() {
     }
     // nothing reached the remote or gh
     assert_eq!(g.remote_branches().split_whitespace().collect::<Vec<_>>(), ["ekip/someone-else", "main"], "{}", g.remote_branches());
-    let theirs = Command::new("git").args(["log", "--format=%s", "ekip/someone-else"]).current_dir(&g.remote).output().unwrap();
+    let theirs = plain::command("git").args(["log", "--format=%s", "ekip/someone-else"]).current_dir(&g.remote).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&theirs.stdout).trim(), "initial", "someone else's branch was pushed to");
-    let main_after = String::from_utf8(Command::new("git").args(["rev-parse", "main"]).current_dir(&g.remote).output().unwrap().stdout).unwrap();
+    let main_after = String::from_utf8(plain::command("git").args(["rev-parse", "main"]).current_dir(&g.remote).output().unwrap().stdout).unwrap();
     assert_eq!(main_before, main_after);
-    assert!(Command::new("git").args(["cat-file", "-e", "secret"]).current_dir(&g.remote).status().unwrap().code() != Some(0));
+    assert!(plain::command("git").args(["cat-file", "-e", "secret"]).current_dir(&g.remote).status().unwrap().code() != Some(0));
     assert_eq!(g.gh_calls(), "", "gh was called");
 
     // what the connector did open, it may push to and reply on
@@ -738,7 +741,7 @@ fn c4_hostile_branch_base_and_pr_are_refused() {
     let cards = g.carry_all(&[push.clone(), reply.clone()]);
     assert_eq!(cards[0]["state"], "done", "{}", cards[0]);
     assert_eq!(cards[1]["state"], "done", "{}", cards[1]);
-    let shown = Command::new("git").args(["show", "ekip/greeting:hello.txt"]).current_dir(&g.remote).output().unwrap();
+    let shown = plain::command("git").args(["show", "ekip/greeting:hello.txt"]).current_dir(&g.remote).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&shown.stdout), "hello world\nhello ekip\nand more\n");
     // a title or a comment that looks like a flag is passed as a value
     let calls = g.gh_calls();
@@ -937,7 +940,7 @@ fn r2_a_blob_that_looks_like_a_wrapper_is_sent_as_its_bytes_never_followed() {
         assert_eq!(card["refs"][0]["text"], wrapper, "{kind}");
         assert_eq!(card["state"], "failed", "{kind}: {card}");
         for branch in g.remote_branches().split_whitespace() {
-            let shown = Command::new("git").args(["show", &format!("{branch}:evil.txt")]).current_dir(&g.remote).output().unwrap();
+            let shown = plain::command("git").args(["show", &format!("{branch}:evil.txt")]).current_dir(&g.remote).output().unwrap();
             assert!(!shown.status.success(), "{kind}: the other item reached the remote on {branch}");
         }
     }
@@ -1155,7 +1158,7 @@ fn r2_small_the_branch_pattern_is_matched_whole() {
     let connectors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("connectors");
     let ask = |branch: &str| -> String {
         let code = format!("import sys; sys.path.insert(0, {:?}); import gh_pr; print(json.dumps(gh_pr.branch_of({{'branch': {branch:?}}}, '')))", connectors.to_str().unwrap()).replace("import gh_pr", "import gh_pr, json");
-        let out = Command::new("python3").args(["-I", "-B", "-c", &code]).output().unwrap();
+        let out = plain::command("python3").args(["-I", "-B", "-c", &code]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     assert_eq!(ask("ekip/fine").trim(), "\"ekip/fine\"");
@@ -1173,7 +1176,7 @@ fn r3_fetch_at_a_terminal_shows_everything_after_an_opener() {
     let event = g.diff(&text, "ada");
     let found: Value = serde_json::from_str(g.b.ok(&["fetch", &event, "--as", "ada"]).trim()).unwrap();
     let blob = found["event"]["body"]["blob"].as_str().unwrap().to_string();
-    let at_terminal = Command::new("script")
+    let at_terminal = plain::command("script")
         .args(["-q", "/dev/null", EKIP, "fetch", &blob, "--as", "ada"])
         .current_dir(&g.b.dir)
         .env("EKIP_STATE", &g.b.state)
@@ -1226,7 +1229,7 @@ fn pr_open_fails_when_ls_remote_fails_instead_of_assuming_branch_missing() {
         "body": json!({ "diff": diff, "branch": "ekip/offline" }).to_string(),
         "refs": [{ "id": diff, "size": GREETING.len(), "path": diff_file }],
     });
-    let mut child = Command::new("python3")
+    let mut child = plain::command("python3")
         .arg(&g.connector)
         .args(["--repo", g.b.dir.to_str().unwrap(), "--remote", "origin", "--base", "main", "--dry-run"])
         .env("EKIP_ADAPTER_STATE", g.b.base.join("adapter-state"))
@@ -1251,7 +1254,7 @@ fn pr_open_fails_when_ls_remote_fails_instead_of_assuming_branch_missing() {
 
 /// A local branch of the repository the connector works in: the commit it is at, or nothing.
 fn local(g: &Gh, branch: &str) -> String {
-    let out = Command::new("git").args(["for-each-ref", "--format=%(objectname)", &format!("refs/heads/{branch}")]).current_dir(&g.b.dir).output().unwrap();
+    let out = plain::command("git").args(["for-each-ref", "--format=%(objectname)", &format!("refs/heads/{branch}")]).current_dir(&g.b.dir).output().unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -1295,7 +1298,7 @@ fn pr_open_leaves_an_unpushed_local_branch_as_it_was() {
     assert_eq!(g.remote_branches(), "ekip/free\nmain\n");
     assert_eq!(local(&g, "ekip/free"), g.remote_log("ekip/free")[0]);
     // which follows the remote's, for a later `git pull` on it
-    let follows = Command::new("git").args(["for-each-ref", "--format=%(upstream)", "refs/heads/ekip/free"]).current_dir(&g.b.dir).output().unwrap();
+    let follows = plain::command("git").args(["for-each-ref", "--format=%(upstream)", "refs/heads/ekip/free"]).current_dir(&g.b.dir).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&follows.stdout).trim(), "refs/remotes/origin/ekip/free");
 }
 
@@ -1333,7 +1336,7 @@ fn pr_push_and_its_undo_send_no_other_commit_of_this_repository() {
         std::fs::write(g.b.dir.join(file), "not to be sent\n").unwrap();
         git(&g.b.dir, &["add", file]);
         git(&g.b.dir, &["-c", "user.name=fen", "-c", "user.email=fen@example.com", "commit", "-q", "-m", file]);
-        let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&g.b.dir).output().unwrap();
+        let out = plain::command("git").args(["rev-parse", "HEAD"]).current_dir(&g.b.dir).output().unwrap();
         git(&g.b.dir, &["checkout", "-q", "main"]);
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
@@ -1397,4 +1400,11 @@ fn pr_open_that_fails_leaves_no_local_branch() {
     assert_eq!(local(&g, "ekip/again"), "");
     std::fs::remove_file(&hook).unwrap();
     assert_eq!(open(&d).0, "done");
+}
+
+/// Started from a git hook or a rebase, neither the tests nor the connector they start do
+/// anything to the repository they were started from.
+#[test]
+fn the_connector_in_a_test_leaves_the_repository_the_tests_were_started_from() {
+    plain::from_a_hook("connector", "pr_push_and_its_undo_send_no_other_commit_of_this_repository");
 }

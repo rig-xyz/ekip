@@ -3,6 +3,9 @@
 //! and where a person finds an agent's branch. Scripted agents, throwaway repositories.
 #![cfg(target_os = "macos")]
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -23,7 +26,7 @@ impl Bench {
         Bench { dir, state }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ekip"));
+        let mut command = plain::command(env!("CARGO_BIN_EXE_ekip"));
         command.args(args).current_dir(&self.dir).env("EKIP_STATE", &self.state).env_remove("EKIP_TOOLS").env_remove("CARGO_TARGET_DIR");
         command
     }
@@ -66,7 +69,7 @@ fn stop(mut child: Child) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
+    let out = plain::command("git").arg("-C").arg(dir).args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

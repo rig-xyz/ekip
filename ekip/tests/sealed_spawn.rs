@@ -158,7 +158,7 @@ fn writes_false_gives_no_worktree_and_writes_true_is_only_for_a_body_that_writes
         |_| None,
         |k| {
             let dir = k.store.dir.parent().unwrap();
-            let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).status().unwrap().success());
+            let git = |args: &[&str]| assert!(common::plain::command("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).status().unwrap().success());
             git(&["init", "--quiet"]);
             std::fs::write(dir.join("README.md"), "a project\n").unwrap();
             git(&["add", "README.md"]);

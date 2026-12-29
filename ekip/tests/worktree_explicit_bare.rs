@@ -21,7 +21,7 @@ use std::path::Path;
 /// A git call in a test repository, with nothing of the person's own git setup that signs or
 /// runs hooks.
 fn git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = common::plain::command("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
