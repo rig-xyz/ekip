@@ -12,7 +12,7 @@ EKIP_BIN=target/debug/ekip python3 -IB teams/check/run.py [--jobs 12]
 4. **Fallback notice** — `fallback_notice`, `wrong_model_name`, `build_shared_harnesses`, `monitors.fallback_notices_valid`
 5. **Clean stop** — `conform:<team>`, `stop_while_running`, `up_team_failed_leaves_nothing`, `monitors.stopped_team_stays_quiet`
 6. **Stopped stays stopped after restart** — `conform:<team>`, `monitors.stopped_team_stays_quiet`
-7. **Restart preservation & auto-resume** — `conform:<team>`, `add_during_restart`, `restart_resumes_lost_session`, `restart_ignores_capped_session`, `restart_ignores_failed_session`, `restart_keeps_stopped_team_stopped`, `restart_bounds_repeated_cutoffs`, `monitors.no_duplicate_live_team_resources`
+7. **Restart preservation & auto-resume** — `conform:<team>`, `add_during_restart`, `restart_resumes_lost_session`, `restart_ignores_capped_session`, `restart_ignores_failed_session`, `restart_keeps_stopped_team_stopped`, `restart_bounds_repeated_cutoffs`, `restart_skips_pre_upgrade_loss`, `restart_repeated_up_wakes_once`, `monitors.no_duplicate_live_team_resources`
 8. **Duplicate add is a no-op** — `conform:<team>`, `concurrent_add`
 9. **Sessions & watches** — `conform:<team>`, `failed_session_visible`, `first_wake_without_wakes_on`, `script_watches_slash_and_dash`, `monitors.*`
 10. **Resume without dupes** — `conform:<team>`, `readd_waiting_for`, `readd_unfinished`

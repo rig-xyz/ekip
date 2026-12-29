@@ -194,11 +194,12 @@ def start_node(
     log_path: Path,
     *,
     extra_args: list[str] | None = None,
+    subcmd: str = "serve",
 ) -> sp.Popen[str]:
     lf = log_path.open("a", encoding="utf-8")
     cmd = [
         str(ekip),
-        "serve",
+        subcmd,
         "--open",
         "--max-agents",
         "16",
@@ -503,6 +504,11 @@ def conform(team_folder: Path, *, ekip_path: str | None = None) -> tuple[int, st
 
             # 8. Re-add the first team (Property 10)
             spaces_before_readd = list(tr_restart.team_spaces.get(team, []))
+            cmds_before_readd = sum(
+                1
+                for e in tr_restart.events
+                if e.get("in") in spaces_before_readd and "cmd" in (e.get("tags") or [])
+            )
             run_cli(ekip, repo, env, "team", "add", str(team_folder.resolve()))
             wait_until(
                 "re-added team running",
@@ -524,10 +530,16 @@ def conform(team_folder: Path, *, ekip_path: str | None = None) -> tuple[int, st
                 timeout=4.0,
             )
             if team == "quality":
-                # Ensure pulse.py runs while quality.lead is idle and emits the updated board
-                # (confirming the defect survives the later "holds" run). Under load, re-add
-                # may already have emitted that board before we reach this point; if so,
-                # restarting would produce identical output and be deduplicated by the watch baseline.
+                # Ensure pulse.py runs while quality.lead is genuinely idle and emits the updated
+                # board (confirming the defect survives the later "holds" run).
+                # On re-add, the newly registered pulse watch fires immediately while the re-added
+                # lead's first session may still be running, emitting a `cmd` event whose cursor
+                # triggers a second lead session. Stopping the node before that lead session has
+                # consumed the `cmd` and closed either cuts off the lead (so 0.2.4 auto-resumes it
+                # on restart) or leaves an unconsumed `cmd` trigger (waking the lead on restart),
+                # causing pulse.py to hold back while the lead is active. Wait until the lead is
+                # truly idle (no open sessions and its latest wake cursor is past the latest `cmd`),
+                # unless the updated `fix` board was already emitted.
                 def _has_fix_board() -> bool:
                     tr_q = load_trace(repo, state)
                     for e in tr_q.events:
@@ -539,6 +551,45 @@ def conform(team_folder: Path, *, ekip_path: str | None = None) -> tuple[int, st
                             except (ValueError, TypeError, AttributeError):
                                 pass
                     return False
+
+                def _quality_lead_idle() -> bool:
+                    if _has_fix_board():
+                        return True
+                    tr_q = load_trace(repo, state)
+                    cmds = [
+                        e
+                        for e in tr_q.events
+                        if e.get("in") in spaces_before_readd and "cmd" in (e.get("tags") or [])
+                    ]
+                    if len(cmds) <= cmds_before_readd:
+                        return False
+                    latest_cmd = cmds[-1]
+                    leads = shapes._role_agents(tr_q, team, "lead")
+                    if not leads:
+                        return False
+                    latest_lead = max(leads, key=lambda a: a["t"])
+                    spans = tr_q.sessions.get(latest_lead["id"], [])
+                    if not spans:
+                        return False
+                    if not all(
+                        end_t is not None
+                        for aid in tr_q.team_agents.get(team, [])
+                        for _, end_t, _ in tr_q.sessions.get(aid, [])
+                    ):
+                        return False
+                    latest_wid = spans[-1][2]
+                    raw_cursor = (tr_q.wakes[latest_wid].get("op") or {}).get("cursor") or ""
+                    if isinstance(raw_cursor, dict):
+                        wake_cursor = {str(k): int(v) for k, v in raw_cursor.items()}
+                    else:
+                        wake_cursor = {}
+                        for part in str(raw_cursor).split(","):
+                            if ":" in part:
+                                by_k, n_v = part.split(":", 1)
+                                wake_cursor[by_k] = int(n_v)
+                    return wake_cursor.get(latest_cmd["by"], 0) > int(latest_cmd["position"])
+
+                wait_until("quality.lead idle after re-add", _quality_lead_idle, timeout=5.0)
 
                 if not _has_fix_board():
                     stop_node(proc)
