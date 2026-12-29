@@ -4840,18 +4840,35 @@ as refused. A sealed body is not asked, and a harness may open a session and ref
 is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
 record and its trace (`Kernel::why_failed`). For a failed session with a nonempty message and no sign-out, `reported.detail`
 keeps up to 1,000 bytes of the message plus a truncation marker (0.2.4, `Kernel::failed_with`). Before the
-message is shortened, kept or shown, `guard::clean` takes out of the whole of it every value handed to the
-session, whatever its length. (A post is refused, and the rest of a trace is cut, only for values of eight bytes
-or more: a shorter one is found by chance in honest text.) An open harness signs in by itself, and ekip does not
-know with what, so what a name says is a credential goes by the name alone, with no look at the value: after
-`password=`, `"token":`, `--key`, `Bearer`, and the whole line after `Authorization:` or `Cookie:` with another
-scheme. So do what begins as a known kind does, the sign-in part of a link, and what is long and unbroken, a
-commit's id too; a path that begins with `/`, `~` or `.` loses only the part that is. All of these are looked for in
-the words as they came and taken out together, so that a value of one letter does not break the name that
-another credential is known by. The end of its error output that is kept starts at a whole
-line, and when it is all one line it is left out and the message says so. Not found: a short credential nobody
-handed over with no such name before it, the later words of one that has spaces and no quotes, and one written
-another way (encoded, split, backwards).
+message is shortened, kept or shown, `guard::clean` takes credentials out of the whole of it, by two rules that do
+not look at what the credential is like:
+
+- A value handed to the session goes, whatever its length, unless it is blank: the whole of a secret, each of its
+  lines, in JSON each text and number, and any of these as a program quotes it. (A post is refused, and the rest of a
+  trace is cut, only for values of eight bytes or more: a shorter one is found by chance in honest text.)
+- What stands after a credential's name goes, from the sign (`:` or `=`) that follows the name on its line to the end
+  of that line, with the indented lines below it. When the line does not plainly end the value (nothing but signs on
+  it, an open quote or bracket, a sign that says more follows, the word `Basic` or `Bearer` alone), all the rest of the
+  text goes. A name is a word with `token`, `key`, `secret`, `auth`, `pass`, `pwd`, `cred`, `cookie`, `jwt`, `session`,
+  `bearer` or `signature` in it, or a part that ends in `pw`, `pin`, `pat`, `otp` or `sig`, in either case. After
+  `password`, `passwd`, `passphrase`, `passcode`, `Bearer`, `Basic` and a flag such as `--key` no sign is needed. After
+  another name with no sign, a sentence stays ("the token has expired"), which is a space and a word in small letters;
+  anything else after it on the line goes too.
+
+Two things are let through by name: the scheme in `Authorization: Basic …`, when something follows it on the line, and
+the words ekip itself writes at the very beginning (`authenticate: the harness …`). By their looks go what begins as a
+known kind does and has twelve characters or more, the sign-in part of a link, and what is long and unbroken, a commit's id too; a path that begins with
+`/`, `~` or `.` loses only the part that is. All of these are looked for in the words as they came and taken out
+together, so that a value of one letter does not break the name that another credential is known by. The price is
+honest words: a line that names a token loses what follows the sign.
+
+The end of its error output that is kept (2 KiB) starts at a whole line that belongs to no name in the 6 KiB before it.
+When there is none it is left out, and the message says so.
+
+Not found, when nobody handed it over: a short credential with no such name before it on its line (one above it in a
+table, one glued to its name as in `token/abc`, a name in another language), one in a sentence after a name with no
+sign ("the token rosebud was refused"), the lines of a value whose first line looks finished when they are not
+indented, and any credential written another way (encoded, split, backwards).
 
 A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
 "space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared

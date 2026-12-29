@@ -971,7 +971,9 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
         // whatever its length and its signs: one handed over, and three that are named
         ("short", "echo \"it was given $TINY\" 'password=correcthorse Bearer abcdefghijkl password=p@ssword!' >&2".to_string()),
         // one letter was handed over, and it stands in both names
-        ("letter", "echo 'password=rosebud Bearer violet' >&2".to_string()),
+        ("letter", "echo 'password=rosebud Bearer violet password=bAsIc retrying' >&2".to_string()),
+        // a password that is a scheme's name, alone on its line, and the same as a header
+        ("scheme", "echo 'password=bAsIc retrying\nAuthorization: Basic crimson\nthe reason\ntoken: \"BEARER mauve\"' >&2".to_string()),
         // the name of what is kept was in the part that was not, and no line starts after it
         ("one-line", format!("echo 'password: {}after-the-name' >&2", " ".repeat(2_048))),
     ];
@@ -994,12 +996,13 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
     let screen = std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
     for (place, said) in [("the traces", traces.join("\n")), ("the JSON", b.team("leaky").to_string()), ("the list", b.ok(&["teams"])), ("the screen", screen)] {
         // no piece of it either
-        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "rosebud", "violet", "after-the-name"] {
+        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "rosebud", "violet", "bAsIc", "BEARER", "mauve", "crimson", "after-the-name"] {
             assert!(!said.contains(piece), "{place} says {piece}: {said}");
         }
     }
     let said = |role: &str| b.team("leaky")["roles"].as_array().unwrap().iter().find(|r| r["role"] == role).unwrap()["said"].as_str().unwrap().to_string();
     assert!(said("short").contains("it was given [a credential") && said("one-line").contains("one long line, left out"), "{} {}", said("short"), said("one-line"));
+    assert!(said("scheme").contains("Authorization: Basic [taken out") && said("scheme").contains("the reason"), "{}", said("scheme"));
     assert!(said("dropped").contains("the reason") && said("its-own").contains("refused with Authorization: Bearer [taken out"), "{} {}", said("dropped"), said("its-own"));
 }
 

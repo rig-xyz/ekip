@@ -936,7 +936,7 @@ fn check_body(k: &Kernel, name: &str, spec: &Spec) -> Result<bool> {
             kernel::body::Habitat::workdir(&habitat).display()
         );
         let env = BTreeMap::new();
-        let held = kernel::acp::check(spec, &env, &habitat, &[], &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::clean(&line, &[]))));
+        let held = kernel::acp::check(spec, &env, &habitat, &[], &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::clean_ours(&line, &[]))));
         return Ok(held);
     }
     if !kernel::seal::available() {
@@ -975,7 +975,7 @@ fn check_body(k: &Kernel, name: &str, spec: &Spec) -> Result<bool> {
     })?;
     // and what the harness says is shown as the node would keep it: with what it was handed
     // cut out, since a harness that fails to sign in may well print what it tried with
-    let held = kernel::acp::check(spec, &env, &habitat, &handed.every, &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::clean(&line, &handed.every))));
+    let held = kernel::acp::check(spec, &env, &habitat, &handed.every, &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::clean_ours(&line, &handed.every))));
     for path in written.iter().chain(&spec.forget) {
         let _ = kernel::inside::remove(&folder, path);
     }

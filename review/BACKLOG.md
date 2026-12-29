@@ -144,3 +144,7 @@ Seen while building `review/run-2-prep/BRIEF.md`. One line each:
 ## Seen while preparing 0.2.3, 24 December
 
 - On Linux with the system's Python, `python_here` (`src/main.rs`) finds no interpreter: its `sys.base_prefix` is `/usr`, which `seal::wide` refuses. So `ekip team add quality` is refused until a person runs `ekip interpreter python /usr/bin/python3`. Naming `sysconfig.get_path('stdlib')` when the prefix is too wide makes it work (tried), but then the starter's page tells agents that script agents work, and these run sealed, which Linux cannot do. Since 0.2.4 both are answered where nothing can be sealed: a spawn of a script is refused in words that say so, and the starter's page says that a command can be watched and a script agent not spawned. What is left is to find the system's Python by itself. To repeat: `teams/check/run.py` in a `rust:1-bookworm` container, eight failures.
+
+## Seen while preparing 0.2.4, 29 December
+
+- Teams restart on shared storage: hold a conflicting advisory lock on the swarm's state folder in another process, then start the node. Check whether `folder.lock()` (`src/node.rs`) delays startup, and consider `try_lock` with the unknown-unit fallback.
