@@ -50,8 +50,9 @@ pub enum ConfigOp {
         #[serde(default)]
         summary: Option<String>,
     },
-    /// Add a new named body from a built-in or installed ACP Registry harness, inheriting
-    /// `project` and extra `read` roots from existing swarm bodies (never widening paths).
+    /// Add a new named body from a built-in or installed ACP Registry harness. It reads what the
+    /// harness needs to run, and the swarm's own folder when the bodies there do; never a folder
+    /// a person gave another body.
     AddBody {
         body: String,
         harness: String,
@@ -238,7 +239,8 @@ pub fn build_harness_spec(harness: &str, model: Option<&str>, effort: Option<&st
 }
 
 /// Extract extra user-supplied `--read` roots from an existing body spec (excluding node/adapter
-/// internal runtime roots so switching harnesses preserves toolchain/vendor roots cleanly).
+/// internal runtime roots so switching harnesses preserves toolchain/vendor roots cleanly). For
+/// that same body alone: they were given to it, and no other body gets them.
 fn extra_read_roots(existing: &Spec) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in &existing.read {
@@ -351,20 +353,16 @@ impl ConfigApplier {
                     }
                 }
                 let mut next = build_harness_spec(harness, model.as_deref(), effort.as_deref())?;
-                // Inherit project and extra read roots from an existing worker body (or orchestrator).
+                // The swarm's own folder is its project when an existing worker body (or the
+                // orchestrator) has it as its own. Nothing else is taken from another body: the
+                // request does not name the folders it was given, so its approval covers none.
                 let template = bodies
                     .iter()
                     .find(|(k, _)| k.as_str() != "orchestrator")
                     .or_else(|| bodies.get_key_value("orchestrator"))
                     .map(|(_, v)| v);
-                if let Some(tpl) = template {
-                    next.project = tpl.project.clone();
-                    for root in extra_read_roots(tpl) {
-                        if !next.read.contains(&root) {
-                            next.read.push(root);
-                        }
-                    }
-                }
+                let own = k.store.dir.parent().and_then(|folder| std::fs::canonicalize(folder).ok());
+                next.project = template.and_then(|tpl| tpl.project.clone()).filter(|project| Some(project) == own.as_ref());
                 if let Some(t) = turns {
                     next.caps.turns = Some(*t);
                 }

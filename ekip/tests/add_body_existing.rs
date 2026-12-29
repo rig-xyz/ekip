@@ -1,5 +1,5 @@
-//! `add_body` adds a body. Naming one that exists must not replace it, nor hand it another
-//! body's extra read folders. A sealed node, stub harnesses; a person approves each request.
+//! `add_body` adds a body. Naming one that exists must not replace it, and a new one gets no
+//! folder that was given to another body. A sealed node, stub harnesses; a person approves each request.
 #![cfg(target_os = "macos")]
 
 mod common;
@@ -76,9 +76,10 @@ fn executable(path: &std::path::Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[test]
-fn add_body_does_not_replace_a_body_or_widen_what_it_reads() {
-    let base = common::folder("add-existing");
+/// A sealed swarm with the starter's bodies, its folder `repo`, and beside it the folder
+/// `vendor` and the program `bin/fake-agent`, which is installed as a registry harness.
+fn swarm(name: &str) -> Bench {
+    let base = common::folder(name);
     let (dir, state, vendor) = (base.join("repo"), base.join("state"), base.join("vendor"));
     for d in [&dir, &state, &vendor] {
         std::fs::create_dir_all(d).unwrap();
@@ -104,15 +105,60 @@ fn add_body_does_not_replace_a_body_or_widen_what_it_reads() {
     b.fed(&["secret", "set", "claude"], b"sk-ant-oat01-x");
     b.fed(&["secret", "set", "openai"], b"sk-openai-x");
     b.ok(&["up", "--sealed", "--make", "--as", "ada", "--orchestrator", "codex"]);
-    let program = bin.join("fake-agent");
-    // the first body by name, with a folder of its own to read, and a narrower one
-    b.ok(&["body", "aaa", "--sealed", "--read", vendor.to_str().unwrap(), "--", program.to_str().unwrap()]);
-    b.ok(&["body", "narrow", "--sealed", "--turns", "5", "--", program.to_str().unwrap()]);
-    let _node = Running(b.cmd(&["serve", "--sealed"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    b
+}
 
-    // the control: a new name is added
+impl Bench {
+    /// A body as the harness `fake-agent` alone makes it: it reads its own files and `project`.
+    fn is_plain(&self, body: &Value, project: &Value) {
+        assert_eq!(body["habitat"], "sealed", "{body}");
+        let read: Vec<PathBuf> = serde_json::from_value(body["read"].clone()).unwrap_or_default();
+        let (vendor, bin) = (self.base.join("vendor"), self.base.join("bin"));
+        assert!(!read.iter().any(|p| p.ends_with("vendor") || *p == vendor), "it reads a folder given to another body: {body}");
+        assert!(read.iter().any(|p| p.starts_with(&bin) || p.ends_with("registry/fake-agent")), "it cannot read its own harness: {body}");
+        assert_eq!(&body["project"], project, "{body}");
+    }
+    fn serve(&self) -> Running {
+        Running(self.cmd(&["serve", "--sealed"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+    }
+}
+
+/// With no worker body the orchestrator was the one copied from: its folders are its own too.
+#[test]
+fn add_body_takes_no_folder_from_the_orchestrator() {
+    let b = swarm("add-orchestrator");
+    let root = b.ok(&["status"]).lines().find_map(|l| l.strip_prefix("root: ").map(|r| r.trim().to_string())).unwrap();
+    let file = b.state.join(root).join("bodies.json");
+    let all: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let mut orchestrator = all["orchestrator"].clone();
+    let project = orchestrator["project"].clone();
+    assert!(project.is_string(), "{orchestrator}");
+    orchestrator["read"].as_array_mut().unwrap().push(json!(b.base.join("vendor")));
+    std::fs::write(&file, json!({ "orchestrator": orchestrator }).to_string()).unwrap();
+    let _node = b.serve();
     let said = b.approve(json!({ "op": "add_body", "body": "fresh", "harness": "fake-agent" }));
-    assert_eq!(b.body("fresh")["habitat"], "sealed", "{said}");
+    assert_eq!(said["state"], "done", "{said}");
+    b.is_plain(&b.body("fresh"), &project);
+    // changing the harness of the body itself keeps what it was given
+    let said = b.approve(json!({ "op": "set_body", "body": "orchestrator", "harness": "fake-agent" }));
+    assert_eq!(said["state"], "done", "{said}");
+    assert!(b.body("orchestrator")["read"].as_array().unwrap().contains(&json!(b.base.join("vendor"))));
+    let _ = std::fs::remove_dir_all(&b.base);
+}
+
+#[test]
+fn add_body_does_not_replace_a_body_or_widen_what_it_reads() {
+    let b = swarm("add-existing");
+    let (vendor, program) = (b.base.join("vendor"), b.base.join("bin").join("fake-agent"));
+    // the first body by name, with a folder of its own to read, and a narrower one
+    b.ok(&["body", "aaa", "--sealed", "--read", vendor.to_str().unwrap(), "--project", vendor.to_str().unwrap(), "--", program.to_str().unwrap()]);
+    b.ok(&["body", "narrow", "--sealed", "--turns", "5", "--", program.to_str().unwrap()]);
+    let _node = b.serve();
+
+    // a new name is added, with nothing of the first body's
+    let said = b.approve(json!({ "op": "add_body", "body": "fresh", "harness": "fake-agent" }));
+    assert_eq!(said["state"], "done", "{said}");
+    b.is_plain(&b.body("fresh"), &Value::Null);
 
     // a name that is taken is refused, whatever the body behind it is, and the request says why
     let was: Vec<Value> = ["narrow", "aaa", "orchestrator"].map(|name| b.body(name)).into();
