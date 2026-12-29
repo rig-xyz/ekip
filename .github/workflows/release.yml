@@ -1,28 +1,16 @@
-# Builds a release of ekip when a tag "v<version>" is pushed, and leaves it as a DRAFT for a
-# person to read and publish. Nothing here publishes.
+# A release is built on a Mac with `scripts/dist.sh release <tag>`, not here: see
+# docs/releasing.md. This is the way without that Mac. It is started by hand only (Actions >
+# release > Run workflow), and no push, tag or pull request starts it.
 #
-# It also runs as a dry run, which builds and checks everything and creates no release:
-# by hand (Actions > release > Run workflow), and on a pull request that changes this file,
-# scripts/dist.sh or scripts/install.sh.
+# Run on a branch, it builds and checks everything and creates no release. Run on a tag
+# "v<version>", it also leaves a DRAFT for a person to read and publish: do not do that when a
+# draft was already made by hand, or there will be two. Nothing here publishes.
 #
-# All the building is in scripts/dist.sh, so the same thing runs on a laptop.
-# It uses no secret. See docs/releasing.md.
+# All the building is in scripts/dist.sh. It uses no secret.
 name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - scripts/dist.sh
-      - scripts/pack_release.py
-      - scripts/install.sh
-      - scripts/release_guard.py
-      - scripts/test_release_guard.py
-      - THIRD-PARTY-NOTICES.txt
-      - LICENSE
 
 permissions:
   contents: read
@@ -57,7 +45,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: python3 -I -B -m unittest discover -s scripts -p test_run_evidence.py
       - run: python3 -I -B -m unittest discover -s scripts -p test_mention_replay.py
       - run: cargo test --locked
@@ -85,8 +72,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: runner.os == 'macOS'
-        run: rustup toolchain install stable --profile minimal --component rust-docs && rustup default stable
       - run: scripts/dist.sh build "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

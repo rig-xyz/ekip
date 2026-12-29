@@ -157,6 +157,15 @@ def package(path):
     check(seen == expected, 'incomplete package')
 
 
+def runtime(libc):
+    """The notices name the musl version of this libc.a, the one a static program is linked with."""
+    noted = re.findall(rb'(?m)^musl libc (\S+) ', Path('THIRD-PARTY-NOTICES.txt').read_bytes())
+    found = sorted(set(re.findall(rb'(?<![ -~])(\d+\.\d+\.\d+)\0', libc.read_bytes())))
+    check(len(found) == 1 and found == noted, 'the notices name musl %s and Rust links %s: review THIRD-PARTY-NOTICES.txt'
+          % tuple(b', '.join(v).decode() or 'none' for v in (noted, found)))
+    print('Verified the musl notices: ' + found[0].decode())
+
+
 def distribution(root):
     version = re.search(r'(?m)^version = "([^"]+)"', Path('ekip/Cargo.toml').read_text())[1]
     names = {f'ekip-{version}-{target}.tar.gz' for target in TARGETS}
@@ -175,10 +184,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pre-push', action='store_true')
     mode.add_argument('--dist', type=Path)
+    mode.add_argument('--runtime', type=Path, metavar='LIBC_A')
     mode.add_argument('--ref', default='HEAD')
     args = parser.parse_args()
     if args.dist:
         distribution(args.dist)
+    elif args.runtime:
+        runtime(args.runtime)
     elif args.pre_push:
         refs = []
         for line in sys.stdin.buffer:

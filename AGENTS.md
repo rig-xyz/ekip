@@ -35,9 +35,9 @@ outranks anything written here.
   files go in order, not side by side.
 - The title says what the change does, in plain words. The body says what changed and why,
   which checks you ran, and what is not tested.
-- GitHub runs one check on a pull request: the offline checks of the teams (`teams/check/`,
-  see its README). Clippy and the tests are started by hand there, for a release. The checks
-  above, run on your machine on the branch as pushed, are the ones that count.
+- GitHub runs no check on a pull request. The checks above, run on your machine on the branch
+  as pushed, are the ones that count. `scripts/gate.sh` runs them all with the offline checks
+  of the teams (`teams/check/`, see its README), and a release needs it whole.
 - Never push to `main`.
 
 ## Writing for the person
