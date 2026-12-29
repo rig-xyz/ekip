@@ -4755,7 +4755,14 @@ JSON. Undo restores the value only while `set` is still the record in force; a l
 person's of the same value included, stays. An undo then corrects its neighbours' files, so that
 undoing several changes in any order never brings back a value that was itself undone. A file from
 an older build holds the value alone and is restored as that build did. These files are the node's
-own, not part of the format. The same check is not made for `bodies.json` and `limits.json`.
+own, not part of the format.
+
+Since 0.2.4 the same holds for `bodies.json` and `limits.json`. The maps before the change are in
+`<action>` and `<action>.limits` as before, and those after it in `<action>.applied`. Undo puts back
+each body and each limit the request changed, while it is as the request left it, and touches no
+other. One that was changed since, by a person or a later request, makes the undo fail before it
+writes anything, and it says which. A backup with no `.applied`, from an older build, is not
+restored unless there is nothing to restore: what it cannot tell apart may be a person's seal.
 
 ### Declarative starter folders (`starter.rs`)
 
