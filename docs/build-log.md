@@ -4843,9 +4843,12 @@ keeps up to 1,000 bytes of the message plus a truncation marker (0.2.4, `Kernel:
 message is shortened, kept or shown, `guard::clean` takes credentials out of the whole of it, by two rules that do
 not look at what the credential is like:
 
-- A value handed to the session goes, whatever its length, unless it is blank: the whole of a secret, each of its
-  lines, in JSON each text and number, and any of these as a program quotes it. (A post is refused, and the rest of a
-  trace is cut, only for values of eight bytes or more: a shorter one is found by chance in honest text.)
+- For a nonblank secret, ekip looks for the trimmed whole text. For plain text it also looks for each trimmed line.
+  For JSON it looks for each nonblank string value and number. It also checks the JSON-escaped spelling of these
+  forms. None of them has a least length. Of plain text each word goes too, between blanks and `=`, `:`, `@`, `,`, `;`
+  and quotes; a number goes as it was written and as it is read. The names of JSON's members are not looked for, and a
+  string that is itself JSON is not looked into. (A post is refused, and the rest of a trace is cut, only for values
+  of eight bytes or more: a shorter one is found by chance in honest text.)
 - What stands after a credential's name goes, from the sign (`:` or `=`) that follows the name on its line to the end
   of that line, with the indented lines below it. When the line does not plainly end the value (nothing but signs on
   it, an open quote or bracket, a sign that says more follows, the word `Basic` or `Bearer` alone), all the rest of the
@@ -4855,12 +4858,12 @@ not look at what the credential is like:
   another name with no sign, a sentence stays ("the token has expired"), which is a space and a word in small letters;
   anything else after it on the line goes too.
 
-Two things are let through by name: the scheme in `Authorization: Basic …`, when something follows it on the line, and
-the words ekip itself writes at the very beginning (`authenticate: the harness …`). By their looks go what begins as a
-known kind does and has twelve characters or more, the sign-in part of a link, and what is long and unbroken, a commit's id too; a path that begins with
-`/`, `~` or `.` loses only the part that is. All of these are looked for in the words as they came and taken out
-together, so that a value of one letter does not break the name that another credential is known by. The price is
-honest words: a line that names a token loses what follows the sign.
+The cleaner can keep Basic or Bearer after Authorization: or Proxy-Authorization: when more follows on that line. It
+also recognizes ekip’s opening words such as `authenticate: the harness …`. By their looks go what begins as a known
+kind does and has twelve characters or more, the sign-in part of a link, and some long unbroken strings, including
+commit IDs; a path that begins with `/`, `~` or `.` loses only the part that is. All of these are looked for in the
+words as they came and taken out together, so that a value of one letter does not break the name that another
+credential is known by. The price is honest words: a line that names a token loses what follows the sign.
 
 The end of its error output that is kept (2 KiB) starts at a whole line that belongs to no name in the 6 KiB before it.
 When there is none it is left out, and the message says so.

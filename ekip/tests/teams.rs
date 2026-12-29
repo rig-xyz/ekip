@@ -974,13 +974,18 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
         ("letter", "echo 'password=rosebud Bearer violet password=bAsIc retrying' >&2".to_string()),
         // a password that is a scheme's name, alone on its line, and the same as a header
         ("scheme", "echo 'password=bAsIc retrying\nAuthorization: Basic crimson\nthe reason\ntoken: \"BEARER mauve\"' >&2".to_string()),
+        // kept as JSON, and printed without its quotes and its names
+        ("root-text", "echo \"received $TINY\" | tr -d '\"' >&2".to_string()),
+        ("long-number", "echo \"received $TINY\" | tr -cd '0-9' >&2".to_string()),
         // the name of what is kept was in the part that was not, and no line starts after it
         ("one-line", format!("echo 'password: {}after-the-name' >&2", " ".repeat(2_048))),
     ];
     k.store.save_secret("tiny", b"tiny777").unwrap();
     k.store.save_secret("letter", b"a").unwrap();
+    k.store.save_secret("root-text", b"\"Q7z\"").unwrap();
+    k.store.save_secret("long-number", br#"{"id":12345678901234567890123}"#).unwrap();
     for (name, says) in &words {
-        let spec = Spec { secret_env: BTreeMap::from([("SAMPLE".to_string(), "sample".to_string()), ("TINY".to_string(), if *name == "letter" { "letter" } else { "tiny" }.to_string())]), ..Spec::command(vec!["/bin/sh".into(), "-c".into(), format!("{says}; exit 1")], BTreeMap::new()) };
+        let spec = Spec { secret_env: BTreeMap::from([("SAMPLE".to_string(), "sample".to_string()), ("TINY".to_string(), if ["letter", "root-text", "long-number"].contains(name) { *name } else { "tiny" }.to_string())]), ..Spec::command(vec!["/bin/sh".into(), "-c".into(), format!("{says}; exit 1")], BTreeMap::new()) };
         all.insert(name.to_string(), spec);
     }
     body::set_bodies(&k.store, &all).unwrap();
@@ -996,12 +1001,13 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
     let screen = std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
     for (place, said) in [("the traces", traces.join("\n")), ("the JSON", b.team("leaky").to_string()), ("the list", b.ok(&["teams"])), ("the screen", screen)] {
         // no piece of it either
-        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "rosebud", "violet", "bAsIc", "BEARER", "mauve", "crimson", "after-the-name"] {
+        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "rosebud", "violet", "bAsIc", "BEARER", "mauve", "crimson", "Q7z", "12345678901234567890123", "after-the-name"] {
             assert!(!said.contains(piece), "{place} says {piece}: {said}");
         }
     }
     let said = |role: &str| b.team("leaky")["roles"].as_array().unwrap().iter().find(|r| r["role"] == role).unwrap()["said"].as_str().unwrap().to_string();
     assert!(said("short").contains("it was given [a credential") && said("one-line").contains("one long line, left out"), "{} {}", said("short"), said("one-line"));
+    assert!(said("root-text").contains("received [a credential") && said("long-number").contains("[a credential"), "{} {}", said("root-text"), said("long-number"));
     assert!(said("scheme").contains("Authorization: Basic [taken out") && said("scheme").contains("the reason"), "{}", said("scheme"));
     assert!(said("dropped").contains("the reason") && said("its-own").contains("refused with Authorization: Bearer [taken out"), "{} {}", said("dropped"), said("its-own"));
 }

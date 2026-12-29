@@ -90,44 +90,95 @@ pub fn values_of(secret: &[u8]) -> Vec<String> {
 pub struct Handed {
     /// Long enough not to be found by chance: a post that holds one is refused.
     pub known: Vec<String>,
-    /// All of it, whatever its length: the whole, each line, and in JSON each text and number. Of
-    /// what has several words or signs in it, those of four letters or more too. Taken out of the
-    /// words of a session that failed, where taking out too much costs little.
+    /// All of it, in each form a program that got it may print, whatever the length (`forms`).
+    /// Taken out of the words of a session that failed, where taking out too much costs little.
     pub every: Vec<String>,
 }
 
 impl Handed {
     pub fn add(&mut self, secret: &[u8]) {
-        fn each(value: &Value, every: &mut Vec<String>) {
-            match value {
-                Value::String(text) => every.push(text.clone()),
-                Value::Number(n) => every.push(n.to_string()),
-                Value::Array(items) => items.iter().for_each(|item| each(item, every)),
-                Value::Object(members) => members.values().for_each(|member| each(member, every)),
-                _ => {}
-            }
-        }
-        let known = values_of(secret);
-        let mut every = known.clone();
-        self.known.extend(known);
-        let text = String::from_utf8_lossy(secret);
-        every.push(text.trim().to_string());
-        match serde_json::from_str::<Value>(&text) {
-            // the lines of such a file are brackets and names, and say nothing
-            Ok(value @ (Value::Object(_) | Value::Array(_))) => each(&value, &mut every),
-            _ => {
-                every.extend(text.lines().map(|line| line.trim().to_string()));
-                every.extend(text.split(|c: char| c.is_whitespace() || "=:@,;\"'`".contains(c)).filter(|word| word.len() >= PIECE_MIN).map(String::from));
-            }
-        }
-        // and as a program quotes it
-        let quoted: Vec<String> = every.iter().map(|v| Value::from(v.as_str()).to_string()).map(|v| v[1..v.len() - 1].to_string()).collect();
-        every.extend(quoted);
-        every.retain(|value| !value.trim().is_empty());
-        every.sort_unstable();
-        every.dedup();
-        self.every.extend(every);
+        self.known.extend(values_of(secret));
+        self.every.extend(forms(&String::from_utf8_lossy(secret)));
     }
+}
+
+/// What a program that was handed a secret may print of it: the whole; of plain text each line, and
+/// each word between blanks and the signs that part a name from a value; of JSON each text and
+/// number. And each of these once more as JSON writes it. The names of JSON's members are not
+/// values, and a text that is itself JSON is not looked into.
+fn forms(secret: &str) -> Vec<String> {
+    let secret = secret.trim_start_matches('\u{feff}').trim();
+    let mut all = vec![secret.to_string()];
+    // read without its numbers, since one that is out of range is JSON too
+    let json = serde_json::from_str::<serde::de::IgnoredAny>(secret).is_ok();
+    let nested = secret.starts_with(['{', '[']);
+    if json || nested {
+        json_forms(secret, &mut all);
+    }
+    // the lines of a JSON file are brackets and names, and say nothing
+    if !(json && nested) {
+        all.extend(secret.lines().map(String::from));
+        all.extend(secret.split(|c: char| c.is_whitespace() || "=:@,;\"'`".contains(c)).map(String::from));
+    }
+    let trimmed: Vec<String> = all.iter().map(|form| form.trim().to_string()).collect();
+    all.extend(trimmed);
+    all.sort_unstable();
+    all.dedup();
+    let written: Vec<String> = all.iter().flat_map(|form| as_json_writes(form)).collect();
+    all.extend(written);
+    all.retain(|form| !form.trim().is_empty());
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The texts and numbers of JSON, from its source: a parsed value has rounded a long number, and
+/// has lost the first of two members of one name.
+fn json_forms(source: &str, all: &mut Vec<String>) {
+    let bytes = source.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let from = at;
+        at += 1;
+        if bytes[from] == b'"' {
+            while at < bytes.len() && bytes[at] != b'"' {
+                at += if bytes[at] == b'\\' { 2 } else { 1 };
+            }
+            let end = at.min(bytes.len());
+            at = end + 1;
+            if source.get(at..).is_some_and(|rest| rest.trim_start().starts_with(':')) {
+                continue; // a member's name
+            }
+            all.push(source[from + 1..end].to_string());
+            if let Ok(text) = serde_json::from_str::<String>(source.get(from..at).unwrap_or_default()) {
+                // a key file kept in one text is printed line by line
+                all.extend(text.lines().map(String::from));
+                all.push(text);
+            }
+        } else if bytes[from] == b'-' || bytes[from].is_ascii_digit() {
+            while at < bytes.len() && (bytes[at].is_ascii_digit() || b"+-.eE".contains(&bytes[at])) {
+                at += 1;
+            }
+            // as written, and as programs write what they read
+            let number = &source[from..at];
+            all.push(number.to_string());
+            all.extend(serde_json::from_str::<serde_json::Number>(number).map(|n| n.to_string()));
+            if let Some(n) = number.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                all.extend([n.to_string(), format!("{n:?}"), format!("{n:e}"), format!("{n:e}").replace('e', "e+")]);
+            }
+        }
+    }
+}
+
+/// A text as JSON has it between the quotes: with no more escaped than must be, with all that is not
+/// ASCII, with every `/`, with both, and with the signs of HTML, as one program or another does.
+fn as_json_writes(text: &str) -> [String; 5] {
+    let quoted = Value::from(text).to_string();
+    let least = quoted[1..quoted.len() - 1].to_string();
+    let units = |c: char| c.encode_utf16(&mut [0; 2]).iter().map(|unit| format!("\\u{unit:04x}")).collect::<String>();
+    let escaped = |which: fn(char) -> bool| least.chars().map(|c| if which(c) { units(c) } else { c.to_string() }).collect::<String>();
+    let ascii = escaped(|c| !c.is_ascii());
+    [ascii.replace('/', "\\/"), ascii, least.replace('/', "\\/"), escaped(|c| "<>&".contains(c)), least]
 }
 
 /// Does any text in a value hold one of the values?
@@ -359,8 +410,7 @@ pub fn cut(text: &str, values: &[String]) -> String {
     out + &text[done..]
 }
 
-/// In an ordinary text a beginning of a value shorter than this is not looked for at a cut. And of
-/// a value of several words, a word shorter than this is not looked for by itself.
+/// In an ordinary text a beginning of a value shorter than this is not looked for at a cut.
 const PIECE_MIN: usize = 4;
 
 /// Every place where one of the values stands, also those that overlap. `clip_text` says with a mark
@@ -484,6 +534,62 @@ mod tests {
         // values that overlap, and one that is in the mark itself
         let every = ["abX", "Xyz123", "a", "credential"].map(String::from);
         assert_eq!(clean("-abXyz123- a", &every), format!("-{CUT}- {CUT}"));
+    }
+
+    /// Each form a stored secret is looked for in: what is kept, and what a program prints of it.
+    #[test]
+    fn a_secret_goes_in_every_form_a_program_may_print() {
+        for (kept, printed) in [
+            // plain text: the whole, a line, a word, of any length
+            (" Q7 \n", &["Q7"][..]),
+            ("Q", &["Q"]),
+            ("Q 7\r\n\r\n Z \n", &["Q 7", "Z", "Q"]),
+            ("machine h login ada password Q7", &["Q7"]),
+            (concat!("N=Q7\nURL=https:", "//ada:Z9@h/x"), &["Q7", "Z9", "N=Q7"]),
+            ("Q\"7\\Z", &["Q\"7\\Z", "Q\\\"7\\\\Z"]),
+            ("12345678901234567890123", &["12345678901234567890123"]),
+            // JSON: a text at the root, as it is, as it is kept and as others write it
+            ("\"Q7z\"", &["Q7z", "\"Q7z\""]),
+            ("\u{feff}\"Q7z\"", &["Q7z"]),
+            ("\"\\u0051/\\\"é<\"", &["Q/\"é<", "\\u0051/\\\"é<", "Q/\\\"é<", "Q/\\\"\\u00e9<", "Q\\/\\\"é<", "Q\\/\\\"\\u00e9<", "Q/\\\"é\\u003c"]),
+            ("\" Q7 \"", &["Q7", " Q7 "]),
+            ("[\"😀Q\"]", &["\\ud83d\\ude00Q", "😀Q"]),
+            // wherever it stands, in a member called anything, also the first of two of one name
+            ("{\"a\":[{\"b\":\"Q\"},[\"Z\"]],\"n\":null}", &["Q", "Z"]),
+            ("{\"a\":\"Q7\",\"a\":\"Z9\"}", &["Q7", "Z9"]),
+            ("{\"a\" : \"Q\\\\\", \"b\":\"Z\"}", &["Q\\", "Z"]),
+            ("{\"key\":\"QA\\nZB\\n\"}", &["QA\nZB", "QA", "ZB", "QA\\nZB\\n"]),
+            // a number as written, and as it is read
+            ("{\"id\":12345678901234567890123}", &["12345678901234567890123", "1.2345678901234568e22", "1.2345678901234568e+22"]),
+            ("[7]", &["7"]),
+            ("[-7.50e3, 1.0]", &["-7.50e3", "-7500", "1.0"]),
+            ("{\"n\":1e999,\"k\":\"Q7\"}", &["1e999", "Q7"]),
+            // one document after another, and one that is not quite JSON
+            ("{\"k\":\"Q7\"}\n{\"k\":\"Z9\"}", &["Q7", "Z9"]),
+            ("{\"k\":\"Q7\", // mine\n}", &["Q7"]),
+            ("{\"k\":\"Q7", &["Q7"]),
+        ] {
+            let mut handed = Handed::default();
+            handed.add(kept.as_bytes());
+            for one in printed {
+                assert_eq!(clean(&format!("<{one}>"), &handed.every), format!("<{CUT}>"), "{kept:?} printed as {one:?}: {:?}", handed.every);
+            }
+        }
+        // said plainly: a member's name is no value, and JSON in a text of JSON is one text
+        let mut handed = Handed::default();
+        handed.add(br#"{"name":"x9","in":"{\"k\":\"Q7\"}"}"#);
+        assert_eq!(clean("name Q7", &handed.every), "name Q7");
+        assert_eq!(clean("{\"k\":\"Q7\"}", &handed.every), CUT);
+        // whatever is kept, collecting comes to an end, and the whole of it goes
+        let signs = ["\"", "\\", "{", "}", "[", ":", ",", "-", "1", "e", ".", " ", "\n", "é", "Q"];
+        for n in 0..signs.len().pow(4) {
+            let kept: String = (0..4).map(|at| signs[n / signs.len().pow(at) % signs.len()]).collect();
+            let every = forms(&kept);
+            assert!(kept.trim().is_empty() || clean(&kept, &every).trim() == CUT, "{kept:?} {every:?}");
+        }
+        for broken in [&b"\xff\xfeQ"[..], b"\"\xff", b"\"\\ud800\"", b""] {
+            Handed::default().add(broken);
+        }
     }
 
     /// A value handed over that stands in a name, in a mark, in another value or across the end of one
