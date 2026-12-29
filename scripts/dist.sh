@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Build and package ekip for a release. The release workflow calls this and nothing else
-# builds a release, so what runs on a laptop is what runs there. See docs/releasing.md.
+# Build and package ekip for a release, on an Apple Silicon Mac. Nothing else builds a release:
+# the workflow that can be started by hand on GitHub calls this too. See docs/releasing.md.
 #
+#   scripts/dist.sh release <tag>     all of it, for a tag that is checked out here: the gate
+#                                     (scripts/gate.sh), the four archives, the sums, their
+#                                     guard and the install test. Leaves in dist/ what a
+#                                     GitHub release holds, and publishes nothing
 #   scripts/dist.sh build <target>    dist/ekip-<version>-<target>.tar.gz
 #   scripts/dist.sh sums              dist/SHA256SUMS, over every archive in dist/
 #   scripts/dist.sh check <tag>       the tag is "v" and the version in ekip/Cargo.toml, and
@@ -14,15 +18,18 @@
 #   aarch64-apple-darwin, x86_64-apple-darwin
 #       built by cargo on a Mac. An Apple Silicon Mac builds both.
 #   aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
-#       built inside rust:1-alpine by Docker, where a plain build is a static program.
-#       On a machine of the other architecture this runs under emulation and is slow.
+#       built by cargo-zigbuild (`brew install cargo-zigbuild`): zig compiles the C parts, and
+#       Rust's own linker and musl make the static program. Without it, inside rust:1-alpine by
+#       Docker, where a plain build is one too (slow under emulation, on a machine of the other
+#       architecture).
 #
 # An archive holds the two programs side by side (ekip looks for ekip-bridge beside itself),
 # README.md, CHANGELOG.md, LICENSE, third-party notices and connectors/gh_pr.py. The test
 # programs `scripted` and `fake-acp` are never built here.
 #
 # Each program built is run once with --version, and the build fails unless it prints the
-# version, the commit and a format. A program this machine cannot run fails the build too,
+# version, the commit and a format. On a Mac a Linux program is run by Docker when Docker is
+# up, and an Intel one by Rosetta. A program this machine cannot run fails the build too,
 # unless DIST_ALLOW_UNRUN=1 says that is accepted.
 #
 # The commit is HEAD, with "-dirty" when the tree has changes. EKIP_COMMIT overrides it.
@@ -82,6 +89,38 @@ unrun() {
   echo "dist: NOT RUN: this machine cannot run a $1 program" >&2
 }
 
+# Run cargo for one target. Rust embeds source paths in panic locations, so the builder's home
+# is kept out of the programs.
+cargo_build() { # <commit> <target> <cargo subcommand>
+  local sep=$'\037' flags
+  if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    flags="$CARGO_ENCODED_RUSTFLAGS"
+  else
+    flags="${RUSTFLAGS:-}"
+    flags="${flags// /$sep}"
+  fi
+  if command -v rustup > /dev/null; then rustup target add "$2" > /dev/null 2>&1 || true; fi
+  CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$sep}--remap-path-prefix=$HOME=/builder$sep--remap-path-prefix=$root=/ekip" EKIP_COMMIT="$1" cargo "$3" --release --locked --target "$2" --bin ekip --bin ekip-bridge
+}
+
+# The Linux programs without zig, for build() below: it sets out and rust_notice there.
+docker_build() {
+  out="$root/target/dist-$target/release"
+  mkdir -p "$root/target/dist-$target" "$root/target/dist-registry"
+  docker run --rm --platform "$platform" \
+    -v "$root":/src:ro \
+    -v "$root/target/dist-$target":/target \
+    -v "$root/target/dist-registry":/usr/local/cargo/registry \
+    -e CARGO_TARGET_DIR=/target -e EKIP_COMMIT="$c" \
+    -w /src "$image" \
+    sh -ec '
+      apk add --no-cache musl-dev gcc > /dev/null
+      ldd --version 2>&1 | grep -q "^Version 1[.]2[.]6$" || { echo "Review musl notices for the new runtime" >&2; exit 1; }
+      cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /target/COPYRIGHT-library.html
+      cargo build --release --locked --bin ekip --bin ekip-bridge'
+  rust_notice="$root/target/dist-$target/COPYRIGHT-library.html"
+}
+
 build() {
   local target="$1" v c out platform image rust_notice
   v="$(version)"
@@ -91,18 +130,8 @@ build() {
   case "$target" in
     aarch64-apple-darwin|x86_64-apple-darwin)
       [ "$(uname -s)" = Darwin ] || die "$target is built on a Mac"
-      if command -v rustup > /dev/null; then rustup target add "$target" > /dev/null 2>&1 || true; fi
       rust_notice="$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
-      [ -s "$rust_notice" ] || die "missing Rust library notices. Run rustup component add rust-docs"
-      # Rust embeds source paths in panic locations. Keep the builder's home out of both programs.
-      local sep=$'\037' flags
-      if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
-        flags="$CARGO_ENCODED_RUSTFLAGS"
-      else
-        flags="${RUSTFLAGS:-}"
-        flags="${flags// /$sep}"
-      fi
-      CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$sep}--remap-path-prefix=$HOME=/builder$sep--remap-path-prefix=$root=/ekip" EKIP_COMMIT="$c" cargo build --release --locked --target "$target" --bin ekip --bin ekip-bridge
+      cargo_build "$c" "$target" build
       out="$root/target/$target/release"
       local run=()
       case "$target:$(uname -m)" in
@@ -117,29 +146,30 @@ build() {
       fi
       ;;
     aarch64-unknown-linux-musl|x86_64-unknown-linux-musl)
-      command -v docker > /dev/null || die "$target is built by Docker, which is not here"
       case "$target" in aarch64-*) platform=linux/arm64 ;; *) platform=linux/amd64 ;; esac
-      image="${EKIP_BUILD_IMAGE:-rust:1-alpine}"
-      out="$root/target/dist-$target/release"
-      mkdir -p "$root/target/dist-$target" "$root/target/dist-registry"
-      docker run --rm --platform "$platform" \
-        -v "$root":/src:ro \
-        -v "$root/target/dist-$target":/target \
-        -v "$root/target/dist-registry":/usr/local/cargo/registry \
-        -e CARGO_TARGET_DIR=/target -e EKIP_COMMIT="$c" \
-        -w /src "$image" \
-        sh -ec '
-          apk add --no-cache musl-dev gcc > /dev/null
-          ldd --version 2>&1 | grep -q "^Version 1[.]2[.]6$" || { echo "Review musl notices for the new runtime" >&2; exit 1; }
-          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /target/COPYRIGHT-library.html
-          cargo build --release --locked --bin ekip --bin ekip-bridge'
-      rust_notice="$root/target/dist-$target/COPYRIGHT-library.html"
+      if command -v cargo-zigbuild > /dev/null; then
+        rust_notice="$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+        # Left to itself it also links with zig, whose C library is not musl's own.
+        export "CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER=rust-lld"
+        cargo_build "$c" "$target" zigbuild
+        out="$root/target/$target/release"
+        image=alpine:3
+      elif command -v docker > /dev/null; then
+        image="${EKIP_BUILD_IMAGE:-rust:1-alpine}"
+        docker_build
+      else
+        die "$target needs cargo-zigbuild (brew install cargo-zigbuild) or Docker, and neither is here"
+      fi
       for p in ekip ekip-bridge; do
-        said "$p" "$(docker run --rm --platform "$platform" -v "$out":/built:ro "$image" "/built/$p" --version)" "$v" "$c"
         if command -v file > /dev/null; then
           case "$(file "$out/$p")" in *static*) ;; *) die "$p for $target is not a static program: $(file "$out/$p")" ;; esac
         fi
       done
+      if docker info > /dev/null 2>&1; then
+        for p in ekip ekip-bridge; do said "$p" "$(docker run --rm --platform "$platform" -v "$out":/built:ro "$image" "/built/$p" --version)" "$v" "$c"; done
+      else
+        unrun "$target"
+      fi
       ;;
     *) die "unknown target \"$target\" (see the top of this file)" ;;
   esac
@@ -227,11 +257,41 @@ install_test() {
   echo "dist: install-test: passed"
 }
 
+# Everything a release needs, in one go. Each part is this script or the gate, run as a person
+# would run it by hand, so a part that failed can be run again alone.
+release() {
+  local tag="$1" target
+  check "$tag"
+  [ "$(git rev-parse -q --verify "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)" ] || die "$tag is not what is checked out here: git checkout $tag"
+  [ -z "$(git status --porcelain)" ] || die "the tree has changes: a release is built from the tag alone"
+  command -v cargo-zigbuild > /dev/null || command -v docker > /dev/null || die "the Linux targets need cargo-zigbuild: brew install cargo-zigbuild"
+  unset EKIP_COMMIT
+  python3 -I -B scripts/release_guard.py --ref "$tag"
+  scripts/gate.sh
+
+  rm -rf "${dist:?}"
+  mkdir -p target
+  rm -f target/dist-*.log
+  for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+    DIST_ALLOW_UNRUN=1 scripts/dist.sh build "$target" 2>&1 | tee "target/dist-$target.log"
+  done
+  scripts/dist.sh sums
+  python3 -I -B scripts/release_guard.py --dist dist
+  scripts/dist.sh install-test
+  cp scripts/install.sh dist/
+
+  echo
+  echo "dist: $tag is ready in $dist, and nothing was published:"
+  ls -l dist
+  grep -h 'NOT RUN' target/dist-*.log || echo "dist: every program was run once with --version"
+}
+
 case "${1:-}" in
+  release) [ $# -eq 2 ] || die "usage: scripts/dist.sh release <tag>"; release "$2" ;;
   install-test) install_test ;;
   build) [ $# -eq 2 ] || die "usage: scripts/dist.sh build <target>"; build "$2" ;;
   sums) sums ;;
   check) [ $# -eq 2 ] || die "usage: scripts/dist.sh check <tag>"; check "$2" ;;
   notes) [ $# -eq 2 ] || die "usage: scripts/dist.sh notes <version>"; notes "$2" ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
