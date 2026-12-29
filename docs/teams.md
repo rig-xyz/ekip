@@ -48,7 +48,7 @@ Agents run as you, with your files and sign-ins, and spend your tokens. All team
 
 | Team | Tokens | Time | The job |
 |---|---|---|---|
-| `reviewer` | 1.1 million | 3 minutes | Found the planted fault in a small change |
+| `reviewer` | 1.1 million | 4 minutes | Found the planted fault in a small change |
 | `debate` | 1.8 million | 4 minutes | One design question |
 | `content` | 2.6 million | 6 minutes | A post of 400 words |
 | `mesh` | 6.7 million | 12 minutes | A design that three agreed on |
