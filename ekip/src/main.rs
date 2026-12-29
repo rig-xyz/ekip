@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use kernel::agent::Give;
 use kernel::body::{self, Body, Profile, Spec};
 use kernel::event::is_hash;
-use kernel::lens::{Caps, Lens, Why};
+use kernel::lens::{Caps, Lens};
 use kernel::node::Options;
 use kernel::serve::{Serving, Start};
 use kernel::{prompt, Content, Cursor, Error, Filter, Item, Kernel, Origin, Result, Rule, Verdict, What, KERNEL_SPACE, NAME};
@@ -403,6 +403,9 @@ enum Command {
     Teams {
         #[arg(long)]
         json: bool,
+        /// Count tokens on this basis: the one given to `up` or `serve`, when one was.
+        #[arg(long, value_enum, default_value = "total")]
+        budget_basis: kernel::usage::Basis,
     },
     /// Create an agent: a key, a journal, grants no wider than yours, a seed. A running node wakes it.
     Spawn {
@@ -535,7 +538,7 @@ enum Command {
         #[arg(long = "read")]
         read: Vec<PathBuf>,
     },
-    /// Step 6c: the day's budget in tokens, as the harnesses report them: as 50000000/day, 50M or 500k. Past it, no new session opens but one a person causes, by a line of their own or `wake`. A guard against a blowup, not accounting. With no amount, the budget and what was used today.
+    /// Step 6c: the day's budget in tokens, as the harnesses report them: as 50000000/day, 50M or 500k. Past it, no new session opens but one a person causes, by a line of their own or `wake`. A guard against a blowup, not accounting. With no amount, the budget and what was used today: `used_today` is the sessions that are over, and `used_with_open_sessions` adds an estimate for those still open. The second is what the budget is held against.
     Budget {
         /// Read today's usage on this basis. For enforcement, supply the same option to up or serve.
         #[arg(long, value_enum, default_value = "total", conflicts_with = "amount")]
@@ -629,7 +632,7 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Zero-trust shared room & invite links: let teammates (`ekip join`) or ANY external agent (`join.txt` + remote MCP/REST) contribute into your gated `#patches` space
+    /// Zero-trust shared room & invite links: let teammates (`ekip join`) or ANY external agent (`join.txt` + remote MCP/REST) contribute into your `#patches` space, where checks run only if the host configured a gate
     Share {
         #[command(subcommand)]
         action: ShareCmd,
@@ -933,7 +936,7 @@ fn check_body(k: &Kernel, name: &str, spec: &Spec) -> Result<bool> {
             kernel::body::Habitat::workdir(&habitat).display()
         );
         let env = BTreeMap::new();
-        let held = kernel::acp::check(spec, &env, &habitat, &mut |line| println!("{name}: {}", prompt::for_terminal(&line)));
+        let held = kernel::acp::check(spec, &env, &habitat, &[], &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::clean_ours(&line, &[]))));
         return Ok(held);
     }
     if !kernel::seal::available() {
@@ -972,7 +975,7 @@ fn check_body(k: &Kernel, name: &str, spec: &Spec) -> Result<bool> {
     })?;
     // and what the harness says is shown as the node would keep it: with what it was handed
     // cut out, since a harness that fails to sign in may well print what it tried with
-    let held = kernel::acp::check(spec, &env, &habitat, &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::cut(&line, &handed))));
+    let held = kernel::acp::check(spec, &env, &habitat, &handed.every, &mut |line| println!("{name}: {}", prompt::for_terminal(&kernel::guard::clean_ours(&line, &handed.every))));
     for path in written.iter().chain(&spec.forget) {
         let _ = kernel::inside::remove(&folder, path);
     }
@@ -1699,6 +1702,22 @@ const TIDY_WATCH: &str = include_str!("../starter/tidy_watch.py");
 /// Step 6i: adaptive topology reference guide stored in `work` for leads and sub-leads.
 const TOPOLOGIES: &str = include_str!("../starter/topologies.md");
 
+/// 0.2.4: the step of each page that says what its first session does, and what it says instead in a
+/// swarm that was started for a team: there neither runs until it is spoken to.
+const FIRST_WAKES: [(&str, &str); 2] = [
+    (
+        "1. First wake: scan the project folder, greet the person in {main} with ready bodies and 2–3 tasks, subscribe to {main}, and end.",
+        "1. First wake: the person wrote to you in {main}. Do what they ask, with no greeting, subscribe to {main}, and end. This swarm was started for a team of agents, which has its own request and spaces: leave its work to it, and do not guess what it waits for.",
+    ),
+    (
+        "1. On your first wake (just created), do NOT post in {main} (let the orchestrator greet). Call inspect once, record a brief baseline in your journal (ready bodies, repo state), subscribe with no timer (a filter on mentions of you, in {main}), and end.",
+        "1. This swarm was started for a team, and your first wake is a person's mention of you: start at step 2 then. Before you end, always subscribe with no timer (a filter on mentions of you, in {main}).",
+    ),
+];
+/// A built-in page, as it is in a swarm that was started for a team or not.
+fn page(text: &str, team: bool) -> String {
+    FIRST_WAKES.iter().filter(|_| team).fold(text.to_string(), |text, (alone, with_team)| text.replace(alone, with_team))
+}
 /// Step 6d: the example module `up` hands the orchestrator, as a stored item in `work`.
 const REFEREE: &str = include_str!("../starter/referee.py");
 
@@ -1744,6 +1763,18 @@ fn pulls_here(project: &std::path::Path, open: bool) -> bool {
     }
     let out = std::process::Command::new("git").arg("-C").arg(project).args(["remote", "get-url", "origin"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
     out.is_ok_and(|o| o.status.success() && is_github_url(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// What the starter's page says of scripts: whether a Python is here, and whether this system can
+/// seal one, which is the only way a script agent runs.
+fn scripts_words(python: bool, seals: bool, referee: &str, scoreboard: &str) -> String {
+    match (python, seals) {
+        (true, true) => format!(
+            "You can also make tools for yourself. create_space makes a space you hold and may pass on. A script body is a small module with no model: spawn with \"script\" (the id of an event whose body is the script) and \"interpreter\": \"python\" in place of a body. It runs sealed, with no network but the kernel, for at most a minute at a time. It reads on standard input one JSON object with mcp.url, mcp.token and its digest, and calls the kernel by POSTing JSON-RPC (method tools/call) to mcp.url with the header Authorization: Bearer and the token. The event {referee} in {{work}} is a count referee, and {scoreboard} is a hill-climbing scoreboard. To replace a module, spawn the new one and undo the old."
+        ),
+        (true, false) => "You can also make a space you hold and may pass on, with create_space. You can watch a command here, but cannot spawn a sealed script agent. Do the scoring yourself.".to_string(),
+        (false, _) => "You can also make a space you hold and may pass on, with create_space. Script bodies are off on this node: no interpreter is declared.".to_string(),
+    }
 }
 
 /// Hill-climbing scoreboard script module stored in `work` alongside `referee.py`.
@@ -1920,6 +1951,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
             ModeArg::Hillclimb => HILLCLIMB.to_string(),
         },
     };
+    let text = page(&text, team);
     // the spaces' ids are known once they are made: the size is checked first, with ids as long
     // step 6d: what it may build for itself, which depends on an interpreter being here
     let python = python_here();
@@ -1928,12 +1960,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         let avail_interps: Vec<String> = python.as_ref().map(|_| vec!["python".to_string()]).unwrap_or_default();
         pack.check_bodies_and_interpreters(&avail_bodies, &avail_interps)?;
     }
-    let scripts = |referee: &str, scoreboard: &str| match &python {
-        Some(_) => format!(
-            "You can also make tools for yourself. create_space makes a space you hold and may pass on. A script body is a small module with no model: spawn with \"script\" (the id of an event whose body is the script) and \"interpreter\": \"python\" in place of a body. It runs sealed, with no network but the kernel, for at most a minute at a time. It reads on standard input one JSON object with mcp.url, mcp.token and its digest, and calls the kernel by POSTing JSON-RPC (method tools/call) to mcp.url with the header Authorization: Bearer and the token. The event {referee} in {{work}} is a count referee, and {scoreboard} is a hill-climbing scoreboard. To replace a module, spawn the new one and undo the old."
-        ),
-        None => "You can also make a space you hold and may pass on, with create_space. Script bodies are off on this node: no interpreter is declared.".to_string(),
-    };
+    let scripts = |referee: &str, scoreboard: &str| scripts_words(python.is_some(), kernel::seal::available(), referee, scoreboard);
     let pulls_on = pulls_here(&project, open);
     let make_fill = |main_id: &str, work_id: &str, config_id: &str, referee: &str, scoreboard: &str, topologies: &str, hillclimb: &str, pulls: &str, configure: &str| {
         let pulls = if pulls_on { PULLS_LINE.replace("{pulls_id}", pulls) } else { String::new() };
@@ -2063,6 +2090,16 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
     }
     gives.push(Give { what: What::Spawn, space: None, pass: true, bodies: Some(workers.clone()), scripts: true });
     let orchestrator = me.spawn_labelled(Some("orchestrator"), Some("orchestrator"), &seed, "orchestrator", &gives, None)?;
+    // 0.2.4: a swarm started for a team opens no session of ekip's own agents until they are
+    // spoken to: the person asked for the team, and pays for each
+    let speak_first = |name: &str| -> Result<()> {
+        let key = k.store.load_agent_key(name)?;
+        let named = Filter { spaces: vec![main.clone()], tags: vec![kernel::lens::mention(&key.id())], origin: Some(kernel::Origin::Person), ..Filter::default() };
+        k.session(key).wakes_on(&named).map(drop)
+    };
+    if team {
+        speak_first("orchestrator")?;
+    }
     // step 6d/6i: passable space creation so the orchestrator can promote sub-leads with sub-spaces
     let create_cap = starter_pack.as_ref().map_or(16, starter::LoadedStarter::orchestrator_create_spaces);
     if create_cap > 0 {
@@ -2071,7 +2108,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
     let run_tidy = starter_pack.as_ref().map_or(!no_tidy, |p| p.effective_tidy(no_tidy));
     // Step 6h: built-in tidy agent caretaker agent (quiet repeating health/repo loop; opt out with --no-tidy or manifest tidy:false).
     if run_tidy {
-        let g_seed = TIDY
+        let g_seed = page(TIDY, team)
             .replace("{access}", if open { ACCESS_OPEN } else { "read-only" })
             .replace("{project}", &project.display().to_string())
             .replace("{main}", prompt::FIRST_SPACE)
@@ -2089,6 +2126,9 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         }
         // The label stays "gardener": it is written in the log and older builds look for it. Only the display says "tidy".
         me.spawn_labelled(Some("gardener"), Some("gardener"), &g_seed, "orchestrator", &g_gives, None)?;
+        if team {
+            speak_first("gardener")?;
+        }
         // The health check itself is a script on a timer: no model turn while all is well. It
         // posts in the main space only when the set of problems changes. Without python it is off,
         // and tidy only answers the person.
@@ -2696,6 +2736,9 @@ fn run(cli: &Cli) -> Result<()> {
             return serve_talking(&folder, options_here(&folder, args)?, false);
         }
         let options = options(args)?;
+        if let Some(team) = &team {
+            team.check_new(python_here().is_some())?;
+        }
         // a new swarm: said once, before anything is made
         let open = options.profile == Profile::Open;
         if open {
@@ -2795,16 +2838,20 @@ fn run(cli: &Cli) -> Result<()> {
     if let Command::Harness { json, action } = &cli.command {
         return harness_cmd(&folder, action.as_ref(), *json);
     }
-    if matches!(cli.command, Command::Teams { json: false }) && kernel::store::find(&folder).is_none() {
+    if matches!(cli.command, Command::Teams { json: false, .. }) && kernel::store::find(&folder).is_none() {
         team::none();
         return Ok(());
     }
-    let k = Kernel::open(&folder)?;
+    let mut k = Kernel::open(&folder)?;
+    if let Command::Teams { budget_basis, .. } = &cli.command {
+        k.budget_basis = *budget_basis;
+    }
+    let k = k;
     match &cli.command {
         Command::Team { action: TeamAction::Add { .. } } => unreachable!("handled above"),
         Command::Team { action: TeamAction::Stop { team, who } } => team::stop(&k, who.as_deref(), team)?,
         Command::Team { action: TeamAction::Export { team, folder, who } } => team::export(&k, who.as_deref(), team, folder)?,
-        Command::Teams { json } => team::list(&k, *json)?,
+        Command::Teams { json, .. } => team::list(&k, *json)?,
         Command::Init { .. } | Command::Serve(_) | Command::Up { .. } | Command::Secret { .. } | Command::Login { .. } | Command::Harness { .. } => unreachable!("handled above"),
         Command::Pulse { .. } | Command::Map { .. } | Command::Topology { .. } | Command::Surface { .. } | Command::Share { .. } | Command::Join { .. } => unreachable!("handled above"),
         Command::Spawn { seed, body: runs, script, interpreter, name, label, grants, lens, sealed, no_writes, who } => {
@@ -3014,20 +3061,12 @@ fn run(cli: &Cli) -> Result<()> {
             };
             // as a sealed session of its body would start
             let tainted = body::bodies(&k.store)?.get(&agent.body).is_some_and(|spec| spec.starts_tainted().is_some());
-            let why: Vec<Why> = k
+            let fired: Vec<_> = k
                 .triggers(&agent, &key)?
                 .into_iter()
                 .filter(|t| t.fired(kernel::kernel::wall_clock(), &kernel::wake::Config::default()))
-                .map(|t| match t {
-                    kernel::wake::Trigger::Spawn => Why::Spawn,
-                    kernel::wake::Trigger::Event { id, .. } => Why::Event { id },
-                    kernel::wake::Trigger::Timer { sub, counted, .. } => Why::Timer { sub, count: counted },
-                    kernel::wake::Trigger::Count { sub, n } => Why::Count { sub, n },
-                    kernel::wake::Trigger::Refused { claim } => Why::Refused { claim },
-                    kernel::wake::Trigger::Admitted { claim } => Why::Admitted { claim },
-                    kernel::wake::Trigger::ChildFailed { agent, wake, how } => Why::ChildFailed { agent, wake, how },
-                })
                 .collect();
+            let why = k.whys(&fired)?;
             let digest = k.digest(&agent, &key, why, tainted, &Caps::default())?;
             if *json {
                 println!("{}", terminal_json(&serde_json::to_string(&digest)?));
@@ -3467,8 +3506,17 @@ fn run(cli: &Cli) -> Result<()> {
             println!("{}", terminal_json(&serde_json::to_string(&body::interpreters(&k.store)?[name])?));
         }
         Command::Budget { amount: None, budget_basis, .. } => {
-            let usage = k.usage_today(now_ms())?;
-            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": usage.charged(*budget_basis), "closed_usage": usage }).to_string()));
+            let used = kernel::node::UsedToday::read(&k, now_ms(), *budget_basis)?;
+            let closed = used.closed.charged(*budget_basis);
+            let all = used.all();
+            let node = k.store.served_basis();
+            if let Some(node) = node.filter(|node| node != budget_basis) {
+                eprintln!("{NAME}: these figures are in {} tokens, and the node that runs here holds the budget against {} tokens: `{NAME} budget --budget-basis {}` shows what it counts", budget_basis.label(), node.label(), node.label());
+            }
+            if node.is_none() && k.store.is_served() {
+                eprintln!("{NAME}: the node that runs here does not say what it counts the budget in, as one before 0.2.4 does not: these figures are in {} tokens, and it may count others", budget_basis.label());
+            }
+            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": closed, "closed_usage": used.closed, "used_by_finished_sessions": closed, "used_by_open_sessions": all.map(|_| used.open), "used_with_open_sessions": all, "open_sessions": used.open_sessions, "open_sessions_with_no_figure": used.open_silent, "open_sessions_not_added": used.open_other, "node_basis": node }).to_string()));
         }
         Command::Budget { amount: Some(amount), who, .. } => {
             let who = who.clone().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "me".to_string());
@@ -3700,7 +3748,7 @@ struct ShareStartArgs {
     /// Host space to mirror person-authored tasks from (required; created if absent, e.g. `--space ext-backlog`)
     #[arg(long)]
     space: String,
-    /// Host gated space to bridge guest patches into
+    /// Host space to bridge guest patches into. Checks run there only if the host configured a gate
     #[arg(long, default_value = "patches")]
     patches: String,
     /// Short title shown on the landing page and `join.txt`
@@ -4039,6 +4087,14 @@ mod private_here_tests {
         assert!(!cut);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, vec![PathBuf::from("app/.env")]);
+    }
+
+    #[test]
+    fn the_starter_offers_script_agents_only_where_they_can_run() {
+        let says = |python, seals| super::scripts_words(python, seals, "R", "S");
+        assert!(says(true, true).contains("spawn with \"script\""));
+        assert!(says(true, false).contains("You can watch a command here, but cannot spawn a sealed script agent. Do the scoring yourself."));
+        assert!(!says(true, false).contains("spawn with") && !says(false, false).contains("spawn with"));
     }
 
     #[test]

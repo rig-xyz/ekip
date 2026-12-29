@@ -10,6 +10,16 @@ environment knobs drive specific edge-case scenarios without modifying team fold
   - STANDIN_HILLCLIMB_MODE=two_goals  on 1st add runs Goal 1 (target 5); on 2nd add runs Goal 2 (target 10, 1 attempt=18)
   - STANDIN_FAIL_MODEL=<name>         exit non-zero when asked to run with this model
   - STANDIN_SLEEP_MS=<ms>             sleep before emitting (for mid-session stop checks)
+  - STANDIN_HOLD_FILE=<path>          while this file exists, hold the session open until killed or removed
+  - STANDIN_HOLD_ROLE=<role>          restrict STANDIN_HOLD_FILE to one role (e.g. "reviewer", "builder", or "*")
+  - STANDIN_ENTERED_FILE=<path>       append a line when a held session enters its hold loop
+  - --acp                             speak ACP (JSON-RPC 2.0) on stdin/stdout instead of CommandBody protocol
+  - STANDIN_ACP_ZERO_CLOSE=<mode>     in --acp mode, close with 0 turns, 0 tool_calls, 0 writes ("ended" or "capped")
+  - STANDIN_ACP_ZERO_ROLE=<role>      restrict STANDIN_ACP_ZERO_CLOSE to one role (default "*")
+  - STANDIN_ACP_TOKENS=<spec>         in --acp mode, report token usage: "<int>" or "role=N,role2=M,role3=silent"
+  - STANDIN_ACP_TOKENS_FILE=<path>    read STANDIN_ACP_TOKENS dynamically from a file (overrides env when present)
+  - STANDIN_ACP_REFUSE_PROMPT=<msg>   in --acp mode, return a JSON-RPC error with <msg> on session/prompt
+  - STANDIN_ACP_REFUSE_ROLE=<role>    restrict STANDIN_ACP_REFUSE_PROMPT to one role (default "*")
 """
 
 from __future__ import annotations
@@ -480,7 +490,7 @@ def run_quality_reviewer(mcp: dict[str, Any], seed: str) -> None:
     )
 
 
-def run_fanout_lead(mcp: dict[str, Any], seed: str) -> None:
+def run_fanout_lead(mcp: dict[str, Any], seed: str, first_wake: bool = False) -> None:
     desk = re.search(r"Your space is (\w+)", seed).group(1)
     main = re.search(r"\((\w{64})\)", seed).group(1)
     parts = find_events(mcp, desk, "part")
@@ -499,7 +509,8 @@ def run_fanout_lead(mcp: dict[str, Any], seed: str) -> None:
             },
         )
         return
-    if not parts and not synths:
+    readd = os.environ.get("STANDIN_FANOUT_READD") == "1"
+    if (not parts and not synths) or (readd and first_wake and not pending):
         mcp_call(
             mcp,
             "subscribe",
@@ -696,21 +707,62 @@ def run_content_editor(mcp: dict[str, Any], seed: str) -> None:
             reviewed.add(draft["id"])
 
 
-def main() -> int:
-    opening = json.load(sys.stdin)
-    fail_model = os.environ.get("STANDIN_FAIL_MODEL")
-    if fail_model and opening.get("model") == fail_model:
-        sys.stderr.write(f"unknown model: {fail_model}\n")
-        return 1
-    sleep_ms = int(os.environ.get("STANDIN_SLEEP_MS", "0") or "0")
-    if sleep_ms > 0:
-        time.sleep(sleep_ms / 1000.0)
-    mcp = opening["mcp"]
-    digest = opening.get("digest", {})
-    seed = (digest.get("seed") or {}).get("body", "")
-    why = digest.get("why") or []
-    first_wake = any(w.get("kind") == "spawn" for w in why if isinstance(w, dict))
+def _role_of_seed(seed: str) -> str:
+    if seed.startswith("You are the builder"):
+        return "builder"
+    if seed.startswith("You are the reviewer of a team of four"):
+        return "build-reviewer"
+    if seed.startswith("You are the reviewer"):
+        return "reviewer"
+    if seed.startswith("You are the coordinator of a team of four"):
+        return "coordinator"
+    if seed.startswith("You are the implementer of a team of four"):
+        return "implementer"
+    if seed.startswith("You are the verifier of a team of four"):
+        return "verifier"
+    if seed.startswith("You lead a fan-out"):
+        return "fanout-lead"
+    if seed.startswith("You lead a hill climb"):
+        return "hillclimb-lead"
+    if seed.startswith("You lead ongoing local functional QA"):
+        return "quality-lead"
+    if seed.startswith("You are the writer of a team of two"):
+        return "writer"
+    if seed.startswith("You are the editor of a team of two"):
+        return "editor"
+    if "in a debate of two on the project" in seed:
+        m = re.search(r"You are `(for|against)`", seed)
+        return f"debate-{m.group(1)}" if m else "debate"
+    if seed.startswith("{"):
+        try:
+            page = json.loads(seed)
+            if page.get("do") == "fanout_part":
+                return "fanout-part"
+            if page.get("do") == "attempt":
+                return "attempt"
+        except ValueError:
+            pass
+    if "orchestrator" in seed.lower() or "greet the person" in seed.lower() or "started for a team" in seed.lower():
+        return "orchestrator"
+    if "tidy" in seed.lower() or "baseline in your journal" in seed.lower() or "nothing wakes you before the first mention" in seed.lower():
+        return "gardener"
+    return ""
 
+
+def _maybe_hold(seed: str) -> None:
+    hold_file = os.environ.get("STANDIN_HOLD_FILE")
+    hold_role = os.environ.get("STANDIN_HOLD_ROLE", "*")
+    if hold_file and os.path.exists(hold_file) and (hold_role == "*" or _role_of_seed(seed) == hold_role):
+        entered_file = os.environ.get("STANDIN_ENTERED_FILE")
+        if entered_file:
+            with open(entered_file, "a", encoding="utf-8") as ef:
+                ef.write("entered\n")
+                ef.flush()
+        while os.path.exists(hold_file):
+            time.sleep(0.05)
+
+
+def _dispatch_role(mcp: dict[str, Any], digest: dict[str, Any], seed: str, first_wake: bool) -> None:
     if seed.startswith("You are the builder"):
         run_builder(mcp, digest, seed)
     elif seed.startswith("You are the reviewer of a team of four"):
@@ -730,7 +782,7 @@ def main() -> int:
     elif seed.startswith("You lead a hill climb"):
         run_hillclimb_lead(mcp, digest, seed, first_wake)
     elif seed.startswith("You lead a fan-out"):
-        run_fanout_lead(mcp, seed)
+        run_fanout_lead(mcp, seed, first_wake)
     elif "one of three specialists on the project" in seed:
         run_mesh_peer(mcp, digest, seed)
     elif "in a debate of two on the project" in seed:
@@ -755,7 +807,7 @@ def main() -> int:
                 {"space": page["space"], "body": f"part {page['piece']} complete", "tags": ["part"], "refs": []},
             )
     else:
-        me = opening.get("agent") or digest.get("agent", "")
+        me = digest.get("agent", "")
         journal = digest.get("journal", "")
         spaces = digest.get("spaces") or []
         board = next(
@@ -773,6 +825,202 @@ def main() -> int:
                     "tags": ["standin-wake"],
                 },
             )
+
+
+def _between(text: str, before: str, after: str) -> str:
+    idx = text.find(before)
+    if idx < 0:
+        return ""
+    rest = text[idx + len(before):]
+    end = rest.find(after)
+    return rest[:end] if end >= 0 else rest
+
+
+def _parse_acp_prompt(prompt: str) -> tuple[dict[str, Any], str, bool]:
+    agent = _between(prompt, "You are agent ", ".")
+    journal = _between(prompt, "Your journal is the space ", ".")
+    first_wake = "you were created" in _between(prompt, "Woken because: ", "\n")
+    spaces_block = _between(prompt, "## Spaces you hold grants on\n", "\n\n")
+    spaces: list[dict[str, Any]] = []
+    for line in spaces_block.splitlines():
+        m = re.match(r"^- (\w+)(?: \(([^)]+)\))?: (.+)$", line.strip())
+        if m:
+            how = m.group(3)
+            spaces.append({
+                "id": m.group(1),
+                "name": m.group(2) or "",
+                "read": "read" in how,
+                "write": "write" in how,
+            })
+    seed_block = _between(prompt, "## Your seed\n", "\n\n")
+    seed_lines = seed_block.splitlines()
+    # First line is the event header ("- <id> ..."); remaining lines are indented body lines.
+    seed = "\n".join(ln.lstrip() for ln in seed_lines[1:]).strip() if len(seed_lines) > 1 else ""
+    digest = {"agent": agent, "journal": journal, "spaces": spaces, "seed": {"body": seed}}
+    return digest, seed, first_wake
+
+
+def _acp_tokens_for_role(role: str) -> int | None:
+    spec = ""
+    tfile = os.environ.get("STANDIN_ACP_TOKENS_FILE")
+    if tfile and os.path.isfile(tfile):
+        spec = open(tfile, encoding="utf-8").read().strip()
+    if not spec:
+        spec = os.environ.get("STANDIN_ACP_TOKENS", "").strip()
+    if not spec:
+        return None
+    if "=" not in spec:
+        if spec == "silent":
+            return None
+        return int(spec)
+    mapping: dict[str, str] = {}
+    for item in spec.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            mapping[k.strip()] = v.strip()
+    val = mapping.get(role, mapping.get("*"))
+    if val is None or val == "silent":
+        return None
+    return int(val)
+
+
+def _acp_send(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def main_acp() -> int:
+    mcp: dict[str, Any] = {}
+    current_model = os.environ.get("STANDIN_ACP_MODEL", "sonnet")
+    avail_env = os.environ.get("STANDIN_ACP_MODELS", current_model)
+    avail = [m.strip() for m in avail_env.split(",") if m.strip()]
+    if current_model not in avail:
+        avail.insert(0, current_model)
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+        if rid is None:
+            # Notification (e.g. session/cancel)
+            continue
+        if method == "initialize":
+            _acp_send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": "standin-acp", "version": "0"},
+                    "agentCapabilities": {"mcpCapabilities": {"http": True}},
+                },
+            })
+        elif method == "session/new":
+            servers = params.get("mcpServers") or []
+            if servers:
+                srv = servers[0]
+                token = ""
+                for h in srv.get("headers") or []:
+                    if h.get("name") == "Authorization":
+                        val = str(h.get("value") or "")
+                        token = val[7:] if val.startswith("Bearer ") else val
+                mcp = {"url": srv.get("url", ""), "token": token}
+            _acp_send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "sessionId": "s1",
+                    "models": {
+                        "currentModelId": current_model,
+                        "availableModels": [{"modelId": m, "name": m} for m in avail],
+                    },
+                },
+            })
+        elif method == "session/set_model":
+            if params.get("modelId"):
+                current_model = str(params["modelId"])
+            _acp_send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif method == "session/prompt":
+            blocks = params.get("prompt") or []
+            prompt_text = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict))
+            digest, seed, first_wake = _parse_acp_prompt(prompt_text)
+            role = _role_of_seed(seed)
+
+            refuse_msg = os.environ.get("STANDIN_ACP_REFUSE_PROMPT")
+            refuse_role = os.environ.get("STANDIN_ACP_REFUSE_ROLE", "*")
+            if refuse_msg and (refuse_role == "*" or role == refuse_role):
+                _acp_send({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32603, "message": refuse_msg},
+                })
+                continue
+
+            _maybe_hold(seed)
+
+            sleep_ms = int(os.environ.get("STANDIN_SLEEP_MS", "0") or "0")
+            if sleep_ms > 0:
+                time.sleep(sleep_ms / 1000.0)
+
+            zero_close = os.environ.get("STANDIN_ACP_ZERO_CLOSE", "").strip().lower()
+            zero_role = os.environ.get("STANDIN_ACP_ZERO_ROLE", "*")
+            if zero_close in ("ended", "capped") and (zero_role == "*" or role == zero_role):
+                stop_reason = "end_turn" if zero_close == "ended" else "max_tokens"
+                _acp_send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": stop_reason}})
+                continue
+
+            _acp_send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "standin"}},
+                },
+            })
+            _dispatch_role(mcp, digest, seed, first_wake)
+            result: dict[str, Any] = {"stopReason": "end_turn"}
+            tok = _acp_tokens_for_role(role)
+            if tok is not None:
+                inp = tok // 2
+                out = tok - inp
+                result["usage"] = {
+                    "totalTokens": tok,
+                    "inputTokens": inp,
+                    "outputTokens": out,
+                    "cachedReadTokens": 0,
+                }
+            _acp_send({"jsonrpc": "2.0", "id": rid, "result": result})
+        else:
+            _acp_send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    return 0
+
+
+def main() -> int:
+    if "--acp" in sys.argv[1:]:
+        return main_acp()
+    opening = json.load(sys.stdin)
+    fail_model = os.environ.get("STANDIN_FAIL_MODEL")
+    if fail_model and opening.get("model") == fail_model:
+        sys.stderr.write(f"unknown model: {fail_model}\n")
+        return 1
+    mcp = opening["mcp"]
+    digest = opening.get("digest", {})
+    if not digest.get("agent") and opening.get("agent"):
+        digest["agent"] = opening["agent"]
+    seed = (digest.get("seed") or {}).get("body", "")
+    why = digest.get("why") or []
+    first_wake = any(w.get("kind") == "spawn" for w in why if isinstance(w, dict))
+
+    _maybe_hold(seed)
+
+    sleep_ms = int(os.environ.get("STANDIN_SLEEP_MS", "0") or "0")
+    if sleep_ms > 0:
+        time.sleep(sleep_ms / 1000.0)
+
+    _dispatch_role(mcp, digest, seed, first_wake)
     return 0
 
 

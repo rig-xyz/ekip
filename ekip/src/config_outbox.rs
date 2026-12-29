@@ -18,7 +18,7 @@ use kernel::body::{self, Spec};
 use kernel::registry;
 use kernel::{Kernel, What};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The outbox space name for live swarm configuration proposals.
@@ -50,8 +50,9 @@ pub enum ConfigOp {
         #[serde(default)]
         summary: Option<String>,
     },
-    /// Add a new named body from a built-in or installed ACP Registry harness, inheriting
-    /// `project` and extra `read` roots from existing swarm bodies (never widening paths).
+    /// Add a new named body from a built-in or installed ACP Registry harness. It reads what the
+    /// harness needs to run, and the swarm's own folder when the bodies there do; never a folder
+    /// a person gave another body.
     AddBody {
         body: String,
         harness: String,
@@ -238,7 +239,8 @@ pub fn build_harness_spec(harness: &str, model: Option<&str>, effort: Option<&st
 }
 
 /// Extract extra user-supplied `--read` roots from an existing body spec (excluding node/adapter
-/// internal runtime roots so switching harnesses preserves toolchain/vendor roots cleanly).
+/// internal runtime roots so switching harnesses preserves toolchain/vendor roots cleanly). For
+/// that same body alone: they were given to it, and no other body gets them.
 fn extra_read_roots(existing: &Spec) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in &existing.read {
@@ -251,6 +253,12 @@ fn extra_read_roots(existing: &Spec) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// A change of a request that is a record in the log.
+enum Spending {
+    Budget(u64),
+    Ceiling(kernel::meter::Ceiling),
 }
 
 /// Outbox adapter that applies approved `do:configure` actions live to the swarm.
@@ -268,13 +276,13 @@ impl ConfigApplier {
         k.store.state.join("config-backups")
     }
 
+    /// One step, on copies: nothing is written outside. What it asks of the log goes to `spending`.
     fn apply_one(
         k: &Kernel,
-        person: Option<&str>,
         bodies: &mut BTreeMap<String, Spec>,
         limits: &mut kernel::node::NodeLimits,
         added_bodies: &mut Vec<String>,
-        live: bool,
+        spending: &mut Vec<Spending>,
         op: &ConfigOp,
     ) -> std::result::Result<(), String> {
         match op {
@@ -330,6 +338,10 @@ impl ConfigApplier {
                 if !name_ok(name) {
                     return Err(format!("invalid body name \"{name}\""));
                 }
+                // the map as this request leaves it so far: a name it added itself is taken too
+                if bodies.contains_key(name) {
+                    return Err(format!("a body named \"{name}\" exists already, and adding one does not replace it: use set_body to change it, or add one by another name"));
+                }
                 if let Some(m) = model {
                     if !model_ok(m) {
                         return Err("invalid model name".into());
@@ -341,20 +353,16 @@ impl ConfigApplier {
                     }
                 }
                 let mut next = build_harness_spec(harness, model.as_deref(), effort.as_deref())?;
-                // Inherit project and extra read roots from an existing worker body (or orchestrator).
+                // The swarm's own folder is its project when an existing worker body (or the
+                // orchestrator) has it as its own. Nothing else is taken from another body: the
+                // request does not name the folders it was given, so its approval covers none.
                 let template = bodies
                     .iter()
                     .find(|(k, _)| k.as_str() != "orchestrator")
                     .or_else(|| bodies.get_key_value("orchestrator"))
                     .map(|(_, v)| v);
-                if let Some(tpl) = template {
-                    next.project = tpl.project.clone();
-                    for root in extra_read_roots(tpl) {
-                        if !next.read.contains(&root) {
-                            next.read.push(root);
-                        }
-                    }
-                }
+                let own = k.store.dir.parent().and_then(|folder| std::fs::canonicalize(folder).ok());
+                next.project = template.and_then(|tpl| tpl.project.clone()).filter(|project| Some(project) == own.as_ref());
                 if let Some(t) = turns {
                     next.caps.turns = Some(*t);
                 }
@@ -373,11 +381,7 @@ impl ConfigApplier {
                 if *tokens_per_day == 0 {
                     return Err("tokens_per_day must be greater than 0".into());
                 }
-                let who = person.ok_or_else(|| "no person key on this node to update budget".to_string())?;
-                let me = k.session_as(who).map_err(|e| e.to_string())?;
-                if live {
-                    me.set_budget(*tokens_per_day).map_err(|e| e.to_string())?;
-                }
+                spending.push(Spending::Budget(*tokens_per_day));
                 Ok(())
             }
             ConfigOp::SetCeiling { usd_per_day, .. } => {
@@ -386,11 +390,7 @@ impl ConfigApplier {
                 }
                 let millionths = (usd_per_day * 1_000_000.0).round() as u64;
                 let reserve = (millionths / 10).max(1);
-                let who = person.ok_or_else(|| "no person key on this node to update ceiling".to_string())?;
-                let me = k.session_as(who).map_err(|e| e.to_string())?;
-                if live {
-                    me.set_ceiling(&kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }).map_err(|e| e.to_string())?;
-                }
+                spending.push(Spending::Ceiling(kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }));
                 Ok(())
             }
             ConfigOp::SetLimits { max_agents, max_running, max_mentions, .. } => {
@@ -419,7 +419,7 @@ impl ConfigApplier {
                     return Err("batch config has no changes".into());
                 }
                 for c in changes {
-                    Self::apply_one(k, person, bodies, limits, added_bodies, live, c)?;
+                    Self::apply_one(k, bodies, limits, added_bodies, spending, c)?;
                 }
                 Ok(())
             }
@@ -488,6 +488,154 @@ impl Kept {
     }
 }
 
+/// What a request left in `bodies.json` and `limits.json`, in `config-backups/<act>.applied`, for
+/// each of the two it changed. What was there before is in `<act>` and `<act>.limits`. The file
+/// is there until the request is undone. An older build kept no such file.
+#[derive(Default, Serialize, Deserialize)]
+struct Applied {
+    bodies: Option<BTreeMap<String, Spec>>,
+    limits: Option<BTreeMap<String, serde_json::Value>>,
+    /// The place of the request among those applied here: a later one has a higher number.
+    /// 0 for one an older build applied, which is before all of them.
+    #[serde(default)]
+    seq: u64,
+    /// The bodies and limits the request asked for, by `body_entry` and `limit_entry`, those that
+    /// had the value it asked for already included.
+    #[serde(default)]
+    named: BTreeSet<String>,
+}
+
+const APPLIED: &str = "applied";
+
+/// `now` with one request taken back: each entry it changed, from `was` to `applied`, is as it
+/// was, and no other is touched. An entry that is neither was changed since, by a person or a
+/// later request: the error is its name.
+fn take_back<T: Clone + PartialEq>(now: &BTreeMap<String, T>, was: &BTreeMap<String, T>, applied: &BTreeMap<String, T>) -> std::result::Result<BTreeMap<String, T>, String> {
+    let mut out = now.clone();
+    for name in differ(was, applied).filter(|name| now.get(*name) != was.get(*name)) {
+        if now.get(name) != applied.get(name) {
+            return Err(name.clone());
+        }
+        match was.get(name) {
+            Some(entry) => out.insert(name.clone(), entry.clone()),
+            None => out.remove(name),
+        };
+    }
+    Ok(out)
+}
+
+/// Limits by name, those that are set.
+fn by_name(limits: &kernel::node::NodeLimits) -> std::result::Result<BTreeMap<String, serde_json::Value>, String> {
+    serde_json::to_value(limits).and_then(serde_json::from_value).map_err(|e| e.to_string())
+}
+
+/// Why a request of an older build is not undone when what it changed is not as it was before it.
+const NOT_KEPT: &str = "an older ekip applied this request and did not keep what it changed, so undoing it could take back a later change too";
+/// What a person can do after an undo that failed: the undo is in the log, and there is no second.
+const BY_HAND: &str = "Nothing of this request was undone, and it cannot be undone again: set a body as you want it with `ekip body`, or ask for the change you want";
+
+fn body_entry(name: &str) -> String {
+    format!("the body \"{name}\"")
+}
+
+fn limit_entry(name: &str) -> String {
+    format!("the limit {name}")
+}
+
+/// Every body and limit a request asks for.
+fn named(op: &ConfigOp, out: &mut BTreeSet<String>) {
+    match op {
+        ConfigOp::SetBody { body, .. } | ConfigOp::AddBody { body, .. } => {
+            out.insert(body_entry(body));
+        }
+        ConfigOp::SetLimits { max_agents, max_running, max_mentions, .. } => {
+            let asked = [("max_agents", max_agents), ("max_running", max_running), ("max_mentions", max_mentions)];
+            out.extend(asked.iter().filter(|(_, n)| n.is_some()).map(|(name, _)| limit_entry(name)));
+        }
+        ConfigOp::Batch { changes, .. } => changes.iter().for_each(|c| named(c, out)),
+        ConfigOp::SetBudget { .. } | ConfigOp::SetCeiling { .. } => {}
+    }
+}
+
+/// The names whose value is not the same in the two maps.
+fn differ<'a, T: PartialEq>(was: &'a BTreeMap<String, T>, applied: &'a BTreeMap<String, T>) -> impl Iterator<Item = &'a String> {
+    was.keys().chain(applied.keys()).filter(|name| was.get(*name) != applied.get(*name))
+}
+
+impl Applied {
+    fn load(bdir: &Path, act: &str) -> std::result::Result<Applied, String> {
+        Ok(backup(&bdir.join(format!("{act}.{APPLIED}")))?.unwrap_or_default())
+    }
+
+    /// Those of every other request applied here and not undone.
+    fn others(bdir: &Path, act: &str) -> std::result::Result<Vec<Applied>, String> {
+        let mut out = Vec::new();
+        if !bdir.is_dir() {
+            return Ok(out);
+        }
+        for entry in std::fs::read_dir(bdir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let file = entry.file_name().to_string_lossy().to_string();
+            if file.strip_suffix(&format!(".{APPLIED}")).is_some_and(|other| other != act) {
+                out.extend(backup::<Applied>(&entry.path())?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Requests that ask for the same body or limit are undone newest first. The values alone do
+    /// not tell: after 5, 40 and 5 again, undoing the older request finds nothing to do, and
+    /// undoing the newer one then brings back the 40 that was undone.
+    fn is_newest(&self, bdir: &Path, act: &str) -> std::result::Result<(), String> {
+        let bodies = backup::<BTreeMap<String, Spec>>(&bdir.join(act))?;
+        let limits = backup::<kernel::node::NodeLimits>(&bdir.join(format!("{act}.limits")))?;
+        // an older build did not keep which: any of them
+        let any_body = bodies.is_some() && self.bodies.is_none();
+        let any_limit = limits.is_some() && self.limits.is_none();
+        let mut changed = BTreeSet::new();
+        if let (Some(was), Some(applied)) = (&bodies, &self.bodies) {
+            changed.extend(differ(was, applied).map(|name| body_entry(name)));
+        }
+        if let (Some(was), Some(applied)) = (&limits, &self.limits) {
+            changed.extend(differ(&by_name(was)?, applied).map(|name| limit_entry(name)));
+        }
+        let taken = |entry: &String| changed.contains(entry) || (any_body && entry.starts_with("the body ")) || (any_limit && entry.starts_with("the limit "));
+        for later in Self::others(bdir, act)?.iter().filter(|other| other.seq > self.seq) {
+            if let Some(entry) = later.named.iter().find(|entry| taken(entry)) {
+                return Err(format!("a later request that is not undone asked for {entry} too, and such requests are undone newest first. {BY_HAND}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn changed_since(entry: &str) -> String {
+    format!("{entry} was changed after this request, and undoing it would take that back too. {BY_HAND}")
+}
+
+/// The bodies `now` with the request `act` taken back. None when it changed none.
+fn bodies_without(bdir: &Path, act: &str, now: BTreeMap<String, Spec>, applied: &Applied) -> std::result::Result<Option<BTreeMap<String, Spec>>, String> {
+    let Some(was) = backup::<BTreeMap<String, Spec>>(&bdir.join(act))? else { return Ok(None) };
+    match &applied.bodies {
+        Some(applied) => take_back(&now, &was, applied).map(Some).map_err(|name| changed_since(&body_entry(&name))),
+        None if now == was => Ok(Some(now)),
+        None => Err(format!("{NOT_KEPT}. {BY_HAND}")),
+    }
+}
+
+/// The same for the limits.
+fn limits_without(bdir: &Path, act: &str, now: &kernel::node::NodeLimits, applied: &Applied) -> std::result::Result<Option<kernel::node::NodeLimits>, String> {
+    let Some(was) = backup::<kernel::node::NodeLimits>(&bdir.join(format!("{act}.limits")))? else { return Ok(None) };
+    match &applied.limits {
+        Some(applied) => {
+            let back = take_back(&by_name(now)?, &by_name(&was)?, applied).map_err(|name| changed_since(&limit_entry(&name)))?;
+            serde_json::to_value(back).and_then(serde_json::from_value).map(Some).map_err(|e| e.to_string())
+        }
+        None if *now == was => Ok(Some(was)),
+        None => Err(format!("{NOT_KEPT}. {BY_HAND}")),
+    }
+}
+
 /// What a backup file holds. None when there is no such file.
 fn backup<T: serde::de::DeserializeOwned>(path: &Path) -> std::result::Result<Option<T>, String> {
     if !path.is_file() {
@@ -510,9 +658,22 @@ impl Outside for ConfigApplier {
         }
         let op: ConfigOp = serde_json::from_slice(body).map_err(|e| format!("invalid configure JSON: {e}"))?;
         let k = Kernel::open(&self.dir).map_err(|e| e.to_string())?;
-        let before = body::bodies(&k.store).map_err(|e| e.to_string())?;
+        // An action whose "done" was lost in a crash is run again. It starts from what was there
+        // before its own first run, so a body it added is not in its own way, and undo still
+        // goes back past both.
+        let bdir = Self::backup_dir(&k);
+        let earlier = Applied::load(&bdir, act)?;
+        let mut asked = BTreeSet::new();
+        named(&op, &mut asked);
+        let seq = match earlier.seq {
+            0 => Applied::others(&bdir, act)?.iter().map(|other| other.seq).max().unwrap_or(0) + 1,
+            seq => seq,
+        };
+        let now = body::bodies(&k.store).map_err(|e| e.to_string())?;
+        let before = bodies_without(&bdir, act, now.clone(), &earlier).ok().flatten().unwrap_or(now);
         let mut after = before.clone();
-        let before_limits = kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?;
+        let now = kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?;
+        let before_limits = limits_without(&bdir, act, &now, &earlier).ok().flatten().unwrap_or(now);
         let mut after_limits = before_limits.clone();
         let mut added_bodies = Vec::new();
         let before_budget = k.budget().map_err(|e| e.to_string())?;
@@ -520,27 +681,44 @@ impl Outside for ConfigApplier {
         let budget_was = k.budget_record().map_err(|e| e.to_string())?;
         let ceiling_was = k.ceiling_record().map_err(|e| e.to_string())?;
 
-        // A batch applies whole or not at all: check every step first, on copies, writing
-        // nothing outside; only a batch that passes every check is applied for real.
-        let mut trial = before.clone();
-        Self::apply_one(&k, self.person.as_deref(), &mut trial, &mut before_limits.clone(), &mut Vec::new(), false, &op)?;
+        // A batch applies whole or not at all: every step is worked out first, on copies, writing
+        // nothing outside; only one that passes every check is applied for real.
+        let mut spending = Vec::new();
+        Self::apply_one(&k, &mut after, &mut after_limits, &mut added_bodies, &mut spending, &op)?;
         // nor leave a body running open that did not before, judged as on a node started open:
         // so nothing it writes runs open on a later start of the node with `--open`
-        if let Some(why) = body::opens_a_body(&before, &trial, body::Profile::Open) {
+        if let Some(why) = body::opens_a_body(&before, &after, body::Profile::Open) {
             return Err(why);
         }
-        Self::apply_one(&k, self.person.as_deref(), &mut after, &mut after_limits, &mut added_bodies, true, &op)?;
+        // The log's own checks (what a record holds, who may write it) are made by writing, so the
+        // records are one call, and come before any file: one refused leaves none of them.
+        if !spending.is_empty() {
+            let who = self.person.as_deref().ok_or("no person key on this node to change the budget or the ceiling")?;
+            let me = k.session_as(who).map_err(|e| e.to_string())?;
+            k.batch(|| {
+                spending.iter().try_for_each(|change| match change {
+                    Spending::Budget(per_day) => me.set_budget(*per_day).map(drop),
+                    Spending::Ceiling(ceiling) => me.set_ceiling(ceiling).map(drop),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        }
 
         // Save backups before mutating bodies.json / limits.json so `undo` can revert cleanly.
-        let bdir = Self::backup_dir(&k);
-        if after != before {
+        // What it asked for is kept even when nothing changed: it stands after an earlier request.
+        let limits = if after_limits != before_limits { Some(by_name(&after_limits)?) } else { None };
+        let applied = Applied { bodies: (after != before).then(|| after.clone()), limits, seq, named: asked };
+        if !applied.named.is_empty() {
             std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+            let json = serde_json::to_vec(&applied).map_err(|e| e.to_string())?;
+            kernel::inside::write(&bdir, &format!("{act}.{APPLIED}"), &json).map_err(|e| e.to_string())?;
+        }
+        if after != before {
             let backup_json = serde_json::to_vec_pretty(&before).map_err(|e| e.to_string())?;
             kernel::inside::write(&bdir, act, &backup_json).map_err(|e| e.to_string())?;
             body::set_bodies(&k.store, &after).map_err(|e| e.to_string())?;
         }
         if after_limits != before_limits {
-            std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
             let backup_json = serde_json::to_vec_pretty(&before_limits).map_err(|e| e.to_string())?;
             kernel::inside::write(&bdir, &format!("{act}.limits"), &backup_json).map_err(|e| e.to_string())?;
             kernel::node::set_limits(&k.store, &after_limits).map_err(|e| e.to_string())?;
@@ -584,8 +762,11 @@ impl Outside for ConfigApplier {
         let lim_name = format!("{act}.limits");
         // As a batch is applied, so it is undone, whole or not at all: read and check all of it
         // first, and write nothing until every step is known to pass.
-        let bodies: Option<BTreeMap<String, Spec>> = backup(&bdir.join(act))?;
-        let limits: Option<kernel::node::NodeLimits> = backup(&bdir.join(&lim_name))?;
+        let applied_name = format!("{act}.{APPLIED}");
+        let applied = Applied::load(&bdir, act)?;
+        applied.is_newest(&bdir, act)?;
+        let bodies = bodies_without(&bdir, act, body::bodies(&k.store).map_err(|e| e.to_string())?, &applied)?;
+        let limits = limits_without(&bdir, act, &kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?, &applied)?;
         let budget_now = k.budget_record().map_err(|e| e.to_string())?;
         let ceiling_now = k.ceiling_record().map_err(|e| e.to_string())?;
         let budget = Kept::load(&bdir.join(format!("{act}.{BUDGET}")))?;
@@ -625,6 +806,7 @@ impl Outside for ConfigApplier {
             kernel::node::set_limits(&k.store, &prev).map_err(|e| e.to_string())?;
             let _ = kernel::inside::remove(&bdir, &lim_name);
         }
+        let _ = kernel::inside::remove(&bdir, &applied_name);
         if let Some(kept) = budget {
             let restored = match (&me, old_budget) {
                 (Some(me), Some(prev)) => Some(me.set_budget(prev).map_err(|e| e.to_string())?.id),

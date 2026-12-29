@@ -173,6 +173,38 @@ fn the_command_a_person_is_shown_gives_exactly_what_was_asked() {
     }
 }
 
+/// Five requests at once wait in the order they were asked, and each command shown takes its own
+/// request off the list and leaves the others.
+#[test]
+fn five_requests_at_once_wait_in_order_and_are_given_one_by_one() {
+    let w = world("waiting-five");
+    let (lead, helper) = lead_and_helper(&w);
+    w.ada().give_with(&lead.key, &Give { scripts: true, ..Give::new(What::Spawn, None, true) }).unwrap();
+    let spaces = w.ada().grant_spaces_passable(&lead.key, None, true).unwrap().id;
+    let session = w.as_agent("lead");
+    session.taint();
+    let some = Give { bodies: Some(strings(&["stand-in", "other"])), scripts: true, ..Give::new(What::Spawn, None, true) };
+    let capped = serde_json::to_string(&Op::Grant { to: helper.key.clone(), what: What::Space, space: None, pass: false, bodies: None, scripts: None, spaces: Some(3) }).unwrap();
+    let mut asked = vec![
+        session.grant(&helper.key, What::Read, Some(&w.board), true).unwrap().id,
+        session.give_with(&helper.key, &some).unwrap().id,
+        session.give_with(&helper.key, &Give::new(What::Spawn, None, false)).unwrap().id,
+        session.give_with(&helper.key, &Give::new(What::Space, None, true)).unwrap().id,
+        // no call lets an agent name a cap, and the record can say one
+        forge(&w.node.k, &w.node.k.store.load_agent_key("lead").unwrap(), KERNEL_SPACE, Some(&spaces), &capped, &[], None, None).id,
+    ];
+    let waiting = || w.node.k.waiting_grants().unwrap();
+    while !asked.is_empty() {
+        assert_eq!(waiting().into_iter().map(|g| g.id).collect::<Vec<_>>(), asked);
+        // from the middle, so that the order of what is left is not the order it is given in
+        let at = asked.len() / 2;
+        person_types(&w, &waiting()[at].command().unwrap());
+        asked.remove(at);
+    }
+    assert!(waiting().is_empty());
+    same_after_a_rebuild(&w);
+}
+
 /// The record of the grant of `what` that `to` holds from a person.
 fn grant_to(w: &World, to: &str, what: What) -> String {
     let given = lines(&w.node.k, &w.ada().id()).into_iter().map(|l| serde_json::from_str::<kernel::Line>(&l).unwrap().event);

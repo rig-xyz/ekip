@@ -20,7 +20,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use kernel::agent::{How, MentionReach, Sat, Sub};
 use kernel::body;
 use kernel::holds::{Say, State as HoldState};
-use kernel::node::{read_live, LiveSession};
+use kernel::node::LiveSession;
 use kernel::usage::{Basis, DailyUsage};
 use kernel::{prompt, Filter, Kernel, Origin, Result, NAME};
 use ratatui::backend::CrosstermBackend;
@@ -2054,11 +2054,8 @@ fn tally_tokens(sessions: &[Sat], basis: Basis) -> HashMap<String, AgentTokens> 
 // A node can close a wake and start its successor before replacing live.json.
 // Read the file first, then take the open wakes and the closed charges together.
 fn session_usage(k: &Kernel, now: u64) -> Result<(Vec<Sat>, Vec<LiveSession>, DailyUsage)> {
-    let mut live = read_live(&k.store.state);
-    let (sessions, usage) = k.batch(|| Ok((k.sessions()?, k.usage_today(now)?)))?;
-    let open: HashSet<_> = sessions.iter().filter(|s| s.how.is_none()).map(|s| (&s.agent, &s.wake)).collect();
-    live.retain(|row| open.contains(&(&row.agent, &row.wake)));
-    Ok((sessions, live, usage))
+    let used = kernel::node::UsedToday::read(k, now, k.budget_basis)?;
+    Ok((used.sessions, used.live, used.closed))
 }
 
 /// Pulse's view of the sessions: open ones and those closed inside its horizon, each with what
@@ -4209,6 +4206,8 @@ impl NodeNote {
                 said: format!("failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why (its harness's sign-in, its model's name), then wake it"),
                 quoted: None,
             },
+            Note::CutOff { agent, name, waits } => NodeNote { alert: *waits, notify: *waits, agent: Some(agent.clone()), said: kernel::node::cut_off_words(name, *waits), quoted: None },
+            Note::HeldForBudget { name, about } => NodeNote { alert: true, notify: false, agent: None, said: kernel::prompt::for_terminal(&about.says(name)), quoted: about.words().and_then(quoted) },
             Note::Ceiling { .. } | Note::Budget { .. } | Note::Scripts { .. } => plain(true, true),
             Note::Worktree { agent, what } => NodeNote { alert: what.contains("could not"), notify: false, agent: None, said: format!("{agent} {what}"), quoted: None },
             Note::Opened { .. } | Note::Unarmed { .. } | Note::Moved(_) | Note::Judged { admitted: true, .. } => plain(false, false),
@@ -4962,6 +4961,7 @@ mod tests {
         let make_live = |key8: &str| LiveSession {
             progress: Default::default(),
             budget_estimate: None,
+            budget_basis: Default::default(),
             agent: key8.repeat(8),
             key: key8.repeat(8),
             label: Some(long_label.into()),
@@ -5568,6 +5568,7 @@ mod tests {
         let live = LiveSession {
             progress: Default::default(),
             budget_estimate: Some(112_905),
+            budget_basis: Default::default(),
             wake: wake.clone(),
             agent: worker.id,
             key: worker.key,
@@ -5838,6 +5839,9 @@ mod tests {
         use kernel::node::Note;
         let id = "a".repeat(64);
         assert!(NodeNote::of(&Note::Budget { used: 100, per_day: 100 }).notify);
+        let held = NodeNote::of(&Note::HeldForBudget { name: "build.lead".into(), about: kernel::node::About::Post { by: "build.verifier".into(), space: "build.desk".into(), words: "pass".into(), more: 2 } });
+        assert!(held.alert && held.said.ends_with("a post by build.verifier in build.desk, and 2 more"), "{held:?}");
+        assert_eq!(held.quoted.as_deref(), Some("pass"), "a post's words are quoted, never the node's");
         assert!(NodeNote::of(&Note::Ceiling { spent: 10, per_day: 10 }).notify);
         assert!(NodeNote::of(&Note::Scripts { opened: 5, per_day: 5 }).notify);
         assert!(NodeNote::of(&Note::Stuck { agent: id.clone(), gate: id.clone(), refused: 3 }).notify);
@@ -5984,6 +5988,7 @@ mod tests {
         let live_rows = vec![LiveSession {
             progress: Default::default(),
             budget_estimate: Some(12_345),
+            budget_basis: Default::default(),
             wake: w4,
             agent: live_agent.id.clone(),
             key: live_agent.key.clone(),

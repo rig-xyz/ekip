@@ -276,6 +276,11 @@ impl External {
             .env("EKIP_SWARM", &self.swarm_dir)
             .env("EKIP_OUTBOX", &self.outbox)
             .env("EKIP_ADAPTER_KEY", &self.adapter_key);
+        // a connector that runs git means the folder it was told, not the one of a git hook that
+        // ekip may have been started from
+        for name in crate::worktree::ANOTHER_REPOSITORY {
+            cmd.env_remove(name);
+        }
         if let Some(bin) = &self.ekip_bin {
             cmd.env("EKIP_BIN", bin);
         }

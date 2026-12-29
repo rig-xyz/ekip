@@ -4,6 +4,9 @@
 //! remote: neither. Stand-in harnesses and a stand-in `gh` that is never run.
 #![cfg(target_os = "macos")]
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,7 +30,7 @@ impl Bench {
         Bench { dir, state, base }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ekip"));
+        let mut command = plain::command(env!("CARGO_BIN_EXE_ekip"));
         command.args(args).current_dir(&self.dir).env("EKIP_STATE", &self.state).env_remove("EKIP_TOOLS").env_remove("EKIP_LOGIN_URL");
         command
     }
@@ -89,7 +92,7 @@ impl Bench {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
+    let out = plain::command("git").arg("-C").arg(dir).args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -224,7 +227,7 @@ fn waiting_arms_no_timer_and_the_health_check_is_a_script() {
     assert!(!seed.contains("1800000") && !seed.contains("repeat: true"), "{seed}");
     let map: Value = serde_json::from_str(&b.ok(&["map"])).unwrap();
     let has_watch = map["agents"].as_array().unwrap().iter().any(|a| a["label"] == "tidy-watch");
-    let python = std::process::Command::new("python3").arg("-V").output().is_ok();
+    let python = plain::command("python3").arg("-V").output().is_ok();
     assert_eq!(has_watch, python, "{map}");
 }
 

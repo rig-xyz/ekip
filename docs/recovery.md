@@ -4,7 +4,7 @@ A scheduler can use a dedicated worker pool to move an unused assignment after a
 
 ## Steer a running swarm
 
-Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. These examples apply to the build containing this feature.
+Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. A name works for a space that a person made. For a space an agent created, use its ID in agent tools and /recovery. The plain recovery sentence cannot select it by name: use `ekip recovery --in <name>` with `--set`, `--clear` or neither. These examples apply to the build containing this feature.
 
 In the cockpit, enter one command at a time in `#main`. Each edit preserves your other overrides. The edit writes a signed event directly. A subscribed coordinator can then wake to act on it.
 
@@ -31,7 +31,7 @@ The kernel checks pauses, attempts and the minimum wait in the assignment transa
 
 ### Plain language instructions
 
-In the cockpit or interactive terminal, type one instruction in `#main`. The default coordination space is `work`. Use the names of configured bodies from `/config`.
+In the cockpit or interactive terminal, type one instruction in `#main`. The default coordination space is `work`. Use the names of configured bodies, which `ekip body` lists, and `/config` in the cockpit. The plain interactive terminal has no slash commands: `/config` typed there is sent as a chat message.
 
 ```text
 For recovery, prefer Codex over Claude and use two workers
@@ -62,7 +62,7 @@ Use the same signing identity for the coordinator's defaults and its assignments
 {"repeat":true,"filter":{"in":["work"],"tags":["ekip-recovery-v1"],"origin":"person"}}
 ```
 
-2. The coordinator chooses defaults and can replace them via `emit` as conditions change. An empty recovery object clears its layer. Writing the same current settings twice returns the same event id. The preference list must fit a single 128-byte tag including its name and JSON encoding.
+2. The coordinator chooses defaults and can replace them via `emit` as conditions change. An empty recovery object clears its layer. Writing the same current settings twice returns the same event id. The preference list must fit a single 128-byte tag, `recovery:prefer=` included, which leaves 112 bytes for the list as JSON.
 
 ```json
 {"space":"work","recovery":{"prefer":["codex","claude"],"max_attempts":3,"cooldown_ms":10000,"target_parallelism":2}}
@@ -101,15 +101,17 @@ Read `inspect` with `{"scope":"agents"}`. Each agent has a nullable `last_signal
 
 The proxy recognizes structured refusals in [Anthropic messages](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons), [OpenAI responses](https://developers.openai.com/api/docs/guides/structured-outputs) and [Gemini safety fields](https://ai.google.dev/api/generate-content). [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) can report the refusal directly. These paths cover only signals actually received. An open harness can hide the upstream response. Neither an English sentence nor a timeout establishes the cause. The signal contains no response text.
 
-The existing close record points to a trace blob. Its optional `observed.outcome` object records the reason, source and retry deadline. Older traces still read with their existing close status. There is no new event type, format bump or schema migration. The sender's key, signed log, wake digest and referenced trace must be retained for handoff. A copied dashboard snapshot is insufficient.
+The existing close record points to a trace blob. Its optional `observed.outcome` object records the reason, source and retry deadline of what a provider answered. What the harness itself reported is under `reported`: `stop` is `refusal` for a refusal, and `signed_out` is true for a missing sign-in. `last_signal` reads both. Older traces still read with their existing close status. There is no new event type, format bump or schema migration. The sender's key, signed log, wake digest and referenced trace must be retained for handoff. A copied dashboard snapshot is insufficient.
 
 `no_work` requires a failed close with explicit zero turns, zero tool calls and no events written by the worker during the wake. It cannot certify the absence of arbitrary external effects. Restrict this path to replayable work. A partially completed task needs reconciliation and independent verification.
 
-An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. After 13 unused failures in a row the agent waits for a person as after a refusal: `needs_review` is true in `inspect` and Pulse, `ekip schedules` shows `needs_review` as its attention, and the cockpit says so. Put the cause right, then wake it with `ekip wake <agent> --as <you>`. The count is read from the log, so a restart keeps it (the wait between tries starts over), and a session that does something ends it. A failure to start the harness at all writes no close, so it is not counted.
+An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. After 13 unused failures in a row the agent waits for a person as after a refusal: `needs_review` is true in `inspect` and Pulse, and the cockpit says so. `ekip schedules` shows it too, for an agent with a repeating subscription, the only kind it lists. Put the cause right, then wake it with `ekip wake <agent> --in <space> --as <you>`. The space is one the agent reads and you can write; `--in` may be left out when there is only one. The count is read from the log, so a restart keeps it (the wait between tries starts over), and a session that does something ends it. A failure to start the harness at all writes no close, so it is not counted.
+
+What happens after the node itself stops is [below](#after-a-stop-of-the-node).
 
 Why 13: the waits double from one second and stop at five minutes, so twelve retries span about 24 minutes. A short outage passes within that, and a wrong model name does not reopen the agent for ever.
 
-A rate limit that gives its own retry time is not counted, and is retried without end. That is on purpose: the provider asked for a wait, and the node waits and asks again. To stop such an agent, stop its schedule or undo it. The proxy interprets Retry-After seconds relative to close time, in Unix milliseconds. Other header forms, such as a date, conservatively prevent a handoff. The node holds an agent on a provider's word for an hour at most, then tries again. The ordinary local backoff may extend a wait. Observe both `held` and `retry_at_ms`.
+A rate limit that gives its own retry time is not counted, and is retried without end. That is on purpose: the provider asked for a wait, and the node waits and asks again. Stopping a schedule removes that source of wakes. If an interruption is still pending, undo the agent to stop its automatic retries. The proxy interprets Retry-After seconds relative to close time, in Unix milliseconds. Other header forms, such as a date, conservatively prevent a handoff. The node holds an agent on a provider's word for an hour at most, then tries again. The ordinary local backoff may extend a wait. Observe both `held` and `retry_at_ms`.
 
 ## Register dedicated workers
 
@@ -151,3 +153,17 @@ The node checks the head for the calling scheduler, space and task in the same t
 A successful response is `{"id":"<assignment event id>"}`. Repeating the identical current request returns the same id. Query the scheduler's events in that space with both `ekip-assignment-v1` and `task-job_1` and set `undone` to true. Page to the end. Stop for review if the latest row has an `undone` marker or the history is incomplete. The latest event carries `worker-<key>` and `attempt-<n>`. A transfer also carries `after-<prior id>` and `failure-<wake id>`. Reconcile a lost acknowledgement against that history. Never retry a rejected assignment as a plain emit.
 
 This is single-node coordination between cooperative workers. The scheduler owns provider allowlists, cooldown policy, remaining task budget and acceptance of results. An assignment never grants access or copies a conversation. A transfer changes who should act on the same checkpoint. It cannot move an arbitrary running process or guarantee exactly-once external side effects.
+
+## After a stop of the node
+
+A session that was open when the node stopped or crashed is closed as `lost`. When the node is back, its agent is woken again, with nobody typing anything. This is a fresh attempt, not the old process going on.
+
+- **What it is shown.** The digest is built again from where the cut-off session's began, within today's permissions and size limits, so it can differ from the first. An agent on a harness is told that it was cut off, given the ids of up to 20 of its latest events per interruption listed (the kernel's own records are left out), and told to check those, its branch and anything it sent elsewhere before it repeats anything. If the old digest is gone from the store, why that session was opened is not said.
+- **Scripts and plain commands** run again without the warning. They can repeat what they did outside ekip, and must tolerate a replay.
+- **What settles it.** Any session that ends, is capped, is refused by its model, or fails after doing something. A failed attempt with zero reported turns, zero reported tool calls, no writes and no refusal leaves the work pending. Ordinary retries stop after 13 such failures. A rate limit with a retry time does not count and can retry indefinitely.
+- **The limit.** After 3 cut-off sessions in a row the agent waits for a person, with `needs_review` as above: each may have spent a whole session's tokens, and one may be what takes the node down.
+- **From when.** From the first time 0.2.4 runs on this state folder, which it marks there (`resumes-from`). It is not the version that lost the session that counts. An older loss does not trigger a retry. On that first start, ekip lists it if it is the latest session of a live agent with a local key. Going back to 0.2.3 leaves the mark in place, so what is lost there can be woken, and spend tokens, on the return to 0.2.4.
+- **At the moment of the stop.** A session the node finds finished as it begins to stop is closed as it ended. One that finishes while it is being cancelled can still be closed as lost, and be woken once more.
+- **Budget and limits.** The wake waits for the day's budget and the usual rest, also when a person had caused the session. An agent that armed nothing and waits to be woken again holds no place under the limit on active agents: others can be spawned meanwhile, and the count can pass the limit by as many as are waiting. How many run at once is still held.
+
+What the screen says as the node starts is what is due, before the budget is looked at: it does not say that a session opened.

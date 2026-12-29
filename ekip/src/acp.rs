@@ -35,8 +35,6 @@ pub const GRACE: Duration = Duration::from_secs(5);
 /// How much of a trace is kept, in bytes of JSON, and how much of any one text in it.
 pub const TRACE_MAX: usize = 512 * 1024;
 pub const TEXT_MAX: usize = 4096;
-/// How much of the harness's standard error is kept, from the end.
-const STDERR_KEPT: usize = 2048;
 /// The longest line read from a harness. A longer one is passed over to its end: a harness
 /// decides how much it prints, and the node does not keep it all to find out it was no message.
 pub const LINE_MAX: usize = 4 * 1024 * 1024;
@@ -394,7 +392,7 @@ struct Shared {
     /// The node says the session's time is over: its turn is asked to end, as at a cap of its own.
     time_over: AtomicBool,
     ended: Mutex<Option<Ended>>,
-    stderr: Mutex<Vec<u8>>,
+    stderr: Mutex<crate::body::Tail>,
     started: Instant,
     /// When the harness last sent anything: an update, a request, an answer. A session that
     /// says nothing for long is stalled.
@@ -892,7 +890,7 @@ fn start(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat) -
     let mut child = command.spawn().map_err(|e| Error::Bad(format!("the harness could not be started: {e}")))?;
     let (Some(stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else { return crate::bad("the harness has no pipes") };
     let wire = Wire { stdin: Mutex::new(Some(stdin)), next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) };
-    let shared = Arc::new(Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::new(Vec::new()), started: Instant::now(), active: Mutex::new(Instant::now()), spec: spec.clone() });
+    let shared = Arc::new(Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::default(), started: Instant::now(), active: Mutex::new(Instant::now()), spec: spec.clone() });
 
     let reading = shared.clone();
     std::thread::Builder::new().name("acp-read".into()).spawn(move || read(&reading, stdout))?;
@@ -903,10 +901,7 @@ fn start(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat) -
             if n == 0 {
                 break;
             }
-            let mut kept = lock(&kept.stderr);
-            kept.extend_from_slice(&chunk[..n]);
-            let over = kept.len().saturating_sub(STDERR_KEPT);
-            kept.drain(..over);
+            lock(&kept.stderr).add(&chunk[..n]);
         }
     })?;
     Ok((shared, Arc::new(Mutex::new(child))))
@@ -944,7 +939,7 @@ impl Body for AcpBody {
             }
             kill(&mut lock(&theirs));
             if !ok && !capped {
-                let said = String::from_utf8_lossy(&lock(&driving.stderr)).trim().to_string();
+                let said = lock(&driving.stderr).text();
                 if !said.is_empty() {
                     detail = format!("{detail}: {said}");
                 }
@@ -959,12 +954,12 @@ impl Body for AcpBody {
 /// it is what its entry says: for a person, before agents run on it. Each thing found is
 /// said as it is found. With no credential the harness is still started, opened and asked
 /// which tools it has, and the check says where it stopped. Returns whether everything that
-/// could be checked held.
+/// could be checked held. `every`: what it was handed, taken out of its words.
 ///
 /// Claude Code says which tools it has when a turn starts, so the check sends one short
 /// prompt and stops the turn as soon as it has the list: with a credential kept, the model
 /// may answer a word before it is stopped. A harness that does not say is not asked.
-pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) -> bool {
+pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat, every: &[String], say: &mut dyn FnMut(String)) -> bool {
     let (shared, child) = match start(spec, extra, habitat) {
         Ok(started) => started,
         Err(e) => {
@@ -972,10 +967,10 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
             return false;
         }
     };
-    let held = open_as_asked(&shared, habitat, say).is_some_and(|(session, held)| examine(&shared, session, held, say));
+    let held = open_as_asked(&shared, habitat, every, say).is_some_and(|(session, held)| examine(&shared, session, held, every, say));
     lock(&shared.wire.stdin).take();
     kill(&mut lock(&child));
-    let said = String::from_utf8_lossy(&lock(&shared.stderr)).trim().to_string();
+    let said = crate::guard::clean(&lock(&shared.stderr).text(), every);
     if !held && !said.is_empty() {
         say(format!("the harness's last words: {}", clip_text(&said, 600)));
     }
@@ -986,25 +981,26 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
 /// it offers, and its model nothing: no prompt is sent.
 pub fn takes_its_model(spec: &Spec, habitat: &dyn Habitat) -> bool {
     let Ok((shared, child)) = start(spec, &BTreeMap::new(), habitat) else { return false };
-    let opened = open_as_asked(&shared, habitat, &mut |_| ());
+    let opened = open_as_asked(&shared, habitat, &[], &mut |_| ());
     lock(&shared.wire.stdin).take();
     kill(&mut lock(&child));
     opened.is_some_and(|(_, held)| held)
 }
 
 /// As far as a session that is open: the session, and whether it is on the model asked for.
-fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) -> Option<(Value, bool)> {
+fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, every: &[String], say: &mut dyn FnMut(String)) -> Option<(Value, bool)> {
+    let theirs = |said: &str| crate::guard::clean(said, every);
     let spec = &shared.spec;
     let start = Duration::from_millis(spec.caps.start_ms.unwrap_or(START_MS));
     let init = json!({ "protocolVersion": 1, "clientInfo": { "name": NAME, "version": env!("CARGO_PKG_VERSION") }, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } });
     let hello = match shared.request("initialize", init, start) {
         Ok(hello) => hello,
         Err(why) => {
-            say(format!("FAILED at initialize: {why}"));
+            say(format!("FAILED at initialize: {}", theirs(&why.to_string())));
             return None;
         }
     };
-    say(format!("started in its habitat and answered: {} {}", hello["agentInfo"]["name"].as_str().unwrap_or("a harness with no name"), hello["agentInfo"]["version"].as_str().unwrap_or("")));
+    say(format!("started in its habitat and answered: {} {}", theirs(hello["agentInfo"]["name"].as_str().unwrap_or("a harness with no name")), theirs(hello["agentInfo"]["version"].as_str().unwrap_or(""))));
     if hello["agentCapabilities"]["mcpCapabilities"]["http"] != true {
         match &spec.bridge {
             Some(bridge) => say(format!("it takes no MCP server over HTTP: its sessions reach the kernel through {}", bridge.display())),
@@ -1018,7 +1014,7 @@ fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(Str
         match shared.request("authenticate", json!({ "methodId": method }), start) {
             Ok(_) => say(format!("it takes the sign-in its entry is for: {method}")),
             Err(why) => {
-                say(format!("FAILED at authenticate ({method}): {why}"));
+                say(format!("FAILED at authenticate ({method}): {}", theirs(&why.to_string())));
                 return None;
             }
         }
@@ -1030,7 +1026,7 @@ fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(Str
     let opened = match shared.request("session/new", new, start) {
         Ok(opened) => opened,
         Err(why) => {
-            say(format!("FAILED at session/new: {why}"));
+            say(format!("FAILED at session/new: {}", theirs(&why.to_string())));
             return None;
         }
     };
@@ -1042,13 +1038,13 @@ fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(Str
         match set_model(shared, &session, &opened, wanted, start) {
             Ok(true) => model = Some(wanted.clone()),
             Ok(false) => {}
-            Err(why) => say(format!("choosing the model: {why}")),
+            Err(why) => say(format!("choosing the model: {}", theirs(&why.to_string()))),
         }
         match &model {
             Some(runs) if runs == wanted => say(format!("a session opens, on the model its entry names: {wanted}")),
             Some(runs) => {
                 held = false;
-                say(format!("FAILED: a session opens on \"{runs}\", and its entry names \"{wanted}\""));
+                say(format!("FAILED: a session opens on \"{}\", and its entry names \"{wanted}\"", theirs(runs)));
             }
             None => {
                 held = false;
@@ -1056,19 +1052,20 @@ fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(Str
             }
         }
     } else {
-        say(format!("a session opens, on {}", model.as_deref().unwrap_or("a model it does not name")));
+        say(format!("a session opens, on {}", theirs(model.as_deref().unwrap_or("a model it does not name"))));
     }
     if let Some(effort) = &resolved_effort {
         match set_effort(shared, &session, &opened, effort, start) {
             Ok(true) => say(format!("effort set via configOptions: {effort}")),
             Ok(false) => {}
-            Err(why) => say(format!("choosing the effort: {why}")),
+            Err(why) => say(format!("choosing the effort: {}", theirs(&why.to_string()))),
         }
     }
     Some((session, held))
 }
 
-fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(String)) -> bool {
+fn examine(shared: &Shared, session: Value, mut held: bool, every: &[String], say: &mut dyn FnMut(String)) -> bool {
+    let theirs = |said: &str| crate::guard::clean(said, every);
     let spec = &shared.spec;
     let start = Duration::from_millis(spec.caps.start_ms.unwrap_or(START_MS));
     // Step 6b: one short prompt, and the model must answer it: a session that opens on a
@@ -1104,7 +1101,7 @@ fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(
         } else {
             held = false;
             say(match (answer.is_some(), text.trim()) {
-                (_, said) if !said.is_empty() => format!("FAILED: the model did not answer as asked, which is how a harness says its credential was refused. It said: {}", clip_text(said, 300)),
+                (_, said) if !said.is_empty() => format!("FAILED: the model did not answer as asked, which is how a harness says its credential was refused. It said: {}", clip_text(&theirs(said), 300)),
                 (true, _) => "FAILED: the turn ended with no answer from the model".to_string(),
                 (false, _) => "FAILED: the model did not answer in time".to_string(),
             });
@@ -1120,15 +1117,15 @@ fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(
             Some(Ok(_)) => "the turn ended and it had not said".to_string(),
             None => "it did not say in time".to_string(),
         };
-        say(format!("STOPPED before it said which tools it has: {why}"));
+        say(format!("STOPPED before it said which tools it has: {}", theirs(&why.to_string())));
         return false;
     };
     let has: Vec<String> = announced["tools"].as_array().map(|all| all.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     let missing: Vec<&String> = spec.tools.iter().filter(|tool| !has.contains(tool)).collect();
-    say(format!("it says it has these tools: {}", has.join(", ")));
+    say(format!("it says it has these tools: {}", has.iter().map(|tool| theirs(tool)).collect::<Vec<_>>().join(", ")));
     if !seen.outside.is_empty() {
         held = false;
-        say(format!("FAILED: its entry does not allow {}", seen.outside.join(", ")));
+        say(format!("FAILED: its entry does not allow {}", seen.outside.iter().map(|tool| theirs(tool)).collect::<Vec<_>>().join(", ")));
     }
     if !missing.is_empty() {
         say(format!("note: its entry allows tools it does not have: {}", missing.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", ")));
@@ -1659,7 +1656,7 @@ mod tests {
             .spawn()
             .unwrap();
         let wire = Wire { stdin: Mutex::new(child.stdin.take()), next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) };
-        let shared = Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::new(Vec::new()), started: Instant::now(), active: Mutex::new(Instant::now()), spec };
+        let shared = Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::default(), started: Instant::now(), active: Mutex::new(Instant::now()), spec };
         (shared, child)
     }
 

@@ -10,7 +10,9 @@ use crate::starter::{self, AgentSpec, ApplyReport, LoadedStarter, Manifest, Orch
 use crate::{prompt, NAME, WORK_SPACE};
 use kernel::agent::{label_ok, Agent, Sat, LABEL_RULE};
 use kernel::body;
-use kernel::wake::Trigger;
+use kernel::node::UsedToday;
+use kernel::usage::{Basis, DailyUsage};
+use kernel::wake::{Config, Trigger};
 use kernel::{Body, Cursor, Error, Filter, Found, Item, Kernel, Op, Origin, Result, Rule, Session, What, KERNEL_SPACE};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -122,6 +124,13 @@ impl Team {
         Ok(Team { name: name.to_string(), loaded, words: words.join(" "), with, kept, any: Vec::new() })
     }
 
+    /// Before a swarm is made for the team: has this machine what its scripts run on?
+    pub fn check_new(&self, python: bool) -> Result<()> {
+        self.loaded
+            .check_watch_interpreters(|name| python && name == "python")
+            .map_err(|why| bad(format!("{why}. Nothing was made. In this new folder, first `{NAME} up --make`, then that command, then add the team again")))
+    }
+
     /// Add the team to the swarm in `folder`, its node running or not: all of it in one write.
     pub fn add(mut self, folder: &Path, who: Option<&str>) -> Result<()> {
         let k = Kernel::open(folder)?;
@@ -138,7 +147,10 @@ impl Team {
         let (mut fell_back, mut added) = (Vec::new(), false);
         let before = Log::read(&k, &me)?;
         if !before.roles(&self.name).iter().any(|(_, a)| before.live.contains(&a.id)) {
-            // before the write: a harness is asked whether it takes the model a role names
+            // before the write, and before a harness is opened: a script of the team needs its interpreter
+            let declared = body::interpreters(&k.store)?;
+            self.loaded.check_watch_interpreters(|name| declared.contains_key(name))?;
+            // and a harness is asked whether it takes the model a role names
             fell_back = self.choose_bodies(&k, &project)?;
         }
         let done = starter::whole(&k, &mut report, |report| {
@@ -200,7 +212,7 @@ impl Team {
         for f in &fell_back {
             println!("{}", prompt::for_terminal(&f.says(&self.name)));
         }
-        print(&[one(&k, &me, &Log::read(&k, &me)?, &self.name)?]);
+        print(&[one(&k, &me, &Log::read(&k, &me)?, &self.name, &used_today(&k)?)?], &person);
         if !fell_back.is_empty() {
             println!("`{NAME} harness` says what a harness still needs. Once it is ready, stop the team and add it again");
         }
@@ -473,13 +485,17 @@ impl Log {
     }
     /// The roles, everything they started, and everything that started, that still runs.
     fn running(&self, team: &str) -> Vec<&Agent> {
-        let mut mine: HashSet<&str> = self.roles(team).iter().map(|(_, a)| a.key.as_str()).collect();
+        let roles = self.roles(team).iter().map(|(_, a)| a.key.as_str()).collect();
+        self.started_by(roles).into_iter().filter(|a| self.live.contains(&a.id)).collect()
+    }
+    /// The agents with these keys and every one that came of them, finished or not.
+    fn started_by<'a>(&'a self, mut keys: HashSet<&'a str>) -> Vec<&'a Agent> {
         for a in &self.ever {
-            if mine.contains(a.by.as_str()) {
-                mine.insert(&a.key);
+            if keys.contains(a.by.as_str()) {
+                keys.insert(&a.key);
             }
         }
-        self.ever.iter().filter(|a| mine.contains(a.key.as_str()) && self.live.contains(&a.id)).collect()
+        self.ever.iter().filter(|a| keys.contains(a.key.as_str())).collect()
     }
 }
 
@@ -558,27 +574,96 @@ fn asked_of<'a>(fallbacks: &'a [Found], key: &str) -> Option<&'a str> {
     notice.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))
 }
 
+/// What the sessions of some agents used, and how many of them are open and so not in it. An
+/// addition makes its agents afresh, so for a team this is what it used since it was last added.
+/// A script runs no model and has nothing to count, as in the day's budget.
+fn spend(sessions: &[Sat], agents: &[&Agent]) -> (DailyUsage, u64) {
+    let mine: HashSet<&str> = agents.iter().filter(|a| a.script.is_none()).map(|a| a.id.as_str()).collect();
+    let (mut tokens, mut open) = (DailyUsage::default(), 0);
+    for sat in sessions.iter().filter(|s| mine.contains(s.agent.as_str())) {
+        match sat.how {
+            Some(_) => tokens.add(&sat.usage),
+            None => open += 1,
+        }
+    }
+    (tokens, open)
+}
+
+/// The same in words, on the basis of `ekip budget` but without what that adds for a session that
+/// reported nothing: those are counted apart. Empty when no session was opened.
+fn spend_words(tokens: &DailyUsage, open: u64, basis: Basis) -> String {
+    let silent = tokens.unreported_sessions;
+    if tokens.sessions + open == 0 {
+        return String::new();
+    }
+    let mut said = match tokens.sessions - silent {
+        0 => "no tokens reported yet".to_string(),
+        _ => format!("{} tokens{}", short(tokens.charged(basis) - tokens.allowance), if tokens.estimated_context > 0 { " including estimated context" } else { "" }),
+    };
+    let plural = |n: u64| if n == 1 { "session" } else { "sessions" };
+    match (open, silent) {
+        (0, 0) => {}
+        (_, 0) => said.push_str(&format!(" ({open} {} still open)", plural(open))),
+        (0, _) => said.push_str(&format!(" ({silent} {} reported nothing)", plural(silent))),
+        _ => said.push_str(&format!(" ({open} {} still open, {silent} reported nothing)", plural(open))),
+    }
+    said
+}
+
+/// The day so far, read once for a whole list, in what the node that runs here counts the budget in,
+/// or, when none runs, in what was asked for. With it, the figure the budget is held against: none when
+/// that node does not say what it counts in, or an open session's figure cannot be added.
+fn used_today(k: &Kernel) -> Result<(UsedToday, Option<u64>)> {
+    let basis = k.store.served_basis();
+    let day = UsedToday::read(k, kernel::kernel::wall_clock(), basis.unwrap_or(k.budget_basis))?;
+    let used = day.all().filter(|_| basis.is_some() || !k.store.is_served());
+    Ok((day, used))
+}
+
 /// One team, as `ekip teams --json` prints it.
-fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
+fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str, (day, used): &(UsedToday, Option<u64>)) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
     let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
     let fallbacks = fallbacks(me)?;
-    let last: HashMap<String, Sat> = k.sessions()?.into_iter().map(|sat| (sat.agent.clone(), sat)).collect();
+    let (sessions, now) = (&day.sessions, kernel::kernel::wall_clock());
+    let budget = k.budget()?;
+    let spent = budget.zip(*used).filter(|(per_day, used)| used >= per_day);
+    // as the node decides it: a reason to wake that has come, and none of them from a person. None:
+    // it would be held if the budget is spent, and whether it is cannot be told
+    let held = |a: &Agent| -> Result<Option<bool>> {
+        if budget.is_none() || (used.is_some() && spent.is_none()) || a.script.is_some() || k.needs_review(sessions, &a.id, &a.key)? {
+            return Ok(Some(false));
+        }
+        let mut fired = k.triggers_of(a, &a.key)?;
+        fired.retain(|t| t.fired(now, &Config::default()));
+        let waits = !fired.is_empty() && !fired.iter().any(|t| matches!(t, Trigger::Event { person: true, .. }));
+        Ok(if waits { used.map(|_| true) } else { Some(false) })
+    };
+    let last: HashMap<String, &Sat> = sessions.iter().map(|sat| (sat.agent.clone(), sat)).collect();
     let mut roles = Vec::new();
     for (name, a) in log.roles(team) {
         let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
         let asked = asked_of(&fallbacks, &a.key).unwrap_or(&model).to_string();
-        let last = last.get(&a.id);
+        let last = last.get(&a.id).copied();
         let why = last.map(|sat| k.why_failed(sat, &a.key)).transpose()?.flatten();
+        let (tokens, open) = spend(sessions, &log.started_by(HashSet::from([a.key.as_str()])));
+        let idle = log.live.contains(&a.id) && last.is_none_or(|sat| sat.how.is_some());
+        let held = if idle { held(a)? } else { Some(false) };
         let (state, waiting_for) = match last {
             _ if !log.live.contains(&a.id) => ("stopped", None),
             Some(sat) if sat.how.is_none() => ("working", None),
+            _ if held == Some(true) => (if why.is_some() { "failed" } else { "waiting" }, Some("the day's budget, which is spent".to_string())),
             Some(_) if why.is_some() => ("failed", Some(waits(k, a, &names)?)),
+            Some(_) if k.triggers_of(a, &a.key)?.iter().any(|t| matches!(t, Trigger::CutOff { .. })) => ("waiting", Some(match k.needs_review(sessions, &a.id, &a.key)? {
+                true => "a word from you: it was cut off too many times in a row".to_string(),
+                false => format!("{NAME} to start it again on the work it was cut off from"),
+            })),
             None if k.triggers_of(a, &a.key)?.contains(&Trigger::Spawn) => ("starting", Some("its first session".to_string())),
             _ => ("waiting", Some(waits(k, a, &names)?)),
         };
         let why = why.filter(|_| state == "failed");
-        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "waiting_for": waiting_for }));
+        let said = last.filter(|_| why.is_some()).map(|sat| k.failed_with(sat)).transpose()?.flatten();
+        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "said": said, "waiting_for": waiting_for, "held_by_budget": held, "tokens": tokens, "open_sessions": open, "spent": spend_words(&tokens, open, k.budget_basis) }));
     }
     // roles that share a model are not the separate pairs of eyes their names promise
     let runs = |r: &Value| {
@@ -594,14 +679,27 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
         }
     }
     let live = roles.iter().filter(|r| r["state"] != "stopped").count();
-    Ok(json!({ "team": team, "state": if live > 0 { "running" } else { "stopped" }, "helpers": log.running(team).len() - live, "roles": roles }))
+    let (tokens, open) = spend(sessions, &log.started_by(log.roles(team).iter().map(|(_, a)| a.key.as_str()).collect()));
+    let said = spend_words(&tokens, open, k.budget_basis);
+    let spent = spent.filter(|_| live > 0).map(|(per_day, used)| json!({ "used": used, "per_day": per_day, "basis": day.basis }));
+    Ok(json!({ "team": team, "tokens": tokens, "open_sessions": open, "spent": said, "budget_spent": spent, "state": if live > 0 { "running" } else { "stopped" }, "helpers": log.running(team).len() - live, "roles": roles }))
 }
 
-fn print(teams: &[Value]) {
+/// A count of tokens as a person reads it.
+fn short(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+fn print(teams: &[Value], person: &str) {
     let text = |v: &Value| prompt::for_terminal(v.as_str().unwrap_or_default());
     for t in teams {
         let helpers = t["helpers"].as_u64().filter(|n| *n > 0).map(|n| format!(", with {n} helpers")).unwrap_or_default();
-        println!("{}: {}{helpers}", text(&t["team"]), text(&t["state"]));
+        let spent = |v: &Value, when: &str| v["spent"].as_str().filter(|s| !s.is_empty()).map(|s| format!(" · {s}{when}")).unwrap_or_default();
+        println!("{}: {}{helpers}{}", text(&t["team"]), text(&t["state"]), spent(t, ", since it was added"));
         for r in t["roles"].as_array().into_iter().flatten() {
             let asked = if r["asked_model"] == r["model"] { String::new() } else { format!(", asked for {}", text(&r["asked_model"])) };
             let same = match (r["role"].as_str(), r["same_model_as"].as_str()) {
@@ -612,9 +710,20 @@ fn print(teams: &[Value]) {
             let waits = match (r["why"].as_str(), r["waiting_for"].as_str()) {
                 (_, None) => String::new(),
                 (None, Some(waits)) => format!(": {}", prompt::for_terminal(waits)),
-                (Some(why), Some(waits)) => format!(": {}. The terminal where {NAME} runs says more. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits)),
+                (Some(why), Some(waits)) => {
+                    let said = r["said"].as_str().map_or(format!("The terminal where {NAME} runs says more"), |said| format!("It said: \"{}\"", prompt::for_terminal(said).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect::<String>()));
+                    format!(": {}. {said}. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits))
+                }
             };
-            println!("  {:<12} {}{asked}{same} · {}{waits}", text(&r["role"]), with_model(&text(&r["body"]), Some(&text(&r["model"]))), text(&r["state"]));
+            println!("  {:<12} {}{asked}{same} · {}{waits}{}", text(&r["role"]), with_model(&text(&r["body"]), Some(&text(&r["model"]))), text(&r["state"]), spent(r, ""));
+        }
+        if let (Some(used), Some(per_day)) = (t["budget_spent"]["used"].as_u64(), t["budget_spent"]["per_day"].as_u64()) {
+            let units = t["budget_spent"]["basis"].as_str().filter(|b| *b != "total").map(|b| format!(" {b} tokens")).unwrap_or_default();
+            let more = used.max(per_day).saturating_mul(2).div_ceil(1_000_000).max(1);
+            println!("  The day's token budget is spent ({} of {}{units}). To raise it, run `{NAME} budget {more}M/day --as {person}`. Automatic model sessions can resume when budget is available if nothing else blocks them.", short(used), short(per_day));
+        }
+        if t["roles"].as_array().into_iter().flatten().any(|r| r["held_by_budget"].is_null()) {
+            println!("  Whether the day's token budget holds a role back is not known: {NAME} here cannot tell what every session is counted in, as with one before 0.2.4 running.");
         }
     }
 }
@@ -625,13 +734,15 @@ pub fn none() {
 }
 
 pub fn list(k: &Kernel, as_json: bool) -> Result<()> {
-    let me = k.session_as(&starter::resume_person(k, None)?)?;
+    let person = starter::resume_person(k, None)?;
+    let me = k.session_as(&person)?;
     let log = Log::read(k, &me)?;
-    let teams = log.teams().iter().map(|team| one(k, &me, &log, team)).collect::<Result<Vec<_>>>()?;
+    let day = used_today(k)?;
+    let teams = log.teams().iter().map(|team| one(k, &me, &log, team, &day)).collect::<Result<Vec<_>>>()?;
     match as_json {
         true => println!("{}", crate::terminal_json(&serde_json::to_string_pretty(&teams)?)),
         false if teams.is_empty() => none(),
-        false => print(&teams),
+        false => print(&teams, &person),
     }
     if !as_json && !teams.is_empty() && !k.store.is_served() {
         println!("{NAME} is not running here, so none of them does anything until `{NAME} up`");

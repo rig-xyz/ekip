@@ -254,9 +254,11 @@ An event that can never be allowed is left out as soon as its dependencies are p
 waiting for its turn by the clock, and what names it no longer waits for it. (Until 0.2.2 it kept
 its place. The index as it is written never knew of it, so an allowed event that named one with a
 clock far ahead sat in one place live and in another after a rebuild, and the last budget set
-could change.) Two records are judged also by what they do not name: a space an agent makes, by
-how many there are, and a promotion, by the kinds its outbox was last given. Refused, from a writer
-who holds the grant either takes, such a record keeps its turn, and the node reads the files again
+could change.) Three records are judged also by what they do not name: a space an agent makes, by
+how many there are; a promotion, by the kinds its outbox was last given; and (since 0.2.4) an open
+agent, when the giver of its writer's grant also wrote a sealed agent record for the writer's key,
+by whether the writer is a person. Refused, from a writer who holds the grant each takes, such a
+record keeps its turn, and the node reads the files again
 after a write that belongs before it. No other refused line causes that. An accepted one dated
 ahead does, and some take no grant (a timer): `review/BACKLOG.md`. (`tests/order_live.rs`)
 
@@ -692,7 +694,9 @@ tests where the format number or a record is written out.
   agents/<name>.key    the secret keys of the agents this node runs, apart from keys/
   bodies.json          the commands this node may run as bodies, by name
   tainted              the habitats a tainted session ran in, one id per line
-  serving              an empty file the running node holds a lock on
+  serving              the file the running node holds a lock on. Since 0.2.4 it says what that node counts
+                       the day's budget in, which holds only while the node also locks <root id>/
+                       itself: an earlier build takes the file and leaves the word of the node before it
 ```
 
 `keys/` holds the keys of people and the keys made by hand with `ekip id`. `agents/` holds the
@@ -1029,6 +1033,18 @@ while the node runs is found at the next try.
 
 Sessions left open by a node that stopped are closed as `lost` when a node starts again; their
 tokens died with the process.
+
+Since 0.2.4 the latest `lost` session of an agent that still runs is itself a trigger
+(`Trigger::CutOff`), until a session takes its work up. Only one that failed before it did anything,
+and was not refused, does not (`Kernel::cut_off`): what a digest shows again is wider. It is an
+ordinary trigger, also when a person caused the session. The digest starts from where the cut-off
+session's did and gives the reasons that one was opened for, so no record and no digest says
+anything an older build cannot read. After `CUT_OFF_MAX` (3) lost in a row the agent waits for a
+person, as after `EMPTY_WAKES_MAX` empty failures. The log cannot say which build closed a session,
+so the first node of a build that does this writes in its state folder (`resumes-from`) where its
+own chain stood: what was lost before it is left as it is, and an upgrade does not start old work. A
+session is woken again, not resumed: what it did before the stop stands, and the agent is told to
+look before it repeats.
 
 ### Bodies and habitats
 
@@ -4552,13 +4568,32 @@ text) is held for a person whatever its kind's tier, and is answered with `ekip 
 
 - No hook from the repository runs: every git call sets `core.hooksPath=/dev/null` and
   `core.fsmonitor=false`, and commit and push pass `--no-verify`.
-- A branch an action names matches `ekip/[a-z0-9][a-z0-9-]{0,62}` whole, and is not one already
-  on the remote that the connector did not open. An action that names a base is refused: the
-  base is the connector's own `--base`. `pr_push` goes only to the branch of a
-  pull request this connector opened, `pr_reply` only to such a pull request, and every value an
-  agent wrote reaches `gh` as `--flag=value`.
-- Only `pr_open` can be taken back (the pull request is closed). An undo of `pr_push` or
-  `pr_reply` is answered `ok: false`, and the documented set-up declares both `final`.
+- A branch an action names matches `ekip/[a-z0-9][a-z0-9-]{0,62}` whole. Only a new `pr_open`
+  requires a free local branch name (since 0.2.4), and one the remote does not have. A `pr_push`
+  leaves the local branch where it was.
+- A `pr_push` names a branch in the connector's own record of the pull requests it opened, closed ones
+  included. That is a name and says nothing of whose commits are there. So since 0.2.4 a push, and the
+  undo of one, also requires the commit: the branch is fetched to `refs/remotes/<remote>/<branch>` and
+  read by that whole name, and it must be the last commit this connector put there. A mismatch at fetch
+  reports both commit IDs. A missing branch or missing record also blocks the update. A race during
+  publication can give only Git's rejection and the expected tip.
+- The last commit is `tips.<branch>` in the connector's `gh_pr_state.json`, in the adapter's state
+  folder: this node's own, not in the log and not part of the format. A second node, or a connector
+  whose file was lost, pushes nothing to the branch. `sending.<branch>` is written before each push to
+  a branch already there, with the new commit and the action. If the remote still points to the pending commit and the same
+  action runs again before another write to that branch, the connector records success without
+  pushing again. A later write can replace the pending record. For a `pr_open` that stops there nothing is kept, and a person finishes it.
+- The push names the commit by its id, and is one the remote takes only while the branch is at the
+  commit that was fetched, or, for `pr_open`, while there is none (`--force-with-lease` with that
+  exact value). A lease allows a rewrite, so before it the new commit's own bytes must name the fetched
+  commit (for `pr_open`, the base) as its one parent. `git replace` is off in every git call.
+- Neither the connector nor the adapter that starts it passes on `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` or `GIT_COMMON_DIR` (since 0.2.4).
+- An action that names a base is refused: the base is the connector's own `--base`, local HEAD unless
+  set, and its history goes to the remote with the diff. `pr_reply` goes only to a pull request this
+  connector opened, and every value an agent wrote reaches `gh` as `--flag=value`.
+- An opened pull request is closed on undo, a push reverted by one more commit, a comment deleted. A
+  merge cannot be taken back and is declared `final`.
 
 ### The terminal of `ekip up`
 
@@ -4751,7 +4786,30 @@ JSON. Undo restores the value only while `set` is still the record in force; a l
 person's of the same value included, stays. An undo then corrects its neighbours' files, so that
 undoing several changes in any order never brings back a value that was itself undone. A file from
 an older build holds the value alone and is restored as that build did. These files are the node's
-own, not part of the format. The same check is not made for `bodies.json` and `limits.json`.
+own, not part of the format.
+
+Since 0.2.4 body and limit undo compares values. The previous maps are in `<action>` and
+`<action>.limits`, the applied maps in `<action>.applied`. Each changed entry still at its applied
+value is restored. An entry already at its earlier value is skipped. Any other value blocks the
+whole restore. A backup with no `.applied`, from an older build, is not
+restored unless there is nothing to restore: what it cannot tell apart may be a person's seal.
+
+Values alone do not tell the order: with a limit at 5, one request for 40 and a later one for 5, the
+undo of the first would find nothing to do, and the undo of the second would bring back the 40. So
+`.applied` also holds the request's place among those applied on this node (`seq`) and every body and
+limit it asked for (`named`), a value that was already there included. An undo is refused, before
+anything is written, while a later request that names a body or limit it changed is not undone.
+Requests are undone newest first; a budget or a ceiling, whose records are in the log, still in any
+order. Older backups have no recorded order among themselves. A still-standing request tracked
+since 0.2.4 blocks an older body backup if it names any body, and an older limit backup if it names
+any limit. The undo is a record in the log and there is one per request, so a refused one is final:
+the action shows as `revert_failed` with the reason, and the person sets the value by hand.
+Another request can set a limit but not unset one, nor remove a body: for those the entry is put back
+in `limits.json` or `bodies.json` from the backup, with the node stopped.
+
+A body added by a request takes nothing from another body but the project, and that only when it is
+the swarm's own folder (since 0.2.4; before, the extra read folders and any project of the first
+worker body or the orchestrator). `set_body` keeps what the same body had.
 
 ### Declarative starter folders (`starter.rs`)
 
@@ -4824,7 +4882,44 @@ before the team is written: a session is opened, no prompt is sent (`acp::takes_
 refusal counts as not ready, of a model the entry names by default as of one that was asked for. A plain command has no model to choose, so a model named for one counts
 as refused. A sealed body is not asked, and a harness may open a session and refuse the prompt: that
 is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
-record and its trace (`Kernel::why_failed`).
+record and its trace (`Kernel::why_failed`). For a failed session with a nonempty message and no sign-out, `reported.detail`
+keeps up to 1,000 bytes of the message plus a truncation marker (0.2.4, `Kernel::failed_with`). Before the
+message is shortened, kept or shown, `guard::clean` takes credentials out of the whole of it, by two rules that do
+not look at what the credential is like:
+
+- For a nonblank secret, ekip looks for the trimmed whole text. For plain text it also looks for each trimmed line.
+  For a single JSON document ekip looks for nonblank string values and numbers, including at the root. It checks
+  strings as written and decoded, and numbers as written and in some common decimal and exponent forms. No minimum
+  length applies. For plain text it also checks words separated by whitespace, `=`, `:`, `@`, `,`, `;`, quotes or
+  backticks. It checks minimal JSON escaping and variants escaping non-ASCII characters with lowercase hex digits,
+  slashes, both, or the three characters `<>&`. Do not count on it finding other spellings or encodings, including
+  uppercase Unicode escapes, URL encoding or base64. It does not specifically seek JSON member names, booleans or
+  null, or parse JSON inside a string. For broken JSON or several documents together, only the plain-text checks are
+  assured. (A post is refused, and the rest of a trace is cut, only for values
+  of eight bytes or more: a shorter one is found by chance in honest text.)
+- What stands after a credential's name goes, from the sign (`:` or `=`) that follows the name on its line to the end
+  of that line, with the indented lines below it. When the line does not plainly end the value (nothing but signs on
+  it, an open quote or bracket, a sign that says more follows, the word `Basic` or `Bearer` alone), all the rest of the
+  text goes. A name is a word with `token`, `key`, `secret`, `auth`, `pass`, `pwd`, `cred`, `cookie`, `jwt`, `session`,
+  `bearer` or `signature` in it, or a part that ends in `pw`, `pin`, `pat`, `otp` or `sig`, in either case. After
+  `password`, `passwd`, `passphrase`, `passcode`, `Bearer`, `Basic` and a flag such as `--key` no sign is needed. After
+  another name with no sign, a sentence stays ("the token has expired"), which is a space and a word in small letters;
+  anything else after it on the line goes too.
+
+The cleaner can keep Basic or Bearer after Authorization: or Proxy-Authorization: when more follows on that line. It
+also recognizes ekip’s opening words such as `authenticate: the harness …`. By their looks go what begins as a known
+kind does and has twelve characters or more, the sign-in part of a link, and some long unbroken strings, including
+commit IDs; a path that begins with `/`, `~` or `.` loses only the part that is. All of these are looked for in the
+words as they came and taken out together, so that a value of one letter does not break the name that another
+credential is known by. The price is honest words: a line that names a token loses what follows the sign.
+
+The end of its error output that is kept (2 KiB) starts at a whole line that belongs to no name in the 6 KiB before it.
+When there is none it is left out, and the message says so.
+
+Not found, when nobody handed it over: a short credential with no such name before it on its line (one above it in a
+table, one glued to its name as in `token/abc`, a name in another language), one in a sentence after a name with no
+sign ("the token rosebud was refused"), the lines of a value whose first line looks finished when they are not
+indented, and any credential written another way (encoded, split, backwards).
 
 A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
 "space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared

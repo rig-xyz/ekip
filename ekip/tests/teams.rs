@@ -2,6 +2,9 @@
 //! builds on it. Everything is offline: the harnesses are empty programs, the agents are
 //! `scripted`, and the node is the real `ekip serve`.
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use kernel::body::{self, Spec};
 use kernel::{Filter, Found, Kernel, Setup};
 use serde_json::{json, Value};
@@ -61,7 +64,7 @@ impl Bench {
         Bench { base, dir, state }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ekip"));
+        let mut command = plain::command(env!("CARGO_BIN_EXE_ekip"));
         command.args(args).current_dir(&self.dir).env("EKIP_STATE", &self.state).env("EKIP_TOOLS", self.base.join("tools")).env("PATH", format!("{}:/usr/bin:/bin", self.base.join("bin").display()));
         command
     }
@@ -240,7 +243,7 @@ impl Bench {
     /// The project as a git repository, with one commit on `main`.
     fn git(&self, args: &[&str]) -> String {
         let who = ["-c", "user.name=t", "-c", "user.email=t@users.noreply.github.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
-        let out = Command::new("git").args(who).args(args).current_dir(&self.dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = plain::command("git").args(who).args(args).current_dir(&self.dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
@@ -382,6 +385,49 @@ fn adding_a_team_where_no_swarm_is_starts_one() {
         said.contains("reviewer: running") && b.dir.join(".ekip/root").exists() && b.k().store.is_served()
     });
     assert_eq!(b.team("reviewer")["state"], "running");
+}
+
+/// A swarm started for a team runs that team and nothing else that costs tokens: ekip's own two
+/// agents open no session until a person speaks to them, and what a person says to a role is not
+/// said to them.
+#[test]
+fn a_swarm_started_for_a_team_is_quiet_about_everything_else() {
+    let b = Bench::new("quiet-start", &["claude"]);
+    b.ok(&["up", "--make", "--as", "ada", "--team", "reviewer", "look", "at", "my", "change"]);
+    b.stand_in("idle");
+    b.stand_in_crew(&["claude"]);
+    let _node = b.serve();
+    until("the team did its work", || !b.events("main", &["settled"]).is_empty());
+    b.ok(&["wake", "reviewer.builder", "thank you", "--in", "main", "--as", "ada"]);
+    until("the role was woken", || b.wakes("reviewer.builder") >= 3);
+    b.ok(&["team", "add", &b.copied("second")]);
+    until("a second team works too", || b.events("main", &["settled"]).len() >= 2);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((b.wakes("orchestrator"), b.wakes("gardener")), (0, 0));
+    let k = b.k();
+    let page = |name: &str| kernel_seed(&k, name);
+    assert!(page("orchestrator").contains("started for a team") && !page("orchestrator").contains("greet the person"), "{}", page("orchestrator"));
+    assert!(page("gardener").contains("your first wake is a person's mention of you") && !page("gardener").contains("just created"), "{}", page("gardener"));
+    // an agent that names them wakes neither: only a person starts what costs tokens
+    for name in ["orchestrator", "gardener"] {
+        let key = k.store.load_agent_key(name).unwrap().id();
+        k.session_as("reviewer.builder").unwrap().emit(&k.space_id("main").unwrap(), "look at this", &[], &[kernel::lens::mention(&key)], None, None).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((b.wakes("orchestrator"), b.wakes("gardener")), (0, 0));
+    // a line typed in the terminal is a person's, and names the one it is for
+    for (name, other) in [("orchestrator", 0), ("gardener", 1)] {
+        let key = k.store.load_agent_key(name).unwrap().id();
+        k.session_as("ada").unwrap().emit(&k.space_id("main").unwrap(), "are you there?", &[], &[kernel::lens::mention(&key)], None, None).unwrap();
+        until("it answers a person", || b.wakes(name) == 1);
+        assert_eq!(b.wakes(if other == 0 { "gardener" } else { "orchestrator" }), other);
+    }
+}
+
+fn kernel_seed(k: &Kernel, name: &str) -> String {
+    let key = k.store.load_agent_key(name).unwrap();
+    let agent = k.agent_of(&key.id()).unwrap().unwrap();
+    k.digest(&agent, &key, Vec::new(), false, &kernel::lens::Caps::default()).unwrap().seed.body.unwrap()
 }
 
 /// A folder with one page is one lead with that page and the person's words.
@@ -565,6 +611,24 @@ fn a_model_the_harness_refuses_falls_back_with_the_same_notice() {
     let (ok, said) = b.run(&["team", "add", &b.copied("fourth"), "--with", "reviewer=codex:small"]);
     assert!(!ok && said.contains("no harness is ready") && said.contains("codex is installed"), "{said}");
     assert_eq!(records, b.records());
+}
+
+/// A team whose script needs Python says so where there is none, before a swarm is made or a
+/// harness is opened, with the command that names it.
+#[test]
+fn a_team_that_needs_python_asks_for_it_before_anything_is_made() {
+    let b = Bench::new("no-python", &["claude"]);
+    std::fs::remove_file(b.base.join("bin/python3")).unwrap();
+    write(&b.base.join("bin/python3"), "#!/bin/sh\nexit 1\n");
+    std::fs::set_permissions(b.base.join("bin/python3"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let quality = b.copy_of("quality", "quality", |_| ());
+    let (ok, said) = b.run(&["up", "--as", "ada", "--team", &quality]);
+    assert!(!ok && said.contains("ekip interpreter python") && said.contains("ekip up --make"), "{said}");
+    assert!(!said.contains("checking") && !b.dir.join(".ekip").exists() && b.state.read_dir().unwrap().next().is_none(), "{said}");
+
+    b.ok(&["up", "--make", "--as", "ada", "--no-tidy"]);
+    let (ok, said) = b.run(&["team", "add", &quality]);
+    assert!(!ok && said.contains("ekip interpreter python") && !said.contains("checking"), "{said}");
 }
 
 /// A team's script runs on a schedule in the project's folder, posts in the team's own space, and
@@ -867,7 +931,126 @@ fn a_role_whose_session_failed_is_shown_as_failed() {
     let why = b.team("reviewer")["roles"][1]["why"].as_str().unwrap().to_string();
     assert!(why.contains("broke off with an error"), "{why}");
     let said = b.ok(&["teams"]);
-    assert!(said.contains(&format!("failed: {why}. The terminal")) && said.contains("a post tagged ready"), "{said}");
+    assert!(said.contains(&format!("failed: {why}. It said: \"")) && said.contains("a post tagged ready"), "{said}");
+}
+
+/// A harness takes a model at the addition and refuses it once work starts: the role is shown as
+/// failed with what the harness said, also when the terminal where ekip ran is closed.
+#[test]
+fn a_model_refused_after_the_addition_is_said_after_the_terminal_is_closed() {
+    let b = Bench::made("late-refusal", &["claude"], "idle");
+    let k = b.k();
+    let mut all = body::bodies(&k.store).unwrap();
+    all.insert("claude".into(), Spec { acp: vec![env!("CARGO_BIN_EXE_fake-acp").into(), "refuses-model".into(), "sonnet".into()], model: Some("sonnet".into()), habitat: Some(body::Profile::Open), ..Spec::default() });
+    body::set_bodies(&k.store, &all).unwrap();
+    drop(k);
+    let node = b.serve();
+    let said = b.ok(&["team", "add", "reviewer"]);
+    assert!(said.contains("builder      claude (sonnet)"), "the addition finds nothing wrong: {said}");
+    until("the builder failed", || b.team("reviewer")["roles"][0]["state"] == "failed");
+    drop(node);
+    let t = b.team("reviewer");
+    assert!(t["roles"][0]["said"].as_str().unwrap().contains("The model 'sonnet' is not available on your plan"), "{t}");
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("failed: its last session ended before it did anything. It said: \"session/prompt") && said.contains("not available on your plan"), "{said}");
+}
+
+/// A harness's own words are kept and shown without a credential in them: one it was handed,
+/// wherever the words are shortened, and one it signed in with by itself.
+#[test]
+fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
+    const HANDED: &str = "EXAMPLE-CREDENTIAL";
+    let b = Bench::made("no-credential", &["claude"], "idle");
+    let k = b.k();
+    k.store.save_secret("sample", HANDED.as_bytes()).unwrap();
+    let mut all = body::bodies(&k.store).unwrap();
+    // "exit status: 1: " stands before the words, and 1,000 bytes are kept
+    let xs = |n: usize| "x".repeat(n);
+    let words = [
+        ("across", format!("echo {} $SAMPLE >&2", xs(970))),
+        ("one-past", format!("echo {} $SAMPLE >&2", xs(1_001 - 16 - 1 - HANDED.len()))),
+        ("dropped", format!("echo $SAMPLE {} >&2; echo the reason >&2", xs(2_048 - 12 - 8))),
+        ("its-own", "echo 'refused with Authorization: Bearer abc123def456, key sk-ant-short99 and TOKEN=hunter2' >&2".to_string()),
+        // whatever its length and its signs: one handed over, and three that are named
+        ("short", "echo \"it was given $TINY\" 'password=correcthorse Bearer abcdefghijkl password=p@ssword!' >&2".to_string()),
+        // one letter was handed over, and it stands in both names
+        ("letter", "echo 'password=rosebud Bearer violet password=bAsIc retrying' >&2".to_string()),
+        // a password that is a scheme's name, alone on its line, and the same as a header
+        ("scheme", "echo 'password=bAsIc retrying\nAuthorization: Basic crimson\nthe reason\ntoken: \"BEARER mauve\"' >&2".to_string()),
+        // kept as JSON, and printed without its quotes and its names
+        ("root-text", "echo \"received $TINY\" | tr -d '\"' >&2".to_string()),
+        ("long-number", "echo \"received $TINY\" | tr -cd '0-9' >&2".to_string()),
+        // the name of what is kept was in the part that was not, and no line starts after it
+        ("one-line", format!("echo 'password: {}after-the-name' >&2", " ".repeat(2_048))),
+    ];
+    k.store.save_secret("tiny", b"tiny777").unwrap();
+    k.store.save_secret("letter", b"a").unwrap();
+    k.store.save_secret("root-text", b"\"Q7z\"").unwrap();
+    k.store.save_secret("long-number", br#"{"id":12345678901234567890123}"#).unwrap();
+    for (name, says) in &words {
+        let spec = Spec { secret_env: BTreeMap::from([("SAMPLE".to_string(), "sample".to_string()), ("TINY".to_string(), if ["letter", "root-text", "long-number"].contains(name) { *name } else { "tiny" }.to_string())]), ..Spec::command(vec!["/bin/sh".into(), "-c".into(), format!("{says}; exit 1")], BTreeMap::new()) };
+        all.insert(name.to_string(), spec);
+    }
+    body::set_bodies(&k.store, &all).unwrap();
+    drop(k);
+    let agents: Vec<Value> = words.iter().map(|(name, _)| json!({ "name": name, "body": name, "seed": "page.md", "read": ["yard"], "write": ["yard"] })).collect();
+    let folder = b.folder("leaky", &json!({ "spaces": [{ "name": "yard" }], "agents": agents }), &[("page.md", "Do it.")]);
+    let _node = b.serve();
+    b.ok(&["team", "add", &folder]);
+    until("each has failed", || b.team("leaky")["roles"].as_array().unwrap().iter().all(|r| r["state"] == "failed"));
+    let k = b.k();
+    let traces: Vec<String> = k.sessions().unwrap().iter().filter_map(|s| s.trace.clone()).map(|hash| k.trace(&hash).unwrap().unwrap().to_string()).collect();
+    assert_eq!(traces.iter().filter(|t| t.contains("\"detail\"")).count(), words.len(), "{traces:?}");
+    let screen = std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
+    for (place, said) in [("the traces", traces.join("\n")), ("the JSON", b.team("leaky").to_string()), ("the list", b.ok(&["teams"])), ("the screen", screen)] {
+        // no piece of it either
+        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2", "tiny777", "correcthorse", "abcdefghijkl", "p@ss", "rosebud", "violet", "bAsIc", "BEARER", "mauve", "crimson", "Q7z", "12345678901234567890123", "after-the-name"] {
+            assert!(!said.contains(piece), "{place} says {piece}: {said}");
+        }
+    }
+    let said = |role: &str| b.team("leaky")["roles"].as_array().unwrap().iter().find(|r| r["role"] == role).unwrap()["said"].as_str().unwrap().to_string();
+    assert!(said("short").contains("it was given [a credential") && said("one-line").contains("one long line, left out"), "{} {}", said("short"), said("one-line"));
+    assert!(said("root-text").contains("received [a credential") && said("long-number").contains("[a credential"), "{} {}", said("root-text"), said("long-number"));
+    assert!(said("scheme").contains("Authorization: Basic [taken out") && said("scheme").contains("the reason"), "{}", said("scheme"));
+    assert!(said("dropped").contains("the reason") && said("its-own").contains("refused with Authorization: Bearer [taken out"), "{} {}", said("dropped"), said("its-own"));
+}
+
+/// A node that counts the budget in other tokens than the total says which, and `ekip teams` holds
+/// the budget against what the node counts, whatever it was asked to show.
+#[test]
+fn the_budget_is_what_the_node_counts() {
+    let b = Bench::crew("other-basis", &["codex"]);
+    let log = std::fs::File::create(b.base.join("serve.txt")).unwrap();
+    let node = Node(b.command(&["serve", "--habitat", "plain", "--window", "0", "--jitter", "0", "--budget-basis", "output"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    until("the node serves", || std::fs::read_to_string(b.base.join("serve.txt")).unwrap().contains("serving http"));
+    let read = |args: &[&str]| b.run(args).1;
+    let plain = read(&["budget"]);
+    assert!(plain.contains("\"node_basis\":\"output\"") && plain.contains("`ekip budget --budget-basis output` shows what it counts"), "{plain}");
+    assert!(!read(&["budget", "--budget-basis", "output"]).contains("shows what it counts"));
+    until("a session that counts is over", || b.k().wakes().unwrap().iter().any(|w| w.closed.is_some()));
+    b.ok(&["budget", "50k/day", "--as", "ada"]);
+    b.ok(&["team", "add", "reviewer"]);
+    until("it is held", || b.team("reviewer")["budget_spent"]["basis"] == "output");
+    assert!(b.ok(&["teams"]).contains("budget is spent (100k of 50k output tokens)"));
+
+    // the node is killed, and one from before 0.2.4 takes its place: it holds the same file, and
+    // leaves in it what the other wrote. What it counts in is not known, with no session open too
+    drop(node);
+    assert_eq!(b.k().store.served_basis(), None, "no node runs");
+    let earlier = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(b.k().store.state.join("serving")).unwrap();
+    earlier.try_lock().unwrap();
+    assert_eq!(std::fs::read_to_string(b.k().store.state.join("serving")).unwrap(), "output");
+    let said: Value = serde_json::from_slice(&b.command(&["budget"]).output().unwrap().stdout).unwrap();
+    assert!(said["node_basis"].is_null(), "{said}");
+    assert!(read(&["budget"]).contains("does not say what it counts the budget in"));
+    let t = b.team("reviewer");
+    assert!(t["budget_spent"].is_null() && t["roles"].as_array().unwrap().iter().any(|r| r["held_by_budget"].is_null()), "{t}");
+    let said = b.ok(&["teams"]);
+    assert!(!said.contains("budget is spent") && !said.contains("budget, which is spent") && said.contains("holds a role back is not known"), "{said}");
+    drop(earlier);
+    // and a node of this build says it again
+    let _node = b.serve();
+    assert_eq!(b.k().store.served_basis(), Some(kernel::usage::Basis::Total));
 }
 
 /// What a role falls back to is the harness the fewest other roles of its team are on.
@@ -927,6 +1110,177 @@ fn a_team_stopped_before_the_verdict_goes_on_to_one_verdict() {
     std::thread::sleep(Duration::from_secs(1));
     let count = |space: &str, tag: &str| b.events(space, &[tag]).len();
     assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1));
+}
+
+/// The reviewer of a team whose first session hangs, before it does what its page says or after,
+/// so that a stop of the node cuts it off there.
+fn hangs_once(name: &str, after: bool) -> Bench {
+    let b = Bench::crew(name, &["codex"]);
+    let k = b.k();
+    let mut all = body::bodies(&k.store).unwrap();
+    let (python, flag) = (std::fs::canonicalize(b.base.join("bin/python3")).unwrap(), b.base.join("hung"));
+    let crew = format!("'{}' '{}/tests/common/crew.py'", python.display(), env!("CARGO_MANIFEST_DIR"));
+    let hang = format!("if mkdir '{}' 2>/dev/null; then exec sleep 20; fi", flag.display());
+    let runs = if after { format!("{crew} && {hang}") } else { format!("{hang}; exec {crew}") };
+    all.insert("codex".into(), Spec::command(vec!["/bin/sh".into(), "-c".into(), runs], BTreeMap::new()));
+    body::set_bodies(&k.store, &all).unwrap();
+    b
+}
+
+/// The node is stopped while a role works, in order or killed, before it posts its verdict or just
+/// after. `ekip up` brings the team to its one outcome, and nobody wakes anyone.
+#[test]
+fn a_role_cut_off_by_a_stop_goes_on_by_itself() {
+    for (killed, after) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("cut-off-{killed}-{after}");
+        let b = hangs_once(&what, after);
+        let mut node = b.serve();
+        b.ok(&["team", "add", "reviewer"]);
+        until("the reviewer hangs", || b.base.join("hung").exists());
+        assert_eq!(b.events("reviewer.desk", &["verdict"]).len(), usize::from(after), "{what}");
+        if !killed {
+            assert!(Command::new("kill").args(["-INT", &node.0.id().to_string()]).status().unwrap().success());
+            until("the node stops", || node.0.try_wait().unwrap().is_some());
+        }
+        drop(node);
+        if !killed {
+            assert!(b.team("reviewer")["roles"][1]["waiting_for"].as_str().unwrap().contains("cut off"), "{}", b.team("reviewer"));
+        }
+        let _node = b.serve();
+        until("it is settled", || !b.events("main", &["settled"]).is_empty());
+        let said = || std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
+        until("it is said on screen", || said().contains("reviewer.reviewer was cut off when the node stopped, and is woken again"));
+        until("the reviewer went on", || b.wakes("reviewer.reviewer") == 2);
+        until("every session is over", || b.k().wakes().unwrap().iter().all(|w| w.closed.is_some()));
+        std::thread::sleep(Duration::from_secs(1));
+        let count = |space: &str, tag: &str| b.events(space, &[tag]).len();
+        assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1), "{what}");
+        assert_eq!(b.wakes("reviewer.reviewer"), 2, "{what}");
+    }
+}
+
+/// Stopped by a person after the node cut it off, a team stays stopped; added again, it brings the
+/// work to its end, once.
+#[test]
+fn a_cut_off_team_that_is_stopped_stays_stopped_until_it_is_added_again() {
+    let b = hangs_once("cut-off-stopped", false);
+    let node = b.serve();
+    b.ok(&["team", "add", "reviewer"]);
+    until("the reviewer hangs", || b.base.join("hung").exists());
+    drop(node);
+    b.ok(&["team", "stop", "reviewer"]);
+    let _node = b.serve();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((b.team("reviewer")["state"].as_str(), b.events("reviewer.desk", &["verdict"]).len()), (Some("stopped"), 0));
+    b.ok(&["team", "add", "reviewer"]);
+    until("it is settled", || !b.events("main", &["settled"]).is_empty());
+    std::thread::sleep(Duration::from_secs(1));
+    let count = |space: &str, tag: &str| b.events(space, &[tag]).len();
+    assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1));
+}
+
+/// The day's budget is spent while a team works: who waits for it is said, with how to raise it, and
+/// the screen quotes what each held wake was for. Raised, the team goes on by itself.
+#[test]
+fn a_spent_budget_is_said_where_a_person_looks() {
+    let b = Bench::crew("spent", &["codex"]);
+    let _node = b.serve();
+    until("a session that counts is over", || b.k().wakes().unwrap().iter().any(|w| w.closed.is_some()));
+    b.ok(&["budget", "50k/day", "--as", "ada"]);
+    b.ok(&["team", "add", "reviewer"]);
+    let k = b.k();
+    let desk = k.space_id("reviewer.desk").unwrap();
+    k.session_as("reviewer.builder").unwrap().emit(&desk, "The flag\n is in \u{1b}[31msrc/lib.rs", &[], &["ready".into()], None, None).unwrap();
+    until("both are held", || b.team("reviewer")["roles"].as_array().unwrap().iter().all(|r| r["held_by_budget"] == true));
+    let t = b.team("reviewer");
+    assert!(t["roles"].as_array().unwrap().iter().all(|r| r["state"] == "waiting" && r["waiting_for"].as_str().unwrap().contains("the day's budget")), "{t}");
+    assert_eq!((&t["budget_spent"]["used"], &t["budget_spent"]["per_day"]), (&json!(100_000), &json!(50_000)));
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("waiting: the day's budget, which is spent") && said.contains("The day's token budget is spent (100k of 50k). To raise it, run `ekip budget 1M/day --as ada`. Automatic model sessions can resume when budget is available if nothing else blocks them."), "{said}");
+    let screen = || std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
+    until("the notice quotes the post", || screen().contains("reviewer.reviewer is not started, as the day's budget is spent. What waits for it: a post by reviewer.builder in reviewer.desk: \"The flag is in src/lib.rs\""));
+    until("and says what is no post", || screen().contains("reviewer.builder is not started, as the day's budget is spent. What waits for it: its first session"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(screen().matches("reviewer.reviewer is not started").count(), 1, "said once");
+    assert!(b.events("main", &[]).iter().all(|f| !text(f).contains("The flag")), "nothing is posted again");
+    b.ok(&["budget", "5M/day", "--as", "ada"]);
+    until("it goes on by itself", || !b.events("main", &["settled"]).is_empty());
+    let t = b.team("reviewer");
+    assert!(t["budget_spent"].is_null() && !b.ok(&["teams"]).contains("budget is spent"), "{t}");
+}
+
+/// `ekip budget` counts the sessions that are over and those still open apart, and says both.
+#[test]
+fn the_budget_shows_what_open_sessions_use_too() {
+    let b = Bench::made("open-use", &["claude"], "idle");
+    b.stand_in_for("orchestrator", "steered");
+    let _node = b.serve();
+    until("a session is open", || b.wakes("orchestrator") == 1);
+    let k = b.k();
+    // the node's own account of it, with a figure: a stand-in gives none
+    let read = || serde_json::from_str::<Value>(&b.ok(&["budget"])).unwrap();
+    let silent = read();
+    assert_eq!((&silent["used_today"], &silent["open_sessions"], &silent["open_sessions_with_no_figure"]), (&json!(0), &json!(1), &json!(1)), "{silent}");
+    let live = k.store.state.join("live.json");
+    let mut rows: Value = serde_json::from_slice(&std::fs::read(&live).unwrap()).unwrap();
+    rows[0]["budget_estimate"] = json!(1_970_000);
+    std::fs::write(&live, rows.to_string()).unwrap();
+    let said = read();
+    assert_eq!((&said["used_today"], &said["used_by_finished_sessions"], &said["used_by_open_sessions"], &said["used_with_open_sessions"]), (&json!(0), &json!(0), &json!(1_970_000), &json!(1_970_000)), "{said}");
+    assert!(said["closed_usage"].is_object() && said["basis"] == "total");
+}
+
+/// What a team used is what the sessions of its roles and of all they started used since it was
+/// added, those of a finished helper too, and no other team's. What is not known is counted apart.
+#[test]
+fn a_team_says_what_it_used_since_it_was_added() {
+    let b = Bench::crew("spend", &["codex"]);
+    let run = |agent: &str, used: Option<Value>| {
+        let k = b.k();
+        let key = k.store.load_agent_key(agent).unwrap();
+        let a = k.agent_of(&key.id()).unwrap().unwrap();
+        let wake = k.open_wake(&a, &key, &[], false, &kernel::lens::Caps::default()).unwrap().wake;
+        if let Some(used) = used {
+            k.close_wake(&wake, kernel::agent::How::Ended, &serde_json::from_value(used).unwrap()).unwrap();
+        }
+    };
+    let reported = |n: u64| Some(json!({ "reported_tokens": n, "reported_input": n / 2, "reported_output": n / 2, "reported_cached_read": 0 }));
+    for name in ["fanout", "debate"] {
+        b.ok(&["team", "add", name]);
+    }
+    assert!(!b.ok(&["teams"]).contains("tokens"), "nothing ran yet");
+    b.ok(&["spawn", "--name", "helper", "--body", "claude", "--seed", "one piece", "--as", "fanout.lead"]);
+    b.ok(&["spawn", "--name", "outsider", "--body", "claude", "--seed", "something else", "--as", "ada"]);
+    run("fanout.lead", reported(1_000_000));
+    run("helper", reported(400_000));
+    run("outsider", reported(7_000_000));
+    run("debate.for", reported(30_000));
+    run("orchestrator", reported(9_000_000));
+    // the helper is done, and its lead ended it
+    let k = b.k();
+    let helper = k.agent_of(&k.store.load_agent_key("helper").unwrap().id()).unwrap().unwrap();
+    k.session_as("fanout.lead").unwrap().undo(&helper.id).unwrap();
+    let t = b.team("fanout");
+    assert_eq!((&t["helpers"], &t["tokens"]["reported_total"], &t["tokens"]["sessions"], &t["open_sessions"]), (&json!(0), &json!(1_400_000), &json!(2), &json!(0)), "{t}");
+    assert_eq!((&t["roles"][0]["tokens"]["reported_total"], &t["roles"][0]["tokens"]["output"]), (&json!(1_400_000), &json!(700_000)));
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("fanout: running · 1.40M tokens, since it was added\n") && said.contains("debate: running · 30k tokens, since it was added\n"), "{said}");
+
+    // a session that reported nothing, and one that is open, are not nothing
+    run("debate.against", Some(json!({})));
+    run("debate.against", Some(json!({})));
+    run("debate.for", None);
+    let t = b.team("debate");
+    assert_eq!((&t["tokens"]["reported_total"], &t["tokens"]["unreported_sessions"], &t["open_sessions"]), (&json!(30_000), &json!(2), &json!(1)), "{t}");
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("debate: running · 30k tokens (1 session still open, 2 reported nothing), since it was added"), "{said}");
+    assert!(said.contains("no tokens reported yet (2 sessions reported nothing)"), "{said}");
+
+    // added again it is new, and counts from there
+    b.ok(&["team", "stop", "fanout"]);
+    assert_eq!(b.team("fanout")["tokens"]["reported_total"], 1_400_000, "stopped, it still says what it used");
+    b.ok(&["team", "add", "fanout"]);
+    assert_eq!(b.team("fanout")["tokens"]["sessions"], 0);
 }
 
 /// What a person reads about a team says what to do next, and what they are told to type works.
@@ -1074,7 +1428,7 @@ impl Bench {
     /// has them.
     fn shapes(&self, other: &Bench, team: &str) -> [Value; 2] {
         let state = |b: &Bench| b.k().store.state.display().to_string();
-        let out = Command::new(self.base.join("bin/python3"))
+        let out = plain::command(self.base.join("bin/python3"))
             .args(["-I", "-B", concat!(env!("CARGO_MANIFEST_DIR"), "/../teams/check/shape.py")])
             .args([&self.dir, &other.dir])
             .args(["--json", "--team", team, "--state-a", &state(self), "--state-b", &state(other)])

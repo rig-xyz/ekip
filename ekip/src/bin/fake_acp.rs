@@ -527,6 +527,8 @@ async fn play(script: &str, s: &mut Session, prompt: &str) -> Result<Value, Fail
         "deaf" => loop {
             std::thread::sleep(Duration::from_secs(1));
         },
+        // takes the model when the session opens, and is refused it by the provider at the first turn
+        "refuses-model" => Err("The model 'sonnet' is not available on your plan".into()),
         "dies" => {
             eprintln!("the harness fell over");
             std::process::exit(3);

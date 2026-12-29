@@ -13,6 +13,7 @@ use crate::meter::{Ledger, Prices};
 use crate::model::{Ask, Forward, Metering, Models};
 use crate::proxy::{Connect, Egress, Lease};
 use crate::seal::{Policy, Sealed};
+use crate::usage::{Basis, DailyUsage};
 use crate::wake::{self, Config, Trigger, Waiting};
 use crate::worktree::Worktrees;
 use crate::{guard, inside, prompt, tools, Error, Result};
@@ -158,6 +159,9 @@ pub enum Note {
     /// Step 6c: the day's tokens reached the budget: only a session a person caused opens until
     /// the day turns or a person raises it. Said once each time the day closes.
     Budget { used: u64, per_day: u64 },
+    /// 0.2.4: this agent has a reason to wake and is held back, as the day's budget is spent.
+    /// Said once for each reason, while it is.
+    HeldForBudget { name: String, about: About },
     /// Step 6d: script bodies opened as many sessions today as a day allows. Said once a day.
     Scripts { opened: u64, per_day: u64 },
     /// Step 6c: an agent's claims at a gate were refused so many times in a row that a refusal
@@ -168,9 +172,54 @@ pub enum Note {
     /// So many wakes of this agent in a row failed before doing anything that the node no longer
     /// tries it again: it waits for a person. Said each time a wake leaves it so.
     GaveUp { agent: String, tries: u32 },
+    /// 0.2.4: a stop of the node cut this agent's session off: it is woken again, or waits for a
+    /// person. Said as the node starts. `name` is what `ekip wake` takes.
+    CutOff { agent: String, name: String, waits: bool },
     /// Slice 2: an agent that writes was given a worktree, had it taken back or removed, or
     /// left changes the node committed on its branch.
     Worktree { agent: String, what: String },
+}
+
+/// What a wake that is held back was for, as far as the person here can read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum About {
+    /// The latest post it would read: who wrote it, in which space, its first words, and how many
+    /// more wait with it.
+    Post { by: String, space: String, words: String, more: usize },
+    /// Something that is no post the person can read.
+    Other(&'static str),
+}
+
+/// How many bytes of why a session failed are kept in its trace.
+const DETAIL_KEPT: usize = 1_000;
+
+/// How many characters of a post a notice shows.
+const FIRST_WORDS: usize = 200;
+
+impl About {
+    /// The notice, without the post's own words.
+    pub fn says(&self, name: &str) -> String {
+        let what = match self {
+            About::Post { by, space, more: 0, .. } => format!("a post by {by} in {space}"),
+            About::Post { by, space, more, .. } => format!("a post by {by} in {space}, and {more} more"),
+            About::Other(what) => what.to_string(),
+        };
+        format!("{name} is not started, as the day's budget is spent. What waits for it: {what}")
+    }
+    pub fn words(&self) -> Option<&str> {
+        match self {
+            About::Post { words, .. } => Some(words),
+            About::Other(_) => None,
+        }
+    }
+}
+
+/// What a person is told of an agent a stop cut off, after its name.
+pub fn cut_off_words(name: &str, waits: bool) -> String {
+    match waits {
+        false => "was cut off when the node stopped, and is woken again to go on".to_string(),
+        true => format!("was cut off when the node stopped, and waits for you: `{} wake {name} \"go on\" --in <a space it reads> --as <you>`", crate::NAME),
+    }
 }
 
 impl std::fmt::Display for Note {
@@ -188,10 +237,15 @@ impl std::fmt::Display for Note {
             Note::Judged { claim, admitted: false, why } => write!(f, "did not admit {claim}: {}", why.as_deref().unwrap_or("")),
             Note::Worktree { agent, what } => write!(f, "{agent} {what}"),
             Note::GaveUp { agent, tries } => write!(f, "{agent} failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why its last session failed (its harness's sign-in, its model's name), then wake it (`{} wake`)", crate::NAME),
+            Note::CutOff { name, waits, .. } => write!(f, "{name} {}", cut_off_words(name, *waits)),
             Note::Stuck { agent, gate, refused } => write!(f, "{agent} is stuck on the gate {gate}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it (`{} wake`)", crate::NAME),
             Note::GrantWaits { agent, .. } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you give it yourself (`{} holds` shows it, and what to do)", crate::NAME),
             Note::Scripts { opened, per_day } => write!(f, "script bodies opened {opened} sessions today, of {per_day} a day: no new one opens but one a person causes, until the day turns"),
             Note::Budget { used, per_day } => write!(f, "the day's budget is spent ({used} of {per_day} tokens, as the harnesses reported them): no new session opens but one a person causes, until the day turns or a person raises it (`{} budget <tokens>/day`)", crate::NAME),
+            Note::HeldForBudget { name, about } => match about.words() {
+                Some(words) => write!(f, "{}: \"{words}\"", about.says(name)),
+                None => write!(f, "{}", about.says(name)),
+            },
             Note::Ceiling { spent, per_day } => write!(f, "the day's ceiling is all but spent ({spent} of {per_day} millionths of a dollar): no new session opens until the day turns or a person raises it (`{} ceiling`)", crate::NAME),
         }
     }
@@ -278,7 +332,7 @@ struct Live {
     secret_files: Vec<String>,
     /// The values of the credentials it was handed: kept out of what it emits and out of
     /// what it leaves behind (`guard.rs`).
-    handed: Vec<String>,
+    handed: guard::Handed,
     /// It was told that most of its allowance is spent.
     warned: bool,
     /// It has subscribed: its next wake is armed, and what it does from here on is not waiting.
@@ -352,6 +406,8 @@ pub struct Node {
     told_ceiling: Option<u64>,
     /// Step 6c: the day for which the node said the budget was reached.
     told_budget: Option<u64>,
+    /// 0.2.4: the agents held back for the budget, each with the reason the node said, while it is spent.
+    told_held: HashSet<(String, String)>,
     /// Step 6d: the day for which the node said script sessions reached their cap.
     told_scripts: Option<u64>,
     /// Step 6c: the agents and gates the node said were stuck, while they are.
@@ -388,6 +444,8 @@ pub struct Node {
     next_look: u64,
     /// A clock that stops while the machine sleeps, when the node was given one.
     awake: Option<Clock>,
+    /// Held while what the file below says is this node's own word, and let go before it.
+    _says: Option<std::fs::File>,
     /// Held for as long as the node lives: a second node on the same swarm and the same state
     /// folder would close this one's sessions as lost and wake every agent a second time.
     _only: std::fs::File,
@@ -411,6 +469,9 @@ pub struct LiveSession {
     /// Provisional, in the running node's budget units. Not a close record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_estimate: Option<u64>,
+    /// 0.2.4: what those units are. None: written by an earlier build, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_basis: Option<Basis>,
     pub wake: String,
     pub agent: String,
     pub key: String,
@@ -432,6 +493,51 @@ pub fn read_live(state: &Path) -> Vec<LiveSession> {
     std::fs::read(&path).ok().filter(|b| b.len() < 256 << 10).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// What the day's budget is held against: the tokens of the sessions that are over, and an estimate
+/// for those still open. With it, the sessions it was read from.
+pub struct UsedToday {
+    pub sessions: Vec<crate::agent::Sat>,
+    /// The open ones, as the node last described them.
+    pub live: Vec<LiveSession>,
+    pub closed: DailyUsage,
+    pub basis: Basis,
+    pub open: u64,
+    /// The open sessions of agents that run on a model, how many of them gave no figure yet, and
+    /// how many gave one in other units than `basis`, or in units nobody said: that one is not added.
+    pub open_sessions: u64,
+    pub open_silent: u64,
+    pub open_other: u64,
+}
+
+impl UsedToday {
+    pub fn read(k: &Kernel, now: u64, basis: Basis) -> Result<UsedToday> {
+        UsedToday::with(k, now, basis, read_live(&k.store.state))
+    }
+
+    /// `live` is read before, and what is open and what is over at one moment after it: a session
+    /// that ends in between is over, and counted once.
+    pub fn with(k: &Kernel, now: u64, basis: Basis, mut live: Vec<LiveSession>) -> Result<UsedToday> {
+        let (sessions, closed, agents) = k.batch(|| Ok((k.sessions()?, k.usage_today(now)?, k.agents_ever()?)))?;
+        let scripts: HashSet<&str> = agents.iter().filter(|a| a.script.is_some()).map(|a| a.id.as_str()).collect();
+        live.retain(|row| sessions.iter().any(|s| s.how.is_none() && s.agent == row.agent && s.wake == row.wake));
+        let (mut open, mut open_sessions, mut open_silent, mut open_other) = (0u64, 0, 0, 0);
+        for sat in sessions.iter().filter(|s| s.how.is_none() && !scripts.contains(s.agent.as_str())) {
+            open_sessions += 1;
+            match live.iter().find(|l| l.wake == sat.wake).and_then(|l| Some((l.budget_estimate?, l.budget_basis))) {
+                Some((n, of)) if of == Some(basis) => open = open.saturating_add(n),
+                Some(_) => open_other += 1,
+                None => open_silent += 1,
+            }
+        }
+        Ok(UsedToday { sessions, live, closed, basis, open, open_sessions, open_silent, open_other })
+    }
+
+    /// None when an open session counts in other units, or in unknown ones: there is no sum of them.
+    pub fn all(&self) -> Option<u64> {
+        (self.open_other == 0).then(|| self.closed.charged(self.basis).saturating_add(self.open))
+    }
+}
+
 /// Hand a body the credentials its entry names: variables into `env`, files into its habitat.
 /// Returns the files, by their paths inside the habitat, to be removed when the session is
 /// over, and the values handed, for the guard. A file is written without following any link
@@ -441,11 +547,11 @@ pub fn read_live(state: &Path) -> Vec<LiveSession> {
 /// `load` gives a secret by its name; `None` for one to go on without, which only a check
 /// does. The node and `ekip body --check` both hand over through here, so that the one
 /// cannot leave what the other would have removed.
-pub fn hand_secrets(spec: &Spec, habitat: &Path, env: &mut BTreeMap<String, String>, load: &mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<(Vec<String>, Vec<String>)> {
-    let mut values = Vec::new();
+pub fn hand_secrets(spec: &Spec, habitat: &Path, env: &mut BTreeMap<String, String>, load: &mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<(Vec<String>, guard::Handed)> {
+    let mut values = guard::Handed::default();
     for (variable, name) in &spec.secret_env {
         let Some(secret) = load(name)? else { continue };
-        values.extend(guard::values_of(&secret));
+        values.add(&secret);
         let value = String::from_utf8(secret).map_err(|_| Error::Bad(format!("the secret \"{name}\" is not text, and a variable is")))?;
         env.insert(variable.clone(), value.trim().to_string());
     }
@@ -453,7 +559,7 @@ pub fn hand_secrets(spec: &Spec, habitat: &Path, env: &mut BTreeMap<String, Stri
     for (path, name) in &spec.secret_files {
         let handed = load(name).and_then(|value| match value {
             Some(value) => {
-                values.extend(guard::values_of(&value));
+                values.add(&value);
                 written.push(path.clone());
                 inside::write(habitat, path, &value)
             }
@@ -490,7 +596,7 @@ impl tools::Files for InFolder<'_> {
             self.held.set(true);
             return Err(Error::Bad(format!("refused: \"{path}\" is a credential that was handed to this session, and no credential goes into the log")));
         };
-        if guard::holds_bytes(&bytes, &self.live.handed) {
+        if guard::holds_bytes(&bytes, &self.live.handed.known) {
             self.held.set(true);
             return Err(Error::Bad(format!("refused: \"{path}\" holds a credential that was handed to this session, and no credential goes into the log")));
         }
@@ -536,6 +642,12 @@ impl Node {
         if only.try_lock().is_err() {
             return Err(Error::Bad("a node is already running for this swarm on this account".into()));
         }
+        // 0.2.4: what this node counts the day's budget in, for who asks from another terminal. An
+        // earlier build takes the file above and leaves what it says, so this one also holds the
+        // folder, once the file is right: the system lets go of both however the process ends
+        only.set_len(0)?;
+        std::io::Write::write_all(&mut &only, k.budget_basis.label().as_bytes())?;
+        let says = std::fs::File::open(&k.store.state).ok().filter(|folder| folder.lock().is_ok());
         for wake in k.wakes()? {
             if wake.closed.is_none() {
                 // what the proxy counted for it, when it counted anything
@@ -545,6 +657,7 @@ impl Node {
                 let _ = std::fs::remove_file(journal);
             }
         }
+        let first = k.resume_from_now()?;
         // slice 2: no session is open, so every worktree still there was left by a node that
         // stopped: it goes back to its branch, with whatever it had not committed
         let mut worktrees = Worktrees::load(&k.store.state);
@@ -578,6 +691,7 @@ impl Node {
             ledger: Arc::new(Ledger::default()),
             told_ceiling: None,
             told_budget: None,
+            told_held: HashSet::new(),
             told_scripts: None,
             told_stuck: std::collections::HashSet::new(),
             told_grants,
@@ -597,6 +711,7 @@ impl Node {
             cmd_baseline_dirty: false,
             next_look: 0,
             awake: None,
+            _says: says,
             _only: only,
             checking: Vec::new(),
             last_live: String::new(),
@@ -607,8 +722,25 @@ impl Node {
         // Recreate stops and provider retry windows from the latest signed close.
         let mut seen = HashSet::new();
         let sessions = node.k.sessions()?;
+        let names: HashMap<String, String> = node.k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
+        let live = node.k.agents()?;
         for sat in sessions.iter().rev() {
-            if !seen.insert(sat.agent.clone()) || sat.how != Some(How::Failed) || !crate::agent::did_nothing(&sat.usage) {
+            if !seen.insert(sat.agent.clone()) {
+                continue;
+            }
+            if sat.how == Some(How::Lost) {
+                // what an earlier build lost is said once, and left to the person
+                let Some((agent, name)) = live.iter().find(|a| a.id == sat.agent).and_then(|a| Some((a, names.get(&a.key)?))) else { continue };
+                let review = node.k.needs_review(&sessions, &agent.id, &agent.key)?;
+                if review {
+                    node.needs_review.insert(agent.id.clone());
+                }
+                if first || node.k.was_cut_off(&sat.wake)? {
+                    node.notes.push(Note::CutOff { agent: agent.key.clone(), name: name.clone(), waits: first || review });
+                }
+                continue;
+            }
+            if sat.how != Some(How::Failed) || !crate::agent::did_nothing(&sat.usage) {
                 continue;
             }
             if let Some((_,key)) = node.k.agent(&sat.agent)? {
@@ -1127,16 +1259,26 @@ impl Node {
             let used = self.k.tokens_today(now)?.saturating_add(self.open_budget_tokens());
             if used >= per_day {
                 let script_agents: std::collections::HashSet<String> = self.k.agents()?.into_iter().filter(|a| a.script.is_some()).map(|a| a.id).collect();
-                plan.start.retain(|a| {
-                    script_agents.contains(a)
-                        || waiting.iter().find(|w| w.agent == *a).is_some_and(|w| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. })))
-                });
+                let by_person = |w: &Waiting| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. }));
+                // what would open now: due by this turn's plan, which may have moved a wake or
+                // cancelled one whose reason is gone
+                let at = |w: &Waiting| plan.schedule.iter().find(|(agent, _)| *agent == w.agent).map(|(_, at)| *at).or(w.due);
+                let due = |w: &Waiting| !plan.cancel.contains(&w.agent) && at(w).is_some_and(|at| at <= now) && w.triggers.iter().any(|t| t.fired(now, &self.options.wake));
+                let held: Vec<&Waiting> = waiting.iter().filter(|w| due(w) && !script_agents.contains(&w.agent) && !by_person(w)).collect();
+                plan.start.retain(|a| !held.iter().any(|w| w.agent == *a));
                 if self.told_budget != Some(day.start) {
                     self.told_budget = Some(day.start);
                     self.notes.push(Note::Budget { used, per_day });
                 }
+                for w in held {
+                    let fired: Vec<&Trigger> = w.triggers.iter().filter(|t| t.fired(now, &self.options.wake)).collect();
+                    if self.told_held.insert((w.agent.clone(), format!("{:?}", fired.last()))) {
+                        self.say_held(&w.agent, &fired)?;
+                    }
+                }
             } else {
                 self.told_budget = None;
+                self.told_held.clear();
             }
         }
         for agent in plan.cancel {
@@ -1159,6 +1301,27 @@ impl Node {
         Ok(next)
     }
 
+    /// 0.2.4: say what the wake of an agent that is held back for the budget was for. A post is
+    /// quoted when every person whose key is here may read it, and nothing is written.
+    fn say_held(&mut self, agent: &str, fired: &[&Trigger]) -> Result<()> {
+        let Some((_, key)) = self.k.agent(agent)? else { return Ok(()) };
+        let name = self.k.store.agent_keys()?.into_iter().find(|(_, id)| *id == key).map_or_else(|| key[..key.len().min(8)].to_string(), |(name, _)| name);
+        let posts: Vec<&String> = fired.iter().filter_map(|t| if let Trigger::Event { id, .. } = t { Some(id) } else { None }).collect();
+        // a post that cannot be shown, damaged or not the person's to read, is not named, and stops nothing
+        let about = match (posts.last().and_then(|id| self.k.first_words(id, FIRST_WORDS).ok().flatten()), fired.last()) {
+            (Some((by, space, words)), _) => About::Post { by, space, words, more: posts.len() - 1 },
+            (None, Some(Trigger::Spawn)) => About::Other("its first session"),
+            (None, Some(Trigger::Timer { .. })) => About::Other("its timer, which has run out"),
+            (None, Some(Trigger::Count { .. })) => About::Other("the posts it waited for, which are all in"),
+            (None, Some(Trigger::CutOff { .. })) => About::Other("the work it was cut off from when ekip stopped"),
+            (None, Some(Trigger::ChildFailed { .. })) => About::Other("a session of a helper of its, which did not end well"),
+            (None, Some(Trigger::Refused { .. } | Trigger::Admitted { .. })) => About::Other("the answer of a check to what it claimed"),
+            (None, _) => About::Other("a post"),
+        };
+        self.notes.push(Note::HeldForBudget { name, about });
+        Ok(())
+    }
+
     /// Write current open-session activity to `<state>/live.json` when changed.
     fn sync_live(&mut self) {
         let rows: Vec<LiveSession> = self
@@ -1169,6 +1332,7 @@ impl Node {
                 LiveSession {
                     progress: act.progress,
                     budget_estimate: l.running.budget_tokens(self.k.budget_basis),
+                    budget_basis: Some(self.k.budget_basis),
                     wake: l.wake.clone(),
                     agent: l.agent.id.clone(),
                     key: l.agent.key.clone(),
@@ -1684,6 +1848,16 @@ impl Node {
         // took by the node's clock, where its body asked the proxy to go, and what the
         // kernel's client around the body answered. `reported` is the body's own account,
         // which a harness can leave out or make up.
+        // 0.2.4: the credentials go out of the whole of its words, before any of them is shortened,
+        // kept or shown: those it was handed by their value, and its own by name or by their looks
+        ended.detail = guard::clean(&ended.detail, &live.handed.every);
+        // why it failed, in the words the screen shows, is found again when the terminal is
+        // gone. Of a harness that is signed out only that is kept, as before
+        if how == How::Failed && !ended.signed_out && !ended.detail.trim().is_empty() {
+            if let Some(fields) = ended.trace.get_or_insert_with(|| json!({})).as_object_mut() {
+                fields.insert("detail".into(), json!(crate::acp::clip_text(ended.detail.trim(), DETAIL_KEPT)));
+            }
+        }
         let trace = match (&ended.trace, &ended.observed, reached.is_empty()) {
             (None, None, true) if outcome.source == crate::recovery::Source::Kernel => None,
             _ => {
@@ -1712,18 +1886,17 @@ impl Node {
             }
         };
         // and what the session leaves behind holds none of what it was handed: not its
-        // trace, and not the line the node says about it
+        // trace, and (above) not the line the node says about it
         // The one part that is not cut is the kernel's own list of where the body tried to
         // go: a host is shown as it was asked for, also when a secret names the same host.
         let trace = trace.map(|mut trace| {
             let egress = trace.get_mut("observed").and_then(Value::as_object_mut).and_then(|observed| observed.remove("egress"));
-            let mut trace = guard::cut_all(trace, &live.handed);
+            let mut trace = guard::cut_all(trace, &live.handed.known);
             if let (Some(egress), Some(observed)) = (egress, trace.get_mut("observed").and_then(Value::as_object_mut)) {
                 observed.insert("egress".to_string(), egress);
             }
             trace
         });
-        ended.detail = guard::cut(&ended.detail, &live.handed);
         // What a body says it used goes into a record only as a record can hold it: plain
         // names, whole numbers up to 2^53 − 1, at most 32 of them. And nothing a body says
         // can leave a wake open: if the record is still refused, it is written without.
@@ -1737,7 +1910,7 @@ impl Node {
         // to the spawner, so that what it had to say is not lost
         if how == How::Ended {
             if let (Some(said), Some(key)) = (&ended.said, self.keys.get(&live.agent.key)) {
-                let said = guard::cut(said, &live.handed);
+                let said = guard::cut(said, &live.handed.known);
                 let _ = self.k.send_last_words(&live.agent, key, &live.wake, &said, live.tainted);
             }
         }
@@ -1766,7 +1939,7 @@ impl Node {
             if !outcome.review() {
                 self.notes.push(Note::GaveUp { agent: live.agent.key.clone(), tries: crate::recovery::EMPTY_WAKES_MAX });
             }
-        } else if untaken_fail && !unarmed {
+        } else if untaken_fail && (!unarmed || self.k.cut_off(&live.agent)?.is_some()) {
             let failures = self.untaken_failures.get(&live.agent.id).copied().unwrap_or(0) + 1;
             self.untaken_failures.insert(live.agent.id.clone(), failures);
             let wait = BACKOFF_FIRST_MS.saturating_mul(1u64 << (failures - 1).min(20)).min(BACKOFF_MAX_MS);
@@ -1914,7 +2087,7 @@ impl Node {
             let open = habitat.profile() == Profile::Open;
             let (mut files, handed) = match &spec {
                 Some(spec) if !open => hand_secrets(spec, habitat.folder(), &mut env, &mut |name| self.k.store.load_secret(name).map(Some))?,
-                _ => (Vec::new(), Vec::new()),
+                _ => (Vec::new(), guard::Handed::default()),
             };
             // and what the harness itself may write down of its sign-in goes the same way
             if !open {
@@ -1930,7 +2103,9 @@ impl Node {
         // the stand-in is kept out of the log and out of traces like a credential: it is
         // worth nothing elsewhere, and nothing about it needs to be read later
         let prepared = prepared.map(|(h, l, e, f, mut handed)| {
-            handed.extend(metered.as_ref().map(|m| m.stand_in.clone()));
+            if let Some(m) = &metered {
+                handed.add(m.stand_in.as_bytes());
+            }
             (h, l, e, f, handed)
         });
         let (habitat, lease, env, secret_files, handed) = match prepared {
@@ -2105,7 +2280,7 @@ impl Node {
         }
         // A credential handed to this session does not go into the log, in a body, a tag, a
         // seed or anywhere else a call can carry it. A safety net, not a wall: see `guard.rs`.
-        if guard::holds(&args, &self.live[at].handed) {
+        if guard::holds(&args, &self.live[at].handed.known) {
             return Reply { ok: false, value: json!({ "error": "refused: this holds a credential that was handed to this session, and no credential goes into the log", "refused": true }), notice: None, warning: None, peers: None };
         }
         let asked_timer = args.get("timer").and_then(Value::as_u64);
@@ -2126,6 +2301,7 @@ impl Node {
             max_agents: self.options.max_agents,
             files: Some(&folder),
             inspect: Some(&inspect_fn),
+            seals: crate::seal::available(),
             narrowing: Some(tools::Narrowing { sealed: &runs_sealed, sealed_bodies, scripts_sealed: self.options.profile != Profile::Plain, writes: &marked_writes, caller_sealed: self.live[at].sealed }),
         };
         // Step 4: inside the day's reserve a session wraps up: it writes its journal, arms its
@@ -2505,9 +2681,12 @@ impl Node {
     /// On an orderly shutdown stop accepting calls first, then give all harnesses one
     /// shared interval to return final usage on cancellation. No ticks or new wakes.
     /// Drop still stops stragglers and records each interruption as lost.
-    pub(crate) fn cancel_on_shutdown(&mut self) {
+    pub fn cancel_on_shutdown(&mut self) {
         use std::time::{Duration, Instant};
         self.tokens.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        // what the node finds over now ended as it did. One that ends after this look, while it
+        // is being cancelled, can still be closed as lost
+        let _ = self.reap();
         let started = Instant::now();
         let mut pending = Vec::new();
         for live in &mut self.live {

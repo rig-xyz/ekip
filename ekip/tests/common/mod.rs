@@ -1,6 +1,8 @@
 //! Helpers shared by the test files. Everything here is synthetic: no test reads a real log.
 #![allow(dead_code)]
 
+pub mod plain;
+
 use kernel::event::{Draft, Line};
 use kernel::{At, Body, Cursor, Event, Filter, Found, Identity, Kernel, Session, Setup, Stamp};
 use std::cell::Cell;
@@ -13,6 +15,7 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 /// A fresh, empty folder under the build's temporary directory. Keys and what a node has seen
 /// go to a folder beside it, never to the real state folder of whoever runs the tests.
 pub fn folder(name: &str) -> PathBuf {
+    plain::process();
     kernel::store::set_state_root(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("state-{}", std::process::id())));
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&dir);

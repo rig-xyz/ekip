@@ -396,8 +396,43 @@ pub fn detached(command: &mut Command) {
 /// The `PATH` a child gets when its body's configuration sets none.
 pub const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// How much of a child's standard error the node keeps, from the end.
+/// How much of a child's standard error the node keeps, from the end, and how much more of it, to
+/// know what that end belongs to.
 const STDERR_KEPT: usize = 2048;
+const STDERR_BEFORE: usize = 6144;
+
+/// The end of what a process wrote on its error output. What stands before it may have been the
+/// beginning of a credential, or the name that says one follows, so it starts at a whole line, and
+/// at one that belongs to no name above it. When there is none, this says so.
+#[derive(Default)]
+pub(crate) struct Tail {
+    kept: Vec<u8>,
+    dropped: bool,
+}
+
+impl Tail {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        self.kept.extend_from_slice(bytes);
+        let over = self.kept.len().saturating_sub(STDERR_KEPT + STDERR_BEFORE);
+        self.dropped |= over > 0;
+        self.kept.drain(..over);
+    }
+    pub(crate) fn text(&self) -> String {
+        let all = String::from_utf8_lossy(&self.kept);
+        if !self.dropped && all.len() <= STDERR_KEPT {
+            return all.trim().to_string();
+        }
+        let named = crate::guard::named_in(&all);
+        let mut lines = all.match_indices('\n').map(|(at, _)| at + 1).filter(|at| at + STDERR_KEPT >= all.len() && !all[*at..].trim().is_empty()).peekable();
+        if lines.peek().is_none() {
+            return "what it said is one long line, left out since a credential in it could not be told".to_string();
+        }
+        match lines.find(|at| !named.iter().any(|(from, to)| from <= at && at < to)) {
+            Some(at) => all[at..].trim().to_string(),
+            None => "the end of what it said is left out, since it may belong to a credential".to_string(),
+        }
+    }
+}
 
 impl Body for CommandBody {
     fn open(&self, opening: &Opening, habitat: &dyn Habitat) -> Result<Box<dyn Running>> {
@@ -414,7 +449,7 @@ impl Body for CommandBody {
                 let _ = stdin.write_all(input.as_bytes());
             });
         }
-        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Tail::default()));
         if let Some(mut pipe) = child.stderr.take() {
             let kept = stderr.clone();
             std::thread::spawn(move || {
@@ -423,10 +458,7 @@ impl Body for CommandBody {
                     if n == 0 {
                         break;
                     }
-                    let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
-                    kept.extend_from_slice(&chunk[..n]);
-                    let over = kept.len().saturating_sub(STDERR_KEPT);
-                    kept.drain(..over);
+                    kept.lock().unwrap_or_else(|p| p.into_inner()).add(&chunk[..n]);
                 }
             });
         }
@@ -436,7 +468,7 @@ impl Body for CommandBody {
 
 struct RunningChild {
     child: Child,
-    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Tail>>,
     ended: Option<Ended>,
 }
 
@@ -446,7 +478,7 @@ impl Running for RunningChild {
             match self.child.try_wait() {
                 Ok(None) => {}
                 Ok(Some(status)) => {
-                    let said = String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(|p| p.into_inner())).trim().to_string();
+                    let said = self.stderr.lock().unwrap_or_else(|p| p.into_inner()).text();
                     let detail = if said.is_empty() { status.to_string() } else { format!("{status}: {said}") };
                     self.ended = Some(Ended::new(status.success(), detail));
                 }
@@ -1068,6 +1100,27 @@ pub fn set_interpreters(store: &Store, all: &BTreeMap<String, Interpreter>) -> R
 #[cfg(test)]
 mod open_tests {
     use super::*;
+
+    /// The end that is kept begins at a line that belongs to no name above it.
+    #[test]
+    fn the_end_of_an_error_output_begins_where_no_credential_does() {
+        let end = |said: &str| {
+            let mut tail = Tail::default();
+            said.as_bytes().chunks(1024).for_each(|chunk| tail.add(chunk));
+            tail.text()
+        };
+        assert_eq!(end(" as it is \n"), "as it is");
+        let dots = |n: usize| ".".repeat(n);
+        for before in [0, 5_000, 20_000] {
+            assert_eq!(end(&format!("{}\n{}\nthe reason\n", dots(before), dots(3_000))), "the reason");
+            // the name is on the line that is not kept, and the value on the one that would be
+            let said = end(&format!("{}\n{} password:\nrosebud\n", dots(before), dots(3_000)));
+            assert!(!said.contains("rosebud") && said.contains("left out"), "{said}");
+            let said = end(&format!("{}\n{} token: 'a\nrosebud'\nthe reason\n", dots(before), dots(3_000)));
+            assert!(!said.contains("rosebud"), "{said}");
+        }
+        assert!(end(&dots(3_000)).contains("one long line, left out"));
+    }
 
     #[test]
     fn a_configure_request_cannot_leave_a_body_open_that_was_not() {

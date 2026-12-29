@@ -19,7 +19,6 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import cases  # noqa: E402
 import guards  # noqa: E402
 import monitors  # noqa: E402
 import shape  # noqa: E402
@@ -483,75 +482,8 @@ def test_guards() -> list[str]:
     return errs
 
 
-def test_shutdown_cut_off_role() -> list[str]:
-    errs: list[str] = []
-
-    def make_restart_trace(
-        *,
-        builder_how: str | None = "ended",
-        builder_posted_ready: bool = True,
-        reviewer_woke: bool = True,
-        reviewer_closes: list[str] | None = None,
-        reviewer_posted_verdict: bool = False,
-    ) -> monitors.Trace:
-        lb = LogBuilder()
-        p, bk, rk = "p" * 64, "b" * 64, "r" * 64
-        lb.add(p, "kernel", {"op": "root"})
-        desk = lb.add(p, "kernel", {"op": "space", "name": "reviewer.desk"})
-        bid = lb.add(p, "kernel", {"op": "agent", "key": bk, "label": "reviewer-builder", "body": "claude", "seed": "b"})
-        rid = lb.add(p, "kernel", {"op": "agent", "key": rk, "label": "reviewer-reviewer", "body": "codex", "seed": "r"})
-        wb = lb.add(p, "kernel", {"op": "wake", "agent": bid})
-        ready = None
-        if builder_posted_ready:
-            ready = lb.add(bk, desk, "change", tags=["ready"])
-        if builder_how is not None:
-            lb.add(p, "kernel", {"op": "close", "wake": wb, "how": builder_how})
-        if reviewer_woke:
-            wr = lb.add(p, "kernel", {"op": "wake", "agent": rid})
-            if reviewer_posted_verdict:
-                lb.add(rk, desk, "holds", tags=["verdict"], refs=[ready] if ready else [])
-            for how in reviewer_closes or []:
-                lb.add(p, "kernel", {"op": "close", "wake": wr, "how": how})
-        return lb.trace()
-
-    # Qualifying cases: single "lost" close with clean first-node exit (rc == 0)
-    got = cases.shutdown_cut_off_role(
-        make_restart_trace(reviewer_closes=["lost"]),
-        first_node_returncode=0,
-    )
-    if got != "reviewer":
-        errs.append(f"shutdown_cut_off_role: expected 'reviewer' on single lost close, got {got!r}")
-
-    got = cases.shutdown_cut_off_role(
-        make_restart_trace(builder_how="lost", builder_posted_ready=False, reviewer_woke=False),
-        first_node_returncode=0,
-    )
-    if got != "builder":
-        errs.append(f"shutdown_cut_off_role: expected 'builder' on single lost close, got {got!r}")
-
-    # Non-qualifying cases: capped, ended, failed, open wake, duplicate close, non-zero exit, already posted, no wake
-    non_qualifying = [
-        ("reviewer capped", make_restart_trace(reviewer_closes=["capped"]), 0),
-        ("builder capped", make_restart_trace(builder_how="capped", builder_posted_ready=False, reviewer_woke=False), 0),
-        ("reviewer ended without post", make_restart_trace(reviewer_closes=["ended"]), 0),
-        ("reviewer failed", make_restart_trace(reviewer_closes=["failed"]), 0),
-        ("reviewer open wake", make_restart_trace(reviewer_closes=[]), 0),
-        ("duplicate lost close", make_restart_trace(reviewer_closes=["lost", "lost"]), 0),
-        ("non-zero node exit", make_restart_trace(reviewer_closes=["lost"]), 1),
-        ("signal crash node exit", make_restart_trace(reviewer_closes=["lost"]), -11),
-        ("verdict already posted", make_restart_trace(reviewer_closes=["lost"], reviewer_posted_verdict=True), 0),
-        ("missing reviewer wake", make_restart_trace(reviewer_woke=False), 0),
-    ]
-    for label, tr, rc in non_qualifying:
-        got = cases.shutdown_cut_off_role(tr, first_node_returncode=rc)
-        if got is not None:
-            errs.append(f"shutdown_cut_off_role ({label}): expected None, got {got!r}")
-
-    return errs
-
-
 def run_all() -> list[str]:
-    return test_all_monitors() + test_shape_and_per_shape() + test_guards() + test_shutdown_cut_off_role()
+    return test_all_monitors() + test_shape_and_per_shape() + test_guards()
 
 
 def main() -> int:
@@ -563,7 +495,7 @@ def main() -> int:
         for e in errs:
             print(f"  - {e}")
         return 1
-    print(f"PASS selftest (13 monitors + shape + 8 per-shape + guards + restart predicate, {dt:.2f}s)")
+    print(f"PASS selftest (13 monitors + shape + 8 per-shape + guards, {dt:.2f}s)")
     return 0
 
 

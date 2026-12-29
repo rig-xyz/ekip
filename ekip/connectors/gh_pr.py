@@ -26,10 +26,15 @@ Each kind can be taken back, so none is declared `final` and a person may loosen
 (`ekip promote github pr_push --to free`):
   - an opened pull request is closed;
   - a push is reverted: a commit that undoes it is pushed on top of the branch. Nothing is
-    rewritten and nothing is forced. If later pushes changed the same lines the revert does not
+    rewritten. If later pushes changed the same lines the revert does not
     apply, and the undo is answered with `ok: false`;
   - a comment is deleted. The notice GitHub already mailed about it is not unsent.
 The connector answers `ok: true` to an undo only when the outside really changed back.
+
+A push, and the undo of one, goes through only while the branch on the remote is at the commit this
+connector last put there, which it keeps in its own state. When someone else pushed to the branch,
+took commits back, replaced or deleted it, the connector refuses the update. Fetch the branch and
+reconcile it by hand. The same goes for a pull request opened before the connector kept it.
 
 A merge (`pr_merge`, body `{"pr": "<number or address>"}`) cannot be taken back, so it is
 declared `final` and waits for a person's yes each time. The connector merges only a pull
@@ -62,9 +67,17 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+# Which repository git works on is the folder it is started in, never what the connector was
+# started with: git sets these for a hook, and with one of them a push takes its files, its commits
+# or its branch from another repository. Gone before any git or gh is started, for both.
+for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"):
+    os.environ.pop(name, None)
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# A whole commit id, of either kind of repository.
+COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # What gh prints when GitHub refuses a question because the account's hourly allowance is spent.
 RATE_LIMITED = re.compile(r"rate limit", re.IGNORECASE)
 # How often a merge looks again while GitHub has not yet worked out whether it can merge.
@@ -82,7 +95,8 @@ def run(cmd: list[str], cwd: Path | None = None, input_bytes: bytes | None = Non
 # the tree (husky, pre-commit) and an agent's diff may edit them; the connector runs unsealed,
 # with the network and the person's `gh` sign-in. So every call turns hooks off, and the
 # file-system monitor, a program the repository's config may name, with them.
-GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+# Nor does a `git replace` of the person's stand in for a commit that is on the remote.
+GIT = ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
 
 def gh_bin() -> str:
@@ -143,6 +157,17 @@ def branch_of(data: dict[str, Any], default: str) -> str:
     return branch
 
 
+def free_here(repo: Path, branch: str) -> None:
+    """Refuse a branch this repository already has: its commits may be nowhere else. Case is
+    ignored, since a file system that ignores it keeps both names in one file."""
+    refs = run([*GIT, "for-each-ref", "--format=%(refname)", "refs/heads/"], cwd=repo)
+    if refs.returncode != 0:
+        fail(f"could not check whether {branch} is a branch here: {refs.stderr.decode('utf-8', 'replace').strip()}")
+    taken = {line.lower() for line in refs.stdout.decode("utf-8", "replace").splitlines()}
+    if f"refs/heads/{branch}" in taken:
+        fail(f"{branch} is already a branch in this repository, and it was left as it is: name another branch")
+
+
 def no_base(data: dict[str, Any]) -> None:
     # C4: the base is the connector's own setting (--base, --base-branch), never the action's:
     # a base an agent chose could push local commits that were never meant for the remote
@@ -168,28 +193,123 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def commit_at(where: Path, name: str) -> str:
+    """The whole id of the commit `name` is, or "": what git is given from there on, so that no
+    branch or tag of the person's that reads the same is taken for it."""
+    got = run([*GIT, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"], cwd=where)
+    full = got.stdout.decode("utf-8", "replace").strip()
+    return full if got.returncode == 0 and COMMIT.fullmatch(full) else ""
+
+
+def short(repo: Path, commit: str) -> str:
+    got = run([*GIT, "rev-parse", "--short", commit], cwd=repo)
+    return got.stdout.decode("utf-8", "replace").strip() or commit
+
+
+def on_remote(repo: Path, remote: str, branch: str) -> str:
+    """The commit `branch` is at on the remote now, fetched. Neither a local branch, which may be
+    called `<remote>/<branch>` too, nor what was last seen of the remote: either may hold commits
+    that are not there, and a push on top would send them."""
+    ref = f"refs/remotes/{remote}/{branch}"
+    fetch = run([*GIT, "fetch", "--no-tags", remote, f"+refs/heads/{branch}:{ref}"], cwd=repo)
+    if fetch.returncode != 0:
+        there = run([*GIT, "ls-remote", "--exit-code", "--heads", remote, f"refs/heads/{branch}"], cwd=repo)
+        if there.returncode == 2:
+            fail(f"{branch} is no longer on {remote}. Nothing was sent, and it was not made again: open another pull request")
+        raise RuntimeError(f"{branch} could not be fetched from {remote}: {fetch.stderr.decode('utf-8', 'replace').strip()}")
+    full = commit_at(repo, ref)
+    if not full:
+        raise RuntimeError(f"{branch} could not be read after it was fetched from {remote}")
+    return full
+
+
+def own_tip(repo: Path, remote: str, state: dict[str, Any], branch: str) -> str:
+    """The commit `branch` is at on the remote, when it is the one this connector last put there.
+    On anything else nothing is pushed: a person's commit on top, an earlier commit, another
+    branch under the same name. What it last put there is in its own state, as `tips`."""
+    tip = on_remote(repo, remote, branch)
+    # a push whose end was not seen (a crash, a connection that broke): it did land
+    sent = state.get("sending", {}).get(branch)
+    if isinstance(sent, dict) and sent.get("commit") == tip:
+        state.setdefault("tips", {})[branch] = tip
+    last = state.get("tips", {}).get(branch)
+    if last == tip:
+        return tip
+    if not isinstance(last, str) or not COMMIT.fullmatch(last):
+        fail(
+            f"{branch} is at {tip} on {remote}, and this connector has no record of the last commit it put there. "
+            "Nothing was sent. Check the branch and change it by hand, or open another pull request"
+        )
+    if run([*GIT, "merge-base", "--is-ancestor", last, tip], cwd=repo).returncode == 0:
+        how = "has commits this connector did not put there"
+    elif run([*GIT, "merge-base", "--is-ancestor", tip, last], cwd=repo).returncode == 0:
+        how = "was taken back to an earlier commit"
+    else:
+        how = "was replaced"
+    fail(
+        f"{branch} {how}: on {remote} it is at {tip}, and this connector last put {last} there. Nothing was sent. "
+        "Look at both and settle it by hand: put the branch back to the connector's commit, or go on with it yourself"
+    )
+    return ""
+
+
+def publish(wt: Path, remote: str, branch: str, new: str, onto: str, old: str) -> None:
+    """Push the commit `new`, made on `onto`, to `branch`, only while the remote has it at `old`,
+    or, when `old` is "", while it does not have it. The remote itself compares, as it writes.
+    git's name for that is a lease, and with one it would also replace history: `new` is one
+    commit on `onto` and no other, so there is none to replace."""
+    raw = run([*GIT, "cat-file", "commit", new], cwd=wt)
+    head = raw.stdout.decode("utf-8", "replace").split("\n\n", 1)[0].splitlines()
+    if raw.returncode != 0 or [line[7:] for line in head if line.startswith("parent ")] != [onto] or old not in ("", onto):
+        raise RuntimeError(f"the new commit is not one commit on {onto}: nothing was sent")
+    ref = f"refs/heads/{branch}"
+    push = run([*GIT, "push", "--no-verify", f"--force-with-lease={ref}:{old}", remote, f"{new}:{ref}"], cwd=wt)
+    if push.returncode != 0:
+        only = f"it is still at {old[:12]}" if old else "there is no such branch"
+        raise RuntimeError(f"git push failed (it is sent to {branch} on {remote} only while {only}): {push.stderr.decode('utf-8', 'replace').strip()}")
+
+
+def sending(state: dict[str, Any], state_path: Path, branch: str, what: str, commit: str) -> None:
+    """Kept before a push, so that one that lands and is not seen to is known for the connector's."""
+    state.setdefault("sending", {})[branch] = {"what": what, "commit": commit}
+    save_state(state_path, state)
+
+
+def landed(state: dict[str, Any], branch: str, what: str, tip: str) -> bool:
+    """Is the branch at the commit `what` was sending when it stopped? Then it is not done twice."""
+    sent = state.get("sending", {}).get(branch)
+    return isinstance(sent, dict) and sent.get("what") == what and sent.get("commit") == tip
+
+
+def arrived(state: dict[str, Any], branch: str, commit: str) -> None:
+    state.setdefault("tips", {})[branch] = commit
+    state.get("sending", {}).pop(branch, None)
+
+
 def apply_diff_and_push(
     repo: Path,
     remote: str,
     branch: str,
-    base_ref: str,
+    onto: str,
+    old: str,
     diff_bytes: bytes,
     commit_msg: str,
     dry_run: bool,
-    reuse_existing_branch: bool = False,
-) -> tuple[str, str]:
-    """Returns the new commit's short and full ids."""
+    before: Callable[[str], None] = lambda commit: None,
+) -> str:
+    """One commit with the diff on the commit `onto`, pushed to `branch`. `old` is where the
+    remote has the branch, "" when this makes it. Returns the new commit's id; `before` is
+    given it just before the push.
+
+    No branch of the repository is moved: the work is done on no branch. A new one is made at the
+    commit, only if it is not there, and removed again if the push fails. A push to a branch
+    already on the remote leaves the local one, which may hold commits of its own."""
     tmp_dir = Path(tempfile.mkdtemp(prefix="ekip-gh-wt-"))
     wt = tmp_dir / "worktree"
     try:
-        start_ref = f"{remote}/{branch}" if reuse_existing_branch else base_ref
-        wt_add = run([*GIT, "worktree", "add", "--detach", str(wt), start_ref], cwd=repo)
+        wt_add = run([*GIT, "worktree", "add", "--detach", str(wt), onto], cwd=repo)
         if wt_add.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {wt_add.stderr.decode('utf-8', 'replace').strip()}")
-
-        chk = run([*GIT, "checkout", "-B", branch], cwd=wt)
-        if chk.returncode != 0:
-            raise RuntimeError(f"git checkout -B {branch} failed: {chk.stderr.decode('utf-8', 'replace').strip()}")
 
         ap = run([*GIT, "apply", "--whitespace=nowarn", "-"], cwd=wt, input_bytes=diff_bytes)
         if ap.returncode != 0:
@@ -214,13 +334,27 @@ def apply_diff_and_push(
         if cm.returncode != 0:
             raise RuntimeError(f"git commit failed: {cm.stderr.decode('utf-8', 'replace').strip()}")
 
-        sha = run([*GIT, "rev-parse", "--short", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
-        full = run([*GIT, "rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
+        full = commit_at(wt, "HEAD")
+        if not full:
+            raise RuntimeError("the new commit could not be read")
+        ref = f"refs/heads/{branch}"
+        if not old:
+            # the empty old value: only when there is no such branch
+            made = run([*GIT, "update-ref", ref, full, ""], cwd=wt)
+            if made.returncode != 0:
+                raise RuntimeError(f"{branch} could not be made: {made.stderr.decode('utf-8', 'replace').strip()}")
         if not dry_run:
-            push = run([*GIT, "push", "--no-verify", "-u", remote, branch], cwd=wt)
-            if push.returncode != 0:
-                raise RuntimeError(f"git push failed: {push.stderr.decode('utf-8', 'replace').strip()}")
-        return sha, full
+            before(full)
+            try:
+                publish(wt, remote, branch, full, onto, old)
+            except RuntimeError:
+                if not old:
+                    run([*GIT, "update-ref", "-d", ref, full], cwd=wt)
+                raise
+            if not old:
+                # a convenience, for a later `git pull` on it: without it nothing is lost
+                run([*GIT, "branch", f"--set-upstream-to=refs/remotes/{remote}/{branch}", branch], cwd=repo)
+        return full
     finally:
         run([*GIT, "worktree", "remove", "--force", str(wt)], cwd=repo)
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -251,6 +385,7 @@ def handle_apply(req: dict[str, Any], args: argparse.Namespace, state_path: Path
         branch = branch_of(data, f"ekip/{act[:12]}")
         if any(e.get("branch") == branch for e in opened(state)):
             fail(f"{branch} is already the branch of a pull request this connector opened: push to it with pr_push")
+        free_here(repo, branch)
         # second read: nor onto a branch already on the remote that this connector did not open
         check = run([*GIT, "ls-remote", "--exit-code", "--heads", args.remote, f"refs/heads/{branch}"], cwd=repo)
         if check.returncode == 0:
@@ -259,11 +394,14 @@ def handle_apply(req: dict[str, Any], args: argparse.Namespace, state_path: Path
             err = check.stderr.decode("utf-8", "replace").strip() or f"exit {check.returncode}"
             fail(f"could not check whether {branch} is on {args.remote}: {err}")
         diff_bytes = sent_bytes(req, diff_ref)
-        base_ref = args.base
+        base = commit_at(repo, args.base)
+        if not base:
+            fail(f"the connector's --base, {args.base}, is not a commit of this repository")
         title = str(data.get("title") or f"ekip: change {act[:10]}")
         pr_body = str(data.get("body") or f"Submitted by ekip action `{act}` (admitted diff `{diff_ref}`).")
 
-        sha, _ = apply_diff_and_push(repo, args.remote, branch, base_ref, diff_bytes, title, args.dry_run)
+        full = apply_diff_and_push(repo, args.remote, branch, base, "", diff_bytes, title, args.dry_run)
+        sha = short(repo, full)
         if args.dry_run:
             outside = f"dry-run:{branch}@{sha}"
             state.setdefault("prs", {})[act] = {"branch": branch, "url": outside, "sha": sha}
@@ -280,6 +418,7 @@ def handle_apply(req: dict[str, Any], args: argparse.Namespace, state_path: Path
             fail(f"gh pr create failed: {res.stderr.decode('utf-8', 'replace').strip()}")
         pr_url = res.stdout.decode("utf-8", "replace").strip().splitlines()[-1].strip()
         state.setdefault("prs", {})[act] = {"branch": branch, "url": pr_url, "sha": sha}
+        arrived(state, branch, full)
         save_state(state_path, state)
         print(json.dumps({"ok": True, "outside": pr_url}))
         return
@@ -300,8 +439,17 @@ def handle_apply(req: dict[str, Any], args: argparse.Namespace, state_path: Path
             fail(f"{branch} is not the branch of a pull request this connector opened")
         diff_bytes = sent_bytes(req, diff_ref)
         msg = str(data.get("message") or f"ekip: update {act[:10]}")
-        sha, full = apply_diff_and_push(repo, args.remote, branch, args.base, diff_bytes, msg, args.dry_run, reuse_existing_branch=True)
-        outside = f"{branch}@{sha}"
+        tip = own_tip(repo, args.remote, state, branch)
+        if landed(state, branch, f"push {act}", tip):
+            full = tip
+        else:
+            full = apply_diff_and_push(
+                repo, args.remote, branch, tip, tip, diff_bytes, msg, args.dry_run,
+                before=lambda commit: sending(state, state_path, branch, f"push {act}", commit),
+            )
+        if not args.dry_run:
+            arrived(state, branch, full)
+        outside = f"{branch}@{short(repo, full)}"
         # kept for an undo: which commit, on which branch
         state.setdefault("pushes", {})[act] = {"branch": branch, "sha": full, "outside": outside, "dry_run": bool(args.dry_run)}
         save_state(state_path, state)
@@ -422,7 +570,8 @@ COMMENT = re.compile(r"^(https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_
 
 
 def revert_push(act: str, args: argparse.Namespace, repo: Path, state: dict[str, Any], state_path: Path) -> None:
-    """Take a push back: a commit that undoes it, pushed on top of the branch as it is now."""
+    """Take a push back: a commit that undoes it, pushed on top of the branch, which is as this
+    connector left it (`own_tip`)."""
     entry = state.get("pushes", {}).get(act)
     if not isinstance(entry, dict) or not entry.get("sha") or not BRANCH.fullmatch(str(entry.get("branch", ""))):
         fail("this connector kept no record of that push: it cannot be taken back from here")
@@ -433,13 +582,16 @@ def revert_push(act: str, args: argparse.Namespace, repo: Path, state: dict[str,
         entry["reverted"] = "dry-run"
         save_state(state_path, state)
         return
-    fetch = run([*GIT, "fetch", "--no-tags", args.remote, f"+refs/heads/{branch}:refs/remotes/{args.remote}/{branch}"], cwd=repo)
-    if fetch.returncode != 0:
-        fail(f"{branch} could not be fetched from {args.remote}: {fetch.stderr.decode('utf-8', 'replace').strip()}")
+    start = own_tip(repo, args.remote, state, branch)
+    if landed(state, branch, f"undo {act}", start):
+        entry["reverted"] = start
+        arrived(state, branch, start)
+        save_state(state_path, state)
+        return
     tmp_dir = Path(tempfile.mkdtemp(prefix="ekip-gh-wt-"))
     wt = tmp_dir / "worktree"
     try:
-        add = run([*GIT, "worktree", "add", "--detach", str(wt), f"{args.remote}/{branch}"], cwd=repo)
+        add = run([*GIT, "worktree", "add", "--detach", str(wt), start], cwd=repo)
         if add.returncode != 0:
             fail(f"git worktree add failed: {add.stderr.decode('utf-8', 'replace').strip()}")
         if run([*GIT, "merge-base", "--is-ancestor", sha, "HEAD"], cwd=wt).returncode != 0:
@@ -447,12 +599,14 @@ def revert_push(act: str, args: argparse.Namespace, repo: Path, state: dict[str,
         rv = run([*GIT, *BOT, "revert", "--no-edit", sha], cwd=wt)
         if rv.returncode != 0:
             fail(f"later pushes to {branch} changed the same lines: this push cannot be taken back cleanly")
-        new = run([*GIT, "rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
-        # a plain push of one more commit: nothing is rewritten, and a branch that moved refuses it
-        push = run([*GIT, "push", "--no-verify", args.remote, f"HEAD:refs/heads/{branch}"], cwd=wt)
-        if push.returncode != 0:
-            fail(f"git push failed: {push.stderr.decode('utf-8', 'replace').strip()}")
+        new = commit_at(wt, "HEAD")
+        if not new:
+            fail("the commit that takes the push back could not be read")
+        # one more commit: nothing is rewritten, and a branch that moved refuses it
+        sending(state, state_path, branch, f"undo {act}", new)
+        publish(wt, args.remote, branch, new, start, start)
         entry["reverted"] = new
+        arrived(state, branch, new)
         save_state(state_path, state)
     finally:
         run([*GIT, "worktree", "remove", "--force", str(wt)], cwd=repo)
@@ -638,7 +792,7 @@ def main() -> None:
     parser.add_argument("--rate-limit-wait", type=int, default=600, help="Seconds without asking GitHub after it refused for the hourly limit (default: 600)")
     parser.add_argument("--merge-wait", type=float, default=2.0, help="Seconds between two looks while GitHub has not said whether a pull request can merge (default: 2)")
     parser.add_argument("--watch-pr", action="append", default=[], help="PR number or URL to poll for comments/reviews/CI (repeatable)")
-    parser.add_argument("--state", default="", help="Path to connector state JSON (default: inside $EKIP_SWARM/.ekip-gh-state.json)")
+    parser.add_argument("--state", default="", help="Path to connector state JSON (default: gh_pr_state.json in EKIP_ADAPTER_STATE or the system temporary directory if unset)")
     parser.add_argument("--dry-run", action="store_true", help="Apply & commit in a temporary worktree without pushing or calling gh")
     args = parser.parse_args()
 

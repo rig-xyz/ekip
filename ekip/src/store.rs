@@ -218,6 +218,17 @@ impl Store {
         fs::File::open(self.state.join("serving")).is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 
+    /// What the node that serves the swarm now counts the day's budget in. None: no node serves it,
+    /// or one from before 0.2.4, which does not say. That one takes `serving` and leaves in it what
+    /// an earlier node wrote, so the word counts only while its writer also holds the folder.
+    pub fn served_basis(&self) -> Option<crate::usage::Basis> {
+        let says = fs::File::open(&self.state).is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+        if !says || !self.is_served() {
+            return None;
+        }
+        clap::ValueEnum::from_str(&fs::read_to_string(self.state.join("serving")).ok()?, false).ok()
+    }
+
     fn key_path(&self, name: &str) -> Result<PathBuf> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return bad(format!("\"{name}\" is not a usable name: letters, digits, dot, dash and underscore only"));

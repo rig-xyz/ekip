@@ -130,4 +130,30 @@ fn an_open_swarm_applies_a_configure_request_at_once_and_undo_takes_it_back() {
     until("the wordy request applied", || b.json(&["body", "codex"])["caps"]["turns"] == 62);
     b.ok(&["undo", &wordy, "--as", "ada"]);
     until("the wordy request undone", || b.json(&["body", "codex"])["caps"]["turns"] == was["caps"]["turns"]);
+
+    // Two requests for one body, the second back to the value before the first. A person has one
+    // undo of each. Undoing the older one first fails, says so, and is recorded; undoing the
+    // newer one goes back to what it found, and the rest is set by hand.
+    let turns = || b.json(&["body", "codex"])["caps"]["turns"].clone();
+    let start = b.ask(&json!({ "op": "set_body", "body": "codex", "turns": 5 }));
+    until("the starting cap", || turns() == 5);
+    let older = b.ask(&json!({ "op": "set_body", "body": "codex", "turns": 40 }));
+    until("the cap raised", || turns() == 40);
+    let newer = b.ask(&json!({ "op": "set_body", "body": "codex", "turns": 5 }));
+    until("the cap as before", || turns() == 5);
+    let hold = |act: &str| b.ok(&["holds", "--json"]).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["act"] == act).unwrap_or(Value::Null);
+    until("the newer request done", || hold(&newer)["state"] == "done");
+    b.ok(&["undo", &older, "--as", "ada"]);
+    until("the undo of the older one failed", || hold(&older)["state"] == "revert_failed");
+    assert!(hold(&older)["error"].as_str().is_some_and(|e| e.contains("newest first") && e.contains("cannot be undone again")), "{}", hold(&older));
+    assert_eq!(turns(), 5);
+    let again = b.cmd(&["undo", &older, "--as", "ada"]).output().unwrap();
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already undone"), "{again:?}");
+    b.ok(&["undo", &newer, "--as", "ada"]);
+    until("the newer one undone", || hold(&newer)["state"] == "reverted");
+    assert_eq!(turns(), 40);
+    // the older one still stands: so does the one before it
+    b.ok(&["undo", &start, "--as", "ada"]);
+    until("the undo of the first failed", || hold(&start)["state"] == "revert_failed");
+    assert_eq!(turns(), 40);
 }

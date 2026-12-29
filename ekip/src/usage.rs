@@ -1,10 +1,10 @@
 //! Interpret closed-session counters without changing the signed log.
 //! ACP harnesses differ on whether input includes cached tokens.
 use crate::agent::{tokens_of, UNREPORTED_TOKENS};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Basis {
     #[default]

@@ -28,11 +28,13 @@ They read your uncommitted change in your folder, and are told not to edit it. I
 
 | Type | To |
 |---|---|
-| `ekip teams` | See who is doing what |
-| `ekip wake reviewer.builder "also handle the empty file" --in main --as ada` | Ask a role for something. What you type in the first terminal goes to ekip's own orchestrator, not to the team |
+| `ekip teams` | See who is doing what, what each role waits for or why it failed, and what the team has used |
+| `ekip wake reviewer.builder "also handle the empty file" --in main --as ada` | Ask a role for something. What you type in the first terminal goes to ekip's own orchestrator, not to the team. In a new swarm made for a team, the orchestrator and tidy agent skip their introductory sessions. Mention either in #main to start it |
 | `ekip team stop reviewer` | End the team. What was written stays, and adding it again goes on from there |
 
-Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams. A role that was cut off in the middle of its work is not started again by that alone. After `ekip up`, check `ekip teams`: if the role is still waiting for a brief it already received, wake it with a reminder (`ekip wake` as above). Its commits are kept on its branch. The separate orchestrator can also say a request is missing after the team received it: check the team before you repeat it.
+For a role that failed, `ekip teams` can quote what its harness said. The excerpt can hide long identifiers, including commit IDs and hashes, and paths that contain them.
+
+Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams. A role that was cut off in the middle of its work is woken again by itself, unless you stopped its team. It is a fresh attempt, not the old process going on: a role on a harness is told that it was cut off, given the ids of up to 20 of its most recent non-kernel events per listed interruption, and told to do only what is missing. Its commits are kept on its branch. A script or a plain command runs again without that warning and can repeat what it did outside ekip, so write it to stand a second run. A role that is cut off three times in a row waits for you, and so does one cut off before 0.2.4 first ran on this swarm's state folder: ekip reports older losses only on that first start. Use `ekip wake` as above. [More on this](recovery.md#after-a-stop-of-the-node). In a swarm that was not started for the team, the separate orchestrator can also say a request is missing after the team received it: check the team before you repeat it.
 
 **To choose what a role runs on**, say so when you add the team:
 
@@ -40,9 +42,28 @@ Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back wit
 ekip team add reviewer --with builder=codex --with reviewer=claude:opus
 ```
 
-It is `role=harness` or `role=harness:model`, with the harness's own name for the model. `ekip harness` lists the harnesses you have. Before the team is added, ekip opens a session on each and sends its model nothing. If one is signed out, or does not take the model, the role runs on another that does, and ekip says which. If none does, nothing is added. A sealed body is not asked, and a harness may still refuse once work starts: `ekip teams` then shows the role as failed. `ekip up --team` takes `--with` too, and not `--harness`.
+It is `role=harness` or `role=harness:model`, with the harness's own name for the model. `ekip harness` says which harnesses are ready on this machine, and `ekip body` which of them this swarm can use. Before adding the team, ekip probes open harnesses without sending a model prompt. It accepts a sealed body without probing it. If a harness refuses after work starts, the role stays on it. Check `ekip teams` for the last failure. If a probed one is signed out, or does not take the model, the role runs on a harness that is ready, with the default model of that harness and not the one you asked for, and ekip says which. If none is ready, nothing is added. `ekip up --team` takes `--with` too, and not `--harness`.
 
-Agents run as you, with your files and sign-ins, and spend your tokens. All teams share one budget: `ekip budget` shows it, and `ekip budget 10M/day --as ada` sets it. A team that builds and runs tests uses a lot: one small fix through `build`, two rounds with its four roles, took about 9 million tokens the one time we tried it, much of it cached reading, and `reviewer` on a one-line change under 1 million. The daily token budget is not a hard cap. Once it is spent, ekip blocks automatic model sessions, including one that would report the outcome in `#main`. A wake you cause yourself can still spend tokens. Zero-token scripts can still run. `ekip teams` shows what each role waits for, not the verdict: for `build`, look for a post tagged `verdict` in `build.desk`.
+Agents run as you, with your files and sign-ins, and spend your tokens. All teams share one budget: `ekip budget` shows it, and `ekip budget 10M/day --as ada` sets it. A swarm that `ekip up` or `ekip team add` makes starts with 50 million a day. Four of the seven teams we ran on 29 December exhausted a 5M budget. This is what each used the one time we tried it, most of it cached reading:
+
+| Team | Tokens | Time | The job |
+|---|---|---|---|
+| `reviewer` | 1.1 million | 4 minutes | Found the planted fault in a small change |
+| `debate` | 1.8 million | 4 minutes | One design question |
+| `content` | 2.6 million | 6 minutes | A post of 400 words |
+| `mesh` | 6.7 million | 12 minutes | A design that three agreed on |
+| `fanout` | 8.1 million | 16 minutes | Four documents checked against the code |
+| `hillclimb` | 8.7 million | 46 minutes, including time waiting for us | Three attempts at faster tests, target not reached |
+| `build` | about 9 million | not noted | One small fix, two rounds with its four roles |
+| `quality` | 13.4 million, and six sessions still open | 30 minutes, then we stopped it | The first areas of ekip itself |
+
+All but `build` were measured on 29 December 2026 with ekip 0.2.3, and include about 0.4 million for ekip's own two agents, which now wait for a mention. Your job will differ.
+
+When the budget is spent, the team waits, and so does the session that would report the outcome in `#main`. The screen and `ekip teams` say so, and how to raise it. Automatic model sessions can resume when budget is available if nothing else blocks them. If a session ended at a limit and the role says "a word from you", raising the budget alone does not wake it. Use `ekip wake`. The budget is not a hard cap: a session that is open goes on, and a wake you cause yourself still spends tokens. Scripts, which use none, still run.
+
+`ekip budget` shows the day: `used_with_open_sessions` adds the latest available estimates for open sessions. Use the same --budget-basis as up or serve. `ekip teams` also shows what each team used since you last added it, helpers included, as the harnesses reported it. It is a report, not a bill or a limit. A session that is open, or that reported nothing, is counted apart there, while the budget counts 100,000 tokens for one that ended without a figure.
+
+`ekip teams` does not show the verdict of a `build`: look for a post tagged `verdict` in `build.desk`.
 
 ## Which team to pick
 
@@ -63,7 +84,7 @@ Not sure? Start with `reviewer`. Add any of them the same way, and say what you 
 ekip team add debate "should the queue be a file or a table?"
 ```
 
-You can have several at once. `build` and `quality` need a git repository, and `quality` needs Python 3. On Linux, tell ekip where Python is before you add it: `ekip up --make`, then `ekip interpreter python /usr/bin/python3`. On Linux `hillclimb` has no scoreboard and its lead keeps the score; do not add it to a swarm that has a Python set, or it will wait for a scoreboard that cannot run. Stopping a team and adding it again gives it new agents: they read what was left in the team's spaces, and work that was given to one agent by name has to be given again. For a second debate, stop the team first, then add it again with the new question.
+You can have several at once. `build` and `quality` need a git repository, and `quality` needs Python 3. On Linux, tell ekip where Python is before you add it: `ekip up --make`, then `ekip interpreter python /usr/bin/python3`. On Linux the scoreboard of `hillclimb` cannot run, because ekip runs such a script sealed and can seal only on macOS. The lead is asked to keep score itself. Stopping a team and adding it again gives it new agents: they read what was left in the team's spaces, and work that was given to one agent by name has to be given again. Give mesh a question when you add it. If you left it out, run `ekip wake mesh.core "your question" --in main --as ada`. A line in the first terminal goes to the orchestrator. For a second debate, stop the team first, then add it again with the new question.
 
 ## Make a team your own
 
@@ -84,7 +105,7 @@ Export works on a team that is running or stopped, and writes to a new folder. R
 
 **Send it to someone.** The folder is all they need: they run `ekip team add` on it. A team can run scripts as you, so read one you were sent before you add it.
 
-**Propose it for everyone.** Open a pull request on ekip that adds the folder to `teams/`, with a line in `teams/index.json` and one in `ekip/src/team.rs`. Ten files and 64 KB at most.
+**Propose it for everyone.** Open a pull request on ekip that adds the folder to `teams/`, with a line in `teams/index.json` and one in `ekip/src/team.rs`. Ten files and 64 KB at most, which the checks on the pull request hold you to.
 
 ## Write one from nothing
 

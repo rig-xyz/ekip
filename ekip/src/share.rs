@@ -1857,7 +1857,7 @@ fn render_join_txt(base_url: &str, inv: &InviteRecord) -> String {
          Tools:\n\
          - room_read()                        — read tasks & verdicts\n\
          - room_post(body)                    — post a note/update\n\
-         - room_submit_patch(diff, note?)     — submit a unified git diff to the host's gated #patches space\n\
+         - room_submit_patch(diff, note?)     — submit a unified git diff to the host's #patches space, where checks run only if the host configured a gate\n\
          - room_status(patch_id?)             — check whether your patch was admitted or refused\n\n\
          ## Step 2B: Or use plain HTTP REST (works from any agent with curl)\n\
          - Read tasks:   curl -sS -H 'Authorization: Bearer <TOKEN>' {base_url}/v1/room/tasks\n\
@@ -2180,7 +2180,7 @@ impl ServerHandler for ShareMcp {
             ),
             mcp_tool(
                 "room_submit_patch",
-                "Submit a unified git diff to the host's gated #patches space.",
+                "Submit a unified git diff to the host's #patches space, where checks run only if the host configured a gate.",
                 json!({
                     "type": "object",
                     "required": ["diff"],

@@ -182,6 +182,45 @@ pub struct Names {
     records: HashMap<String, String>,
 }
 
+impl Kernel {
+    /// Who wrote a post, in which space, and its first words on one line: for the screen of this
+    /// node. None when there is no such post, when no person's key is here, and when one of them may
+    /// not read it: the space it is in, and for a post kept as a file that file too, which a post
+    /// nobody checked opens to no one (`fetchable`).
+    pub(crate) fn first_words(&self, id: &str, max: usize) -> Result<Option<(String, String, String)>> {
+        let Some(event) = self.strings("SELECT event FROM events WHERE id = ?1", &[id])?.pop() else { return Ok(None) };
+        let event: Event = serde_json::from_str(&event)?;
+        let mut people = 0;
+        for (_, key) in self.store.keys()? {
+            if self.is_person(&key)? {
+                people += 1;
+                let file = match &event.body {
+                    Body::Text(_) => true,
+                    Body::Blob(b) => self.fetchable(&key, &b.blob)?,
+                };
+                if !file || !self.can_read(&key, &event.space)? {
+                    return Ok(None);
+                }
+            }
+        }
+        if people == 0 {
+            return Ok(None);
+        }
+        let text = match &event.body {
+            Body::Text(text) => text.clone(),
+            Body::Blob(b) => match self.store.get(&b.blob)? {
+                Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                None => return Ok(None),
+            },
+        };
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = if line.chars().count() > max { format!("{}…", line.chars().take(max).collect::<String>()) } else { line };
+        let names = Names::of(self, true)?;
+        let agent = self.store.agent_keys()?.into_iter().find(|(_, key)| *key == event.by).map(|(name, _)| name);
+        Ok(Some((agent.unwrap_or_else(|| names.key(&event.by)), names.space(&event.space), words)))
+    }
+}
+
 impl Names {
     /// Every space known to this view as `(id, name)`.
     pub fn all_spaces(&self) -> Vec<(String, String)> {
