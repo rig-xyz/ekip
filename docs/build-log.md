@@ -254,9 +254,11 @@ An event that can never be allowed is left out as soon as its dependencies are p
 waiting for its turn by the clock, and what names it no longer waits for it. (Until 0.2.2 it kept
 its place. The index as it is written never knew of it, so an allowed event that named one with a
 clock far ahead sat in one place live and in another after a rebuild, and the last budget set
-could change.) Two records are judged also by what they do not name: a space an agent makes, by
-how many there are, and a promotion, by the kinds its outbox was last given. Refused, from a writer
-who holds the grant either takes, such a record keeps its turn, and the node reads the files again
+could change.) Three records are judged also by what they do not name: a space an agent makes, by
+how many there are; a promotion, by the kinds its outbox was last given; and (since 0.2.4) an open
+agent, when the giver of its writer's grant also wrote a sealed agent record for the writer's key,
+by whether the writer is a person. Refused, from a writer who holds the grant each takes, such a
+record keeps its turn, and the node reads the files again
 after a write that belongs before it. No other refused line causes that. An accepted one dated
 ahead does, and some take no grant (a timer): `review/BACKLOG.md`. (`tests/order_live.rs`)
 
@@ -4566,13 +4568,32 @@ text) is held for a person whatever its kind's tier, and is answered with `ekip 
 
 - No hook from the repository runs: every git call sets `core.hooksPath=/dev/null` and
   `core.fsmonitor=false`, and commit and push pass `--no-verify`.
-- A branch an action names matches `ekip/[a-z0-9][a-z0-9-]{0,62}` whole, and is not one already
-  on the remote that the connector did not open. An action that names a base is refused: the
-  base is the connector's own `--base`. `pr_push` goes only to the branch of a
-  pull request this connector opened, `pr_reply` only to such a pull request, and every value an
-  agent wrote reaches `gh` as `--flag=value`.
-- Only `pr_open` can be taken back (the pull request is closed). An undo of `pr_push` or
-  `pr_reply` is answered `ok: false`, and the documented set-up declares both `final`.
+- A branch an action names matches `ekip/[a-z0-9][a-z0-9-]{0,62}` whole. Only a new `pr_open`
+  requires a free local branch name (since 0.2.4), and one the remote does not have. A `pr_push`
+  leaves the local branch where it was.
+- A `pr_push` names a branch in the connector's own record of the pull requests it opened, closed ones
+  included. That is a name and says nothing of whose commits are there. So since 0.2.4 a push, and the
+  undo of one, also requires the commit: the branch is fetched to `refs/remotes/<remote>/<branch>` and
+  read by that whole name, and it must be the last commit this connector put there. A mismatch at fetch
+  reports both commit IDs. A missing branch or missing record also blocks the update. A race during
+  publication can give only Git's rejection and the expected tip.
+- The last commit is `tips.<branch>` in the connector's `gh_pr_state.json`, in the adapter's state
+  folder: this node's own, not in the log and not part of the format. A second node, or a connector
+  whose file was lost, pushes nothing to the branch. `sending.<branch>` is written before each push to
+  a branch already there, with the new commit and the action. If the remote still points to the pending commit and the same
+  action runs again before another write to that branch, the connector records success without
+  pushing again. A later write can replace the pending record. For a `pr_open` that stops there nothing is kept, and a person finishes it.
+- The push names the commit by its id, and is one the remote takes only while the branch is at the
+  commit that was fetched, or, for `pr_open`, while there is none (`--force-with-lease` with that
+  exact value). A lease allows a rewrite, so before it the new commit's own bytes must name the fetched
+  commit (for `pr_open`, the base) as its one parent. `git replace` is off in every git call.
+- Neither the connector nor the adapter that starts it passes on `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` or `GIT_COMMON_DIR` (since 0.2.4).
+- An action that names a base is refused: the base is the connector's own `--base`, local HEAD unless
+  set, and its history goes to the remote with the diff. `pr_reply` goes only to a pull request this
+  connector opened, and every value an agent wrote reaches `gh` as `--flag=value`.
+- An opened pull request is closed on undo, a push reverted by one more commit, a comment deleted. A
+  merge cannot be taken back and is declared `final`.
 
 ### The terminal of `ekip up`
 
@@ -4765,7 +4786,30 @@ JSON. Undo restores the value only while `set` is still the record in force; a l
 person's of the same value included, stays. An undo then corrects its neighbours' files, so that
 undoing several changes in any order never brings back a value that was itself undone. A file from
 an older build holds the value alone and is restored as that build did. These files are the node's
-own, not part of the format. The same check is not made for `bodies.json` and `limits.json`.
+own, not part of the format.
+
+Since 0.2.4 body and limit undo compares values. The previous maps are in `<action>` and
+`<action>.limits`, the applied maps in `<action>.applied`. Each changed entry still at its applied
+value is restored. An entry already at its earlier value is skipped. Any other value blocks the
+whole restore. A backup with no `.applied`, from an older build, is not
+restored unless there is nothing to restore: what it cannot tell apart may be a person's seal.
+
+Values alone do not tell the order: with a limit at 5, one request for 40 and a later one for 5, the
+undo of the first would find nothing to do, and the undo of the second would bring back the 40. So
+`.applied` also holds the request's place among those applied on this node (`seq`) and every body and
+limit it asked for (`named`), a value that was already there included. An undo is refused, before
+anything is written, while a later request that names a body or limit it changed is not undone.
+Requests are undone newest first; a budget or a ceiling, whose records are in the log, still in any
+order. Older backups have no recorded order among themselves. A still-standing request tracked
+since 0.2.4 blocks an older body backup if it names any body, and an older limit backup if it names
+any limit. The undo is a record in the log and there is one per request, so a refused one is final:
+the action shows as `revert_failed` with the reason, and the person sets the value by hand.
+Another request can set a limit but not unset one, nor remove a body: for those the entry is put back
+in `limits.json` or `bodies.json` from the backup, with the node stopped.
+
+A body added by a request takes nothing from another body but the project, and that only when it is
+the swarm's own folder (since 0.2.4; before, the extra read folders and any project of the first
+worker body or the orchestrator). `set_body` keeps what the same body had.
 
 ### Declarative starter folders (`starter.rs`)
 

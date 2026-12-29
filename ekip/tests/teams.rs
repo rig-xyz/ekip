@@ -2,6 +2,9 @@
 //! builds on it. Everything is offline: the harnesses are empty programs, the agents are
 //! `scripted`, and the node is the real `ekip serve`.
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use kernel::body::{self, Spec};
 use kernel::{Filter, Found, Kernel, Setup};
 use serde_json::{json, Value};
@@ -61,7 +64,7 @@ impl Bench {
         Bench { base, dir, state }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ekip"));
+        let mut command = plain::command(env!("CARGO_BIN_EXE_ekip"));
         command.args(args).current_dir(&self.dir).env("EKIP_STATE", &self.state).env("EKIP_TOOLS", self.base.join("tools")).env("PATH", format!("{}:/usr/bin:/bin", self.base.join("bin").display()));
         command
     }
@@ -240,7 +243,7 @@ impl Bench {
     /// The project as a git repository, with one commit on `main`.
     fn git(&self, args: &[&str]) -> String {
         let who = ["-c", "user.name=t", "-c", "user.email=t@users.noreply.github.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
-        let out = Command::new("git").args(who).args(args).current_dir(&self.dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = plain::command("git").args(who).args(args).current_dir(&self.dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
@@ -1425,7 +1428,7 @@ impl Bench {
     /// has them.
     fn shapes(&self, other: &Bench, team: &str) -> [Value; 2] {
         let state = |b: &Bench| b.k().store.state.display().to_string();
-        let out = Command::new(self.base.join("bin/python3"))
+        let out = plain::command(self.base.join("bin/python3"))
             .args(["-I", "-B", concat!(env!("CARGO_MANIFEST_DIR"), "/../teams/check/shape.py")])
             .args([&self.dir, &other.dir])
             .args(["--json", "--team", team, "--state-a", &state(self), "--state-b", &state(other)])

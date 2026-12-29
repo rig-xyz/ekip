@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 /// A git call in a test repository, with nothing of the person's own git setup that signs or
 /// runs hooks.
 fn git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = common::plain::command("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
@@ -670,4 +670,11 @@ fn a_worktree_that_could_not_go_when_its_agent_ended_unarmed_is_tried_again() {
     let repo = std::fs::canonicalize(&b.dir).unwrap();
     assert!(git(&repo, &["show", &format!("{}:u.txt", records(&b)[&x.id].branch)]).is_ok());
     assert!(said(&b).iter().any(|l| l.contains("removed, as its agent ended with nothing to wake it")), "{:?}", said(&b));
+}
+
+/// Started from a git hook or a rebase, the tests, the node in them and its agents do nothing to
+/// the repository they were started from.
+#[test]
+fn a_node_in_a_test_leaves_the_repository_the_tests_were_started_from() {
+    common::plain::from_a_hook("node", "an_agent_gets_its_worktree_and_its_commits_back_at_its_next_wake");
 }

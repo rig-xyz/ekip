@@ -3,12 +3,15 @@
 //! node committed for its agent. Each test has its own repository and state folder.
 #![cfg(target_os = "macos")]
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use kernel::worktree::Worktrees;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = plain::command("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])

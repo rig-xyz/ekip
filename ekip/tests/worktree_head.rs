@@ -3,12 +3,15 @@
 //! its own binary: it puts a git of its own first on the `PATH` of the whole process.
 #![cfg(target_os = "macos")]
 
+#[path = "common/plain.rs"]
+mod plain;
+
 use kernel::worktree::Worktrees;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = plain::command("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
@@ -24,7 +27,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// A git that cannot read HEAD's branch in the folder named by `flag`, and is git elsewhere.
 fn failing_git(top: &Path) -> PathBuf {
-    let real = String::from_utf8(std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let real = String::from_utf8(plain::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
     let bin = top.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let flag = top.join("flag");

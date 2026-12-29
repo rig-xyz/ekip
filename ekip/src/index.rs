@@ -10,7 +10,10 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
 /// Bump when the tables change: an index made by another version is thrown away and rebuilt.
-pub(crate) const SCHEMA: i64 = 21;
+pub(crate) const SCHEMA: i64 = 22;
+
+/// Why an open agent record is refused of a writer that may write only sealed ones.
+const ONLY_SEALED: Refusal = Refusal::Malformed("an agent recorded sealed, or a grant that comes from one, spawns only sealed agents");
 
 /// In a query over `grants`: the holder's grants still count. The key of an agent whose
 /// spawn a person undid holds grants that are valid records and count for nothing: no call
@@ -419,7 +422,7 @@ impl Kernel {
         let stands = |i: usize| {
             let r = &read[i];
             match self.check(&r.event) {
-                Err(Error::Refused(why)) if why != Refusal::NotUnderstood && !self.may_yet_stand(&r.event)? => {
+                Err(Error::Refused(why)) if why != Refusal::NotUnderstood && !self.may_yet_stand(&r.event, &why)? => {
                     self.reject(&r.event.by, r.n, &format!("not allowed: {why}"), None)?;
                     Ok(false)
                 }
@@ -457,10 +460,11 @@ impl Kernel {
     }
 
     /// May a record that is refused now still be allowed at its own place in the order? Only the
-    /// two that are judged also by what they do not name: a space, by how many its maker and all
-    /// agents have made, and a promotion, by the kinds its outbox was last given. And only when
-    /// the writer holds what either takes. All else is judged by what the record names alone.
-    fn may_yet_stand(&self, e: &Event) -> Result<bool> {
+    /// three that are judged also by what they do not name: a space, by how many its maker and all
+    /// agents have made; a promotion, by the kinds its outbox was last given; and an open agent,
+    /// by whether its writer is a person. And only when the writer holds what each takes. All else
+    /// is judged by what the record names alone.
+    fn may_yet_stand(&self, e: &Event, why: &Refusal) -> Result<bool> {
         let Body::Text(text) = &e.body else { return Ok(false) };
         Ok(match serde_json::from_str::<Op>(text) {
             Ok(Op::Space { .. }) if e.space == KERNEL_SPACE => match &e.via {
@@ -468,6 +472,14 @@ impl Kernel {
                 None => false,
             },
             Ok(Op::Promote { .. }) if e.space == KERNEL_SPACE => self.root_person(e)?,
+            // Refused for nothing but the sealed record its grant's giver wrote for the writer's
+            // key, which binds no person (`writer_sealed`): the record that names the writer one
+            // may come before this one in the order. A grant from a sealed agent, or a sealed
+            // record the writer answered, no later record lifts.
+            Ok(Op::Agent { .. }) if *why == ONLY_SEALED => match &e.via {
+                Some(via) => !self.grant(via)?.is_some_and(|g| g.sealed_only) && !self.sealed_key(&e.by)?,
+                None => false,
+            },
             _ => false,
         })
     }
@@ -927,11 +939,12 @@ impl Kernel {
                 // a child is never more open than its parent: a writer that is an agent recorded
                 // sealed writes only sealed agents, whoever's node wrote the record and whenever
                 // the log is read; nor does a key already recorded sealed get an open record
-                if !sealed && self.writer_sealed(&e.by, via.as_ref())? {
-                    return Err(Refusal::Malformed("an agent recorded sealed, or a grant that comes from one, spawns only sealed agents").into());
-                }
                 if !sealed && self.sealed_key(&key)? {
                     return Err(Refusal::Malformed("a key recorded sealed has only sealed agent records").into());
+                }
+                // last: the one refusal here that a later record may lift (`may_yet_stand`)
+                if !sealed && self.writer_sealed(&e.by, via.as_ref())? {
+                    return Err(ONLY_SEALED.into());
                 }
                 Ok(Effect::Agent { key, body, seed, label, script, model, effort, sealed, writes })
             }
