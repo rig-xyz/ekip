@@ -143,6 +143,17 @@ def branch_of(data: dict[str, Any], default: str) -> str:
     return branch
 
 
+def free_here(repo: Path, branch: str) -> None:
+    """Refuse a branch this repository already has: its commits may be nowhere else. Case is
+    ignored, since a file system that ignores it keeps both names in one file."""
+    refs = run([*GIT, "for-each-ref", "--format=%(refname)", "refs/heads/"], cwd=repo)
+    if refs.returncode != 0:
+        fail(f"could not check whether {branch} is a branch here: {refs.stderr.decode('utf-8', 'replace').strip()}")
+    taken = {line.lower() for line in refs.stdout.decode("utf-8", "replace").splitlines()}
+    if f"refs/heads/{branch}" in taken:
+        fail(f"{branch} is already a branch in this repository, and it was left as it is: name another branch")
+
+
 def no_base(data: dict[str, Any]) -> None:
     # C4: the base is the connector's own setting (--base, --base-branch), never the action's:
     # a base an agent chose could push local commits that were never meant for the remote
@@ -178,7 +189,11 @@ def apply_diff_and_push(
     dry_run: bool,
     reuse_existing_branch: bool = False,
 ) -> tuple[str, str]:
-    """Returns the new commit's short and full ids."""
+    """Returns the new commit's short and full ids.
+
+    No branch of the repository is moved: the work is done on no branch. A new one is made at the
+    commit, only if it is not there, and removed again if the push fails. A push to a branch
+    already on the remote leaves the local one, which may hold commits of its own."""
     tmp_dir = Path(tempfile.mkdtemp(prefix="ekip-gh-wt-"))
     wt = tmp_dir / "worktree"
     try:
@@ -186,10 +201,6 @@ def apply_diff_and_push(
         wt_add = run([*GIT, "worktree", "add", "--detach", str(wt), start_ref], cwd=repo)
         if wt_add.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {wt_add.stderr.decode('utf-8', 'replace').strip()}")
-
-        chk = run([*GIT, "checkout", "-B", branch], cwd=wt)
-        if chk.returncode != 0:
-            raise RuntimeError(f"git checkout -B {branch} failed: {chk.stderr.decode('utf-8', 'replace').strip()}")
 
         ap = run([*GIT, "apply", "--whitespace=nowarn", "-"], cwd=wt, input_bytes=diff_bytes)
         if ap.returncode != 0:
@@ -216,9 +227,18 @@ def apply_diff_and_push(
 
         sha = run([*GIT, "rev-parse", "--short", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
         full = run([*GIT, "rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8", "replace").strip()
+        ref = f"refs/heads/{branch}"
+        if not reuse_existing_branch:
+            # the empty old value: only when there is no such branch
+            made = run([*GIT, "update-ref", ref, full, ""], cwd=wt)
+            if made.returncode != 0:
+                raise RuntimeError(f"{branch} could not be made: {made.stderr.decode('utf-8', 'replace').strip()}")
         if not dry_run:
-            push = run([*GIT, "push", "--no-verify", "-u", remote, branch], cwd=wt)
+            what = [remote, f"HEAD:{ref}"] if reuse_existing_branch else ["-u", remote, f"{ref}:{ref}"]
+            push = run([*GIT, "push", "--no-verify", *what], cwd=wt)
             if push.returncode != 0:
+                if not reuse_existing_branch:
+                    run([*GIT, "update-ref", "-d", ref, full], cwd=wt)
                 raise RuntimeError(f"git push failed: {push.stderr.decode('utf-8', 'replace').strip()}")
         return sha, full
     finally:
@@ -251,6 +271,7 @@ def handle_apply(req: dict[str, Any], args: argparse.Namespace, state_path: Path
         branch = branch_of(data, f"ekip/{act[:12]}")
         if any(e.get("branch") == branch for e in opened(state)):
             fail(f"{branch} is already the branch of a pull request this connector opened: push to it with pr_push")
+        free_here(repo, branch)
         # second read: nor onto a branch already on the remote that this connector did not open
         check = run([*GIT, "ls-remote", "--exit-code", "--heads", args.remote, f"refs/heads/{branch}"], cwd=repo)
         if check.returncode == 0:

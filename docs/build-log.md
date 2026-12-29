@@ -4555,7 +4555,9 @@ text) is held for a person whatever its kind's tier, and is answered with `ekip 
 - No hook from the repository runs: every git call sets `core.hooksPath=/dev/null` and
   `core.fsmonitor=false`, and commit and push pass `--no-verify`.
 - A branch an action names matches `ekip/[a-z0-9][a-z0-9-]{0,62}` whole, and is not one already
-  on the remote that the connector did not open. An action that names a base is refused: the
+  on the remote that the connector did not open, nor (since 0.2.4) one already in the repository
+  the connector works in. It moves no local branch: opening makes one, and a push to a pull
+  request leaves the local one where it was. An action that names a base is refused: the
   base is the connector's own `--base`. `pr_push` goes only to the branch of a
   pull request this connector opened, `pr_reply` only to such a pull request, and every value an
   agent wrote reaches `gh` as `--flag=value`.

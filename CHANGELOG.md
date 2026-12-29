@@ -16,10 +16,12 @@ A pull request that changes what a person or an agent sees adds one line under "
 ### Fixed
 
 - An agent is no longer lost when the index is rebuilt. It could vanish, with its journal, when the key that started it had first been proposed as a sealed agent, was given the right to start agents, and only then was named a person.
+- Approving a pull request no longer moves a branch you already have. When the request named a local branch that was never pushed, the branch jumped to the new pull request, and your commits on it were left on no branch. Such a request is now refused. A push to a pull request ekip opened also leaves your local branch, and any commit you added to it, where it was.
 
 ### Upgrading
 
 - The first open builds the index again. An agent an earlier version had lost in a rebuild (see "Fixed") is back, with its journal and what it was allowed, and may wake: `ekip map` lists the agents, and is worth a look before you let the swarm go on, and `ekip undo` one you do not want. A node still on 0.2.3 or older leaves such an agent out, so two people sharing a swarm should both upgrade.
+- With the GitHub connector, a `pr_open` that names a branch your repository already has now fails and says so: ask for another name. After a `pr_push` the local branch stays where it was, so run `git pull` on it to see what was pushed.
 
 ## [0.2.3] - 2026-12-28
 
