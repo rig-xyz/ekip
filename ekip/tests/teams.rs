@@ -1047,6 +1047,59 @@ fn the_budget_shows_what_open_sessions_use_too() {
     assert!(said["closed_usage"].is_object() && said["basis"] == "total");
 }
 
+/// What a team used is what the sessions of its roles and of all they started used since it was
+/// added, those of a finished helper too, and no other team's. What is not known is counted apart.
+#[test]
+fn a_team_says_what_it_used_since_it_was_added() {
+    let b = Bench::crew("spend", &["codex"]);
+    let run = |agent: &str, used: Option<Value>| {
+        let k = b.k();
+        let key = k.store.load_agent_key(agent).unwrap();
+        let a = k.agent_of(&key.id()).unwrap().unwrap();
+        let wake = k.open_wake(&a, &key, &[], false, &kernel::lens::Caps::default()).unwrap().wake;
+        if let Some(used) = used {
+            k.close_wake(&wake, kernel::agent::How::Ended, &serde_json::from_value(used).unwrap()).unwrap();
+        }
+    };
+    let reported = |n: u64| Some(json!({ "reported_tokens": n, "reported_input": n / 2, "reported_output": n / 2, "reported_cached_read": 0 }));
+    for name in ["fanout", "debate"] {
+        b.ok(&["team", "add", name]);
+    }
+    assert!(!b.ok(&["teams"]).contains("tokens"), "nothing ran yet");
+    b.ok(&["spawn", "--name", "helper", "--body", "claude", "--seed", "one piece", "--as", "fanout.lead"]);
+    b.ok(&["spawn", "--name", "outsider", "--body", "claude", "--seed", "something else", "--as", "ada"]);
+    run("fanout.lead", reported(1_000_000));
+    run("helper", reported(400_000));
+    run("outsider", reported(7_000_000));
+    run("debate.for", reported(30_000));
+    run("orchestrator", reported(9_000_000));
+    // the helper is done, and its lead ended it
+    let k = b.k();
+    let helper = k.agent_of(&k.store.load_agent_key("helper").unwrap().id()).unwrap().unwrap();
+    k.session_as("fanout.lead").unwrap().undo(&helper.id).unwrap();
+    let t = b.team("fanout");
+    assert_eq!((&t["helpers"], &t["tokens"]["reported_total"], &t["tokens"]["sessions"], &t["open_sessions"]), (&json!(0), &json!(1_400_000), &json!(2), &json!(0)), "{t}");
+    assert_eq!((&t["roles"][0]["tokens"]["reported_total"], &t["roles"][0]["tokens"]["output"]), (&json!(1_400_000), &json!(700_000)));
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("fanout: running · 1.40M tokens, since it was added\n") && said.contains("debate: running · 30k tokens, since it was added\n"), "{said}");
+
+    // a session that reported nothing, and one that is open, are not nothing
+    run("debate.against", Some(json!({})));
+    run("debate.against", Some(json!({})));
+    run("debate.for", None);
+    let t = b.team("debate");
+    assert_eq!((&t["tokens"]["reported_total"], &t["tokens"]["unreported_sessions"], &t["open_sessions"]), (&json!(30_000), &json!(2), &json!(1)), "{t}");
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("debate: running · 30k tokens (1 session still open, 2 reported nothing), since it was added"), "{said}");
+    assert!(said.contains("no tokens reported yet (2 sessions reported nothing)"), "{said}");
+
+    // added again it is new, and counts from there
+    b.ok(&["team", "stop", "fanout"]);
+    assert_eq!(b.team("fanout")["tokens"]["reported_total"], 1_400_000, "stopped, it still says what it used");
+    b.ok(&["team", "add", "fanout"]);
+    assert_eq!(b.team("fanout")["tokens"]["sessions"], 0);
+}
+
 /// What a person reads about a team says what to do next, and what they are told to type works.
 #[test]
 fn what_is_said_of_a_team_can_be_acted_on() {

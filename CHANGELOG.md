@@ -16,6 +16,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 ### Added
 
 - When the day's token budget is spent, `ekip teams` says which roles wait for it and how to raise it, and the screen shows what each held wake was for: who posted, where, and the first words. `ekip budget` also shows what open sessions have used, which the budget already counted (`used_with_open_sessions`). `ekip teams --json` gains `budget_spent` for a team and `held_by_budget` for a role.
+- `ekip teams` shows what each team and each role used since the team was last added, with the helpers they started, finished ones too, as the harnesses reported it. Sessions that are still open or reported nothing are counted apart. `--json` gains `tokens` and `open_sessions`. It is a report, not a bill and not a limit.
 
 ### Fixed
 

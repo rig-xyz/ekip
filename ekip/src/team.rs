@@ -11,6 +11,7 @@ use crate::{prompt, NAME, WORK_SPACE};
 use kernel::agent::{label_ok, Agent, Sat, LABEL_RULE};
 use kernel::body;
 use kernel::node::UsedToday;
+use kernel::usage::{Basis, DailyUsage};
 use kernel::wake::{Config, Trigger};
 use kernel::{Body, Cursor, Error, Filter, Found, Item, Kernel, Op, Origin, Result, Rule, Session, What, KERNEL_SPACE};
 use serde_json::{json, Value};
@@ -474,13 +475,17 @@ impl Log {
     }
     /// The roles, everything they started, and everything that started, that still runs.
     fn running(&self, team: &str) -> Vec<&Agent> {
-        let mut mine: HashSet<&str> = self.roles(team).iter().map(|(_, a)| a.key.as_str()).collect();
+        let roles = self.roles(team).iter().map(|(_, a)| a.key.as_str()).collect();
+        self.started_by(roles).into_iter().filter(|a| self.live.contains(&a.id)).collect()
+    }
+    /// The agents with these keys and every one that came of them, finished or not.
+    fn started_by<'a>(&'a self, mut keys: HashSet<&'a str>) -> Vec<&'a Agent> {
         for a in &self.ever {
-            if mine.contains(a.by.as_str()) {
-                mine.insert(&a.key);
+            if keys.contains(a.by.as_str()) {
+                keys.insert(&a.key);
             }
         }
-        self.ever.iter().filter(|a| mine.contains(a.key.as_str()) && self.live.contains(&a.id)).collect()
+        self.ever.iter().filter(|a| keys.contains(a.key.as_str())).collect()
     }
 }
 
@@ -559,6 +564,42 @@ fn asked_of<'a>(fallbacks: &'a [Found], key: &str) -> Option<&'a str> {
     notice.event.tags.iter().find_map(|t| t.strip_prefix("asked:"))
 }
 
+/// What the sessions of some agents used, and how many of them are open and so not in it. An
+/// addition makes its agents afresh, so for a team this is what it used since it was last added.
+/// A script runs no model and has nothing to count, as in the day's budget.
+fn spend(sessions: &[Sat], agents: &[&Agent]) -> (DailyUsage, u64) {
+    let mine: HashSet<&str> = agents.iter().filter(|a| a.script.is_none()).map(|a| a.id.as_str()).collect();
+    let (mut tokens, mut open) = (DailyUsage::default(), 0);
+    for sat in sessions.iter().filter(|s| mine.contains(s.agent.as_str())) {
+        match sat.how {
+            Some(_) => tokens.add(&sat.usage),
+            None => open += 1,
+        }
+    }
+    (tokens, open)
+}
+
+/// The same in words, on the basis of `ekip budget` but without what that adds for a session that
+/// reported nothing: those are counted apart. Empty when no session was opened.
+fn spend_words(tokens: &DailyUsage, open: u64, basis: Basis) -> String {
+    let silent = tokens.unreported_sessions;
+    if tokens.sessions + open == 0 {
+        return String::new();
+    }
+    let mut said = match tokens.sessions - silent {
+        0 => "no tokens reported yet".to_string(),
+        _ => format!("{} tokens", short(tokens.charged(basis) - tokens.allowance)),
+    };
+    let plural = |n: u64| if n == 1 { "session" } else { "sessions" };
+    match (open, silent) {
+        (0, 0) => {}
+        (_, 0) => said.push_str(&format!(" ({open} {} still open)", plural(open))),
+        (0, _) => said.push_str(&format!(" ({silent} {} reported nothing)", plural(silent))),
+        _ => said.push_str(&format!(" ({open} {} still open, {silent} reported nothing)", plural(open))),
+    }
+    said
+}
+
 /// One team, as `ekip teams --json` prints it.
 fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
@@ -584,6 +625,7 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
         let asked = asked_of(&fallbacks, &a.key).unwrap_or(&model).to_string();
         let last = last.get(&a.id).copied();
         let why = last.map(|sat| k.why_failed(sat, &a.key)).transpose()?.flatten();
+        let (tokens, open) = spend(&sessions, &log.started_by(HashSet::from([a.key.as_str()])));
         let idle = log.live.contains(&a.id) && last.is_none_or(|sat| sat.how.is_some());
         let held = idle && held(a)?;
         let (state, waiting_for) = match last {
@@ -599,7 +641,7 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
             _ => ("waiting", Some(waits(k, a, &names)?)),
         };
         let why = why.filter(|_| state == "failed");
-        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "waiting_for": waiting_for, "held_by_budget": held }));
+        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "waiting_for": waiting_for, "held_by_budget": held, "tokens": tokens, "open_sessions": open, "spent": spend_words(&tokens, open, k.budget_basis) }));
     }
     // roles that share a model are not the separate pairs of eyes their names promise
     let runs = |r: &Value| {
@@ -615,8 +657,10 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
         }
     }
     let live = roles.iter().filter(|r| r["state"] != "stopped").count();
+    let (tokens, open) = spend(&sessions, &log.started_by(log.roles(team).iter().map(|(_, a)| a.key.as_str()).collect()));
+    let said = spend_words(&tokens, open, k.budget_basis);
     let spent = spent.filter(|_| live > 0).map(|per_day| json!({ "used": used, "per_day": per_day }));
-    Ok(json!({ "team": team, "budget_spent": spent, "state": if live > 0 { "running" } else { "stopped" }, "helpers": log.running(team).len() - live, "roles": roles }))
+    Ok(json!({ "team": team, "tokens": tokens, "open_sessions": open, "spent": said, "budget_spent": spent, "state": if live > 0 { "running" } else { "stopped" }, "helpers": log.running(team).len() - live, "roles": roles }))
 }
 
 /// A count of tokens as a person reads it.
@@ -632,7 +676,8 @@ fn print(teams: &[Value], person: &str) {
     let text = |v: &Value| prompt::for_terminal(v.as_str().unwrap_or_default());
     for t in teams {
         let helpers = t["helpers"].as_u64().filter(|n| *n > 0).map(|n| format!(", with {n} helpers")).unwrap_or_default();
-        println!("{}: {}{helpers}", text(&t["team"]), text(&t["state"]));
+        let spent = |v: &Value, when: &str| v["spent"].as_str().filter(|s| !s.is_empty()).map(|s| format!(" · {s}{when}")).unwrap_or_default();
+        println!("{}: {}{helpers}{}", text(&t["team"]), text(&t["state"]), spent(t, ", since it was added"));
         for r in t["roles"].as_array().into_iter().flatten() {
             let asked = if r["asked_model"] == r["model"] { String::new() } else { format!(", asked for {}", text(&r["asked_model"])) };
             let same = match (r["role"].as_str(), r["same_model_as"].as_str()) {
@@ -645,7 +690,7 @@ fn print(teams: &[Value], person: &str) {
                 (None, Some(waits)) => format!(": {}", prompt::for_terminal(waits)),
                 (Some(why), Some(waits)) => format!(": {}. The terminal where {NAME} runs says more. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits)),
             };
-            println!("  {:<12} {}{asked}{same} · {}{waits}", text(&r["role"]), with_model(&text(&r["body"]), Some(&text(&r["model"]))), text(&r["state"]));
+            println!("  {:<12} {}{asked}{same} · {}{waits}{}", text(&r["role"]), with_model(&text(&r["body"]), Some(&text(&r["model"]))), text(&r["state"]), spent(r, ""));
         }
         if let (Some(used), Some(per_day)) = (t["budget_spent"]["used"].as_u64(), t["budget_spent"]["per_day"].as_u64()) {
             let more = used.max(per_day).saturating_mul(2).div_ceil(1_000_000).max(1);
