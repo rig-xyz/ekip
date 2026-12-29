@@ -218,6 +218,13 @@ impl Store {
         fs::File::open(self.state.join("serving")).is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 
+    /// What the node that serves the swarm now counts the day's budget in. None: no node serves it,
+    /// or one from before 0.2.4, which does not say.
+    pub fn served_basis(&self) -> Option<crate::usage::Basis> {
+        let said = fs::read_to_string(self.state.join("serving")).ok().filter(|_| self.is_served())?;
+        clap::ValueEnum::from_str(&said, false).ok()
+    }
+
     fn key_path(&self, name: &str) -> Result<PathBuf> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return bad(format!("\"{name}\" is not a usable name: letters, digits, dot, dash and underscore only"));

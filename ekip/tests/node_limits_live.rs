@@ -43,6 +43,7 @@ fn live_sessions_are_read_and_bad_or_oversized_files_are_empty() {
     let one = LiveSession {
         progress: Default::default(),
         budget_estimate: Some(5),
+        budget_basis: Default::default(),
         wake: "w1".into(),
         agent: "a1".into(),
         key: "k1".into(),

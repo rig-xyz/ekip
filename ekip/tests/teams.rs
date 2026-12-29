@@ -404,7 +404,14 @@ fn a_swarm_started_for_a_team_is_quiet_about_everything_else() {
     let k = b.k();
     let page = |name: &str| kernel_seed(&k, name);
     assert!(page("orchestrator").contains("started for a team") && !page("orchestrator").contains("greet the person"), "{}", page("orchestrator"));
-    assert!(page("gardener").contains("Nothing wakes you before") && !page("gardener").contains("just created"), "{}", page("gardener"));
+    assert!(page("gardener").contains("your first wake is a person's mention of you") && !page("gardener").contains("just created"), "{}", page("gardener"));
+    // an agent that names them wakes neither: only a person starts what costs tokens
+    for name in ["orchestrator", "gardener"] {
+        let key = k.store.load_agent_key(name).unwrap().id();
+        k.session_as("reviewer.builder").unwrap().emit(&k.space_id("main").unwrap(), "look at this", &[], &[kernel::lens::mention(&key)], None, None).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((b.wakes("orchestrator"), b.wakes("gardener")), (0, 0));
     // a line typed in the terminal is a person's, and names the one it is for
     for (name, other) in [("orchestrator", 0), ("gardener", 1)] {
         let key = k.store.load_agent_key(name).unwrap().id();
@@ -987,6 +994,25 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
     assert!(said("dropped").contains("the reason") && said("its-own").contains("refused with Authorization: Bearer [taken out"), "{} {}", said("dropped"), said("its-own"));
 }
 
+/// A node that counts the budget in other tokens than the total says which, and `ekip teams` holds
+/// the budget against what the node counts, whatever it was asked to show.
+#[test]
+fn the_budget_is_what_the_node_counts() {
+    let b = Bench::crew("other-basis", &["codex"]);
+    let log = std::fs::File::create(b.base.join("serve.txt")).unwrap();
+    let _node = Node(b.command(&["serve", "--habitat", "plain", "--window", "0", "--jitter", "0", "--budget-basis", "output"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    until("the node serves", || std::fs::read_to_string(b.base.join("serve.txt")).unwrap().contains("serving http"));
+    let read = |args: &[&str]| b.run(args).1;
+    let plain = read(&["budget"]);
+    assert!(plain.contains("\"node_basis\":\"output\"") && plain.contains("`ekip budget --budget-basis output` shows what it counts"), "{plain}");
+    assert!(!read(&["budget", "--budget-basis", "output"]).contains("shows what it counts"));
+    until("a session that counts is over", || b.k().wakes().unwrap().iter().any(|w| w.closed.is_some()));
+    b.ok(&["budget", "50k/day", "--as", "ada"]);
+    b.ok(&["team", "add", "reviewer"]);
+    until("it is held", || b.team("reviewer")["budget_spent"]["basis"] == "output");
+    assert!(b.ok(&["teams"]).contains("budget is spent (100k of 50k output tokens)"));
+}
+
 /// What a role falls back to is the harness the fewest other roles of its team are on.
 #[test]
 fn a_role_falls_back_to_the_harness_the_fewest_others_are_on() {
@@ -1130,7 +1156,7 @@ fn a_spent_budget_is_said_where_a_person_looks() {
     assert!(t["roles"].as_array().unwrap().iter().all(|r| r["state"] == "waiting" && r["waiting_for"].as_str().unwrap().contains("the day's budget")), "{t}");
     assert_eq!((&t["budget_spent"]["used"], &t["budget_spent"]["per_day"]), (&json!(100_000), &json!(50_000)));
     let said = b.ok(&["teams"]);
-    assert!(said.contains("waiting: the day's budget, which is spent") && said.contains("budget is spent (100k of 50k tokens)") && said.contains("`ekip budget 1M/day --as ada`"), "{said}");
+    assert!(said.contains("waiting: the day's budget, which is spent") && said.contains("The day's token budget is spent (100k of 50k). To raise it, run `ekip budget 1M/day --as ada`. Automatic model sessions can resume when budget is available if nothing else blocks them."), "{said}");
     let screen = || std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
     until("the notice quotes the post", || screen().contains("reviewer.reviewer is not started, as the day's budget is spent. What waits for it: a post by reviewer.builder in reviewer.desk: \"The flag is in src/lib.rs\""));
     until("and says what is no post", || screen().contains("reviewer.builder is not started, as the day's budget is spent. What waits for it: its first session"));

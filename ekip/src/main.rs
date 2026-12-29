@@ -632,7 +632,7 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Zero-trust shared room & invite links: let teammates (`ekip join`) or ANY external agent (`join.txt` + remote MCP/REST) contribute into your gated `#patches` space
+    /// Zero-trust shared room & invite links: let teammates (`ekip join`) or ANY external agent (`join.txt` + remote MCP/REST) contribute into your `#patches` space, where checks run only if the host configured a gate
     Share {
         #[command(subcommand)]
         action: ShareCmd,
@@ -1711,7 +1711,7 @@ const FIRST_WAKES: [(&str, &str); 2] = [
     ),
     (
         "1. On your first wake (just created), do NOT post in {main} (let the orchestrator greet). Call inspect once, record a brief baseline in your journal (ready bodies, repo state), subscribe with no timer (a filter on mentions of you, in {main}), and end.",
-        "1. Nothing wakes you before the first mention of you in {main}: start at step 2 then. Before you end, always subscribe with no timer (a filter on mentions of you, in {main}).",
+        "1. This swarm was started for a team, and your first wake is a person's mention of you: start at step 2 then. Before you end, always subscribe with no timer (a filter on mentions of you, in {main}).",
     ),
 ];
 /// A built-in page, as it is in a swarm that was started for a team or not.
@@ -1763,6 +1763,18 @@ fn pulls_here(project: &std::path::Path, open: bool) -> bool {
     }
     let out = std::process::Command::new("git").arg("-C").arg(project).args(["remote", "get-url", "origin"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
     out.is_ok_and(|o| o.status.success() && is_github_url(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// What the starter's page says of scripts: whether a Python is here, and whether this system can
+/// seal one, which is the only way a script agent runs.
+fn scripts_words(python: bool, seals: bool, referee: &str, scoreboard: &str) -> String {
+    match (python, seals) {
+        (true, true) => format!(
+            "You can also make tools for yourself. create_space makes a space you hold and may pass on. A script body is a small module with no model: spawn with \"script\" (the id of an event whose body is the script) and \"interpreter\": \"python\" in place of a body. It runs sealed, with no network but the kernel, for at most a minute at a time. It reads on standard input one JSON object with mcp.url, mcp.token and its digest, and calls the kernel by POSTing JSON-RPC (method tools/call) to mcp.url with the header Authorization: Bearer and the token. The event {referee} in {{work}} is a count referee, and {scoreboard} is a hill-climbing scoreboard. To replace a module, spawn the new one and undo the old."
+        ),
+        (true, false) => "You can also make a space you hold and may pass on, with create_space. You can watch a command here, but cannot spawn a sealed script agent. Do the scoring yourself.".to_string(),
+        (false, _) => "You can also make a space you hold and may pass on, with create_space. Script bodies are off on this node: no interpreter is declared.".to_string(),
+    }
 }
 
 /// Hill-climbing scoreboard script module stored in `work` alongside `referee.py`.
@@ -1948,12 +1960,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         let avail_interps: Vec<String> = python.as_ref().map(|_| vec!["python".to_string()]).unwrap_or_default();
         pack.check_bodies_and_interpreters(&avail_bodies, &avail_interps)?;
     }
-    let scripts = |referee: &str, scoreboard: &str| match &python {
-        Some(_) => format!(
-            "You can also make tools for yourself. create_space makes a space you hold and may pass on. A script body is a small module with no model: spawn with \"script\" (the id of an event whose body is the script) and \"interpreter\": \"python\" in place of a body. It runs sealed, with no network but the kernel, for at most a minute at a time. It reads on standard input one JSON object with mcp.url, mcp.token and its digest, and calls the kernel by POSTing JSON-RPC (method tools/call) to mcp.url with the header Authorization: Bearer and the token. The event {referee} in {{work}} is a count referee, and {scoreboard} is a hill-climbing scoreboard. To replace a module, spawn the new one and undo the old."
-        ),
-        None => "You can also make a space you hold and may pass on, with create_space. Script bodies are off on this node: no interpreter is declared.".to_string(),
-    };
+    let scripts = |referee: &str, scoreboard: &str| scripts_words(python.is_some(), kernel::seal::available(), referee, scoreboard);
     let pulls_on = pulls_here(&project, open);
     let make_fill = |main_id: &str, work_id: &str, config_id: &str, referee: &str, scoreboard: &str, topologies: &str, hillclimb: &str, pulls: &str, configure: &str| {
         let pulls = if pulls_on { PULLS_LINE.replace("{pulls_id}", pulls) } else { String::new() };
@@ -2085,13 +2092,13 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
     let orchestrator = me.spawn_labelled(Some("orchestrator"), Some("orchestrator"), &seed, "orchestrator", &gives, None)?;
     // 0.2.4: a swarm started for a team opens no session of ekip's own agents until they are
     // spoken to: the person asked for the team, and pays for each
-    let speak_first = |name: &str, origin: Option<kernel::Origin>| -> Result<()> {
+    let speak_first = |name: &str| -> Result<()> {
         let key = k.store.load_agent_key(name)?;
-        let named = Filter { spaces: vec![main.clone()], tags: vec![kernel::lens::mention(&key.id())], origin, ..Filter::default() };
+        let named = Filter { spaces: vec![main.clone()], tags: vec![kernel::lens::mention(&key.id())], origin: Some(kernel::Origin::Person), ..Filter::default() };
         k.session(key).wakes_on(&named).map(drop)
     };
     if team {
-        speak_first("orchestrator", Some(kernel::Origin::Person))?;
+        speak_first("orchestrator")?;
     }
     // step 6d/6i: passable space creation so the orchestrator can promote sub-leads with sub-spaces
     let create_cap = starter_pack.as_ref().map_or(16, starter::LoadedStarter::orchestrator_create_spaces);
@@ -2120,7 +2127,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         // The label stays "gardener": it is written in the log and older builds look for it. Only the display says "tidy".
         me.spawn_labelled(Some("gardener"), Some("gardener"), &g_seed, "orchestrator", &g_gives, None)?;
         if team {
-            speak_first("gardener", None)?;
+            speak_first("gardener")?;
         }
         // The health check itself is a script on a timer: no model turn while all is well. It
         // posts in the main space only when the set of problems changes. Without python it is off,
@@ -3499,10 +3506,14 @@ fn run(cli: &Cli) -> Result<()> {
             println!("{}", terminal_json(&serde_json::to_string(&body::interpreters(&k.store)?[name])?));
         }
         Command::Budget { amount: None, budget_basis, .. } => {
-            let used = kernel::node::UsedToday::read(&k, &k.sessions()?, now_ms())?;
+            let used = kernel::node::UsedToday::read(&k, now_ms(), *budget_basis)?;
             let closed = used.closed.charged(*budget_basis);
-            let all = used.all(*budget_basis);
-            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": closed, "closed_usage": used.closed, "used_by_finished_sessions": closed, "used_by_open_sessions": used.open, "used_with_open_sessions": all, "open_sessions": used.open_sessions, "open_sessions_with_no_figure": used.open_silent }).to_string()));
+            let all = used.all();
+            let node = k.store.served_basis();
+            if let Some(node) = node.filter(|node| node != budget_basis) {
+                eprintln!("{NAME}: these figures are in {} tokens, and the node that runs here holds the budget against {} tokens: `{NAME} budget --budget-basis {}` shows what it counts", budget_basis.label(), node.label(), node.label());
+            }
+            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": closed, "closed_usage": used.closed, "used_by_finished_sessions": closed, "used_by_open_sessions": all.map(|_| used.open), "used_with_open_sessions": all, "open_sessions": used.open_sessions, "open_sessions_with_no_figure": used.open_silent, "open_sessions_on_another_basis": used.open_other, "node_basis": node }).to_string()));
         }
         Command::Budget { amount: Some(amount), who, .. } => {
             let who = who.clone().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "me".to_string());
@@ -3734,7 +3745,7 @@ struct ShareStartArgs {
     /// Host space to mirror person-authored tasks from (required; created if absent, e.g. `--space ext-backlog`)
     #[arg(long)]
     space: String,
-    /// Host gated space to bridge guest patches into
+    /// Host space to bridge guest patches into. Checks run there only if the host configured a gate
     #[arg(long, default_value = "patches")]
     patches: String,
     /// Short title shown on the landing page and `join.txt`
@@ -4073,6 +4084,14 @@ mod private_here_tests {
         assert!(!cut);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, vec![PathBuf::from("app/.env")]);
+    }
+
+    #[test]
+    fn the_starter_offers_script_agents_only_where_they_can_run() {
+        let says = |python, seals| super::scripts_words(python, seals, "R", "S");
+        assert!(says(true, true).contains("spawn with \"script\""));
+        assert!(says(true, false).contains("You can watch a command here, but cannot spawn a sealed script agent. Do the scoring yourself."));
+        assert!(!says(true, false).contains("spawn with") && !says(false, false).contains("spawn with"));
     }
 
     #[test]

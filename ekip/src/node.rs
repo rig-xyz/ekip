@@ -13,6 +13,7 @@ use crate::meter::{Ledger, Prices};
 use crate::model::{Ask, Forward, Metering, Models};
 use crate::proxy::{Connect, Egress, Lease};
 use crate::seal::{Policy, Sealed};
+use crate::usage::{Basis, DailyUsage};
 use crate::wake::{self, Config, Trigger, Waiting};
 use crate::worktree::Worktrees;
 use crate::{guard, inside, prompt, tools, Error, Result};
@@ -466,6 +467,9 @@ pub struct LiveSession {
     /// Provisional, in the running node's budget units. Not a close record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_estimate: Option<u64>,
+    /// 0.2.4: what those units are.
+    #[serde(default)]
+    pub budget_basis: Basis,
     pub wake: String,
     pub agent: String,
     pub key: String,
@@ -487,39 +491,48 @@ pub fn read_live(state: &Path) -> Vec<LiveSession> {
     std::fs::read(&path).ok().filter(|b| b.len() < 256 << 10).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// The sessions among `sessions` that are open, as the node last described them.
-pub fn open_now(k: &Kernel, sessions: &[crate::agent::Sat]) -> Vec<LiveSession> {
-    let mut live = read_live(&k.store.state);
-    live.retain(|row| sessions.iter().any(|s| s.how.is_none() && s.agent == row.agent && s.wake == row.wake));
-    live
-}
-
 /// What the day's budget is held against: the tokens of the sessions that are over, and an estimate
-/// for those still open.
+/// for those still open. With it, the sessions it was read from.
 pub struct UsedToday {
-    pub closed: crate::usage::DailyUsage,
+    pub sessions: Vec<crate::agent::Sat>,
+    /// The open ones, as the node last described them.
+    pub live: Vec<LiveSession>,
+    pub closed: DailyUsage,
+    pub basis: Basis,
     pub open: u64,
-    /// The open sessions of agents that run on a model, and how many of them gave no figure yet.
+    /// The open sessions of agents that run on a model, how many of them gave no figure yet, and
+    /// how many gave one in other units than `basis`: that one is not added.
     pub open_sessions: u64,
     pub open_silent: u64,
+    pub open_other: u64,
 }
 
 impl UsedToday {
-    pub fn read(k: &Kernel, sessions: &[crate::agent::Sat], now: u64) -> Result<UsedToday> {
-        let scripts: HashSet<String> = k.agents_ever()?.into_iter().filter(|a| a.script.is_some()).map(|a| a.id).collect();
-        let live = open_now(k, sessions);
-        let mut used = UsedToday { closed: k.usage_today(now)?, open: 0, open_sessions: 0, open_silent: 0 };
-        for sat in sessions.iter().filter(|s| s.how.is_none() && !scripts.contains(&s.agent)) {
-            used.open_sessions += 1;
-            match live.iter().find(|l| l.wake == sat.wake).and_then(|l| l.budget_estimate).filter(|n| *n > 0) {
-                Some(n) => used.open = used.open.saturating_add(n),
-                None => used.open_silent += 1,
+    pub fn read(k: &Kernel, now: u64, basis: Basis) -> Result<UsedToday> {
+        UsedToday::with(k, now, basis, read_live(&k.store.state))
+    }
+
+    /// `live` is read before, and what is open and what is over at one moment after it: a session
+    /// that ends in between is over, and counted once.
+    pub fn with(k: &Kernel, now: u64, basis: Basis, mut live: Vec<LiveSession>) -> Result<UsedToday> {
+        let (sessions, closed, agents) = k.batch(|| Ok((k.sessions()?, k.usage_today(now)?, k.agents_ever()?)))?;
+        let scripts: HashSet<&str> = agents.iter().filter(|a| a.script.is_some()).map(|a| a.id.as_str()).collect();
+        live.retain(|row| sessions.iter().any(|s| s.how.is_none() && s.agent == row.agent && s.wake == row.wake));
+        let (mut open, mut open_sessions, mut open_silent, mut open_other) = (0u64, 0, 0, 0);
+        for sat in sessions.iter().filter(|s| s.how.is_none() && !scripts.contains(s.agent.as_str())) {
+            open_sessions += 1;
+            match live.iter().find(|l| l.wake == sat.wake).and_then(|l| Some((l.budget_estimate?, l.budget_basis))) {
+                Some((n, of)) if of == basis => open = open.saturating_add(n),
+                Some(_) => open_other += 1,
+                None => open_silent += 1,
             }
         }
-        Ok(used)
+        Ok(UsedToday { sessions, live, closed, basis, open, open_sessions, open_silent, open_other })
     }
-    pub fn all(&self, basis: crate::usage::Basis) -> u64 {
-        self.closed.charged(basis).saturating_add(self.open)
+
+    /// None when an open session counts in other units, and the sum would be of neither.
+    pub fn all(&self) -> Option<u64> {
+        (self.open_other == 0).then(|| self.closed.charged(self.basis).saturating_add(self.open))
     }
 }
 
@@ -627,6 +640,9 @@ impl Node {
         if only.try_lock().is_err() {
             return Err(Error::Bad("a node is already running for this swarm on this account".into()));
         }
+        // 0.2.4: what this node counts the day's budget in, for who asks from another terminal
+        only.set_len(0)?;
+        std::io::Write::write_all(&mut &only, k.budget_basis.label().as_bytes())?;
         for wake in k.wakes()? {
             if wake.closed.is_none() {
                 // what the proxy counted for it, when it counted anything
@@ -1238,8 +1254,11 @@ impl Node {
             if used >= per_day {
                 let script_agents: std::collections::HashSet<String> = self.k.agents()?.into_iter().filter(|a| a.script.is_some()).map(|a| a.id).collect();
                 let by_person = |w: &Waiting| w.triggers.iter().any(|t| matches!(t, Trigger::Event { person: true, .. }));
-                let due: Vec<&Waiting> = waiting.iter().filter(|w| plan.start.contains(&w.agent) || w.due.is_some_and(|at| at <= now)).collect();
-                let held: Vec<&Waiting> = due.into_iter().filter(|w| !script_agents.contains(&w.agent) && !by_person(w)).collect();
+                // what would open now: due by this turn's plan, which may have moved a wake or
+                // cancelled one whose reason is gone
+                let at = |w: &Waiting| plan.schedule.iter().find(|(agent, _)| *agent == w.agent).map(|(_, at)| *at).or(w.due);
+                let due = |w: &Waiting| !plan.cancel.contains(&w.agent) && at(w).is_some_and(|at| at <= now) && w.triggers.iter().any(|t| t.fired(now, &self.options.wake));
+                let held: Vec<&Waiting> = waiting.iter().filter(|w| due(w) && !script_agents.contains(&w.agent) && !by_person(w)).collect();
                 plan.start.retain(|a| !held.iter().any(|w| w.agent == *a));
                 if self.told_budget != Some(day.start) {
                     self.told_budget = Some(day.start);
@@ -1282,7 +1301,8 @@ impl Node {
         let Some((_, key)) = self.k.agent(agent)? else { return Ok(()) };
         let name = self.k.store.agent_keys()?.into_iter().find(|(_, id)| *id == key).map_or_else(|| key[..key.len().min(8)].to_string(), |(name, _)| name);
         let posts: Vec<&String> = fired.iter().filter_map(|t| if let Trigger::Event { id, .. } = t { Some(id) } else { None }).collect();
-        let about = match (posts.last().map(|id| self.k.first_words(id, FIRST_WORDS)).transpose()?.flatten(), fired.last()) {
+        // a post that cannot be shown, damaged or not the person's to read, is not named, and stops nothing
+        let about = match (posts.last().and_then(|id| self.k.first_words(id, FIRST_WORDS).ok().flatten()), fired.last()) {
             (Some((by, space, words)), _) => About::Post { by, space, words, more: posts.len() - 1 },
             (None, Some(Trigger::Spawn)) => About::Other("its first session"),
             (None, Some(Trigger::Timer { .. })) => About::Other("its timer, which has run out"),
@@ -1306,6 +1326,7 @@ impl Node {
                 LiveSession {
                     progress: act.progress,
                     budget_estimate: l.running.budget_tokens(self.k.budget_basis),
+                    budget_basis: self.k.budget_basis,
                     wake: l.wake.clone(),
                     agent: l.agent.id.clone(),
                     key: l.agent.key.clone(),
@@ -2272,6 +2293,7 @@ impl Node {
             max_agents: self.options.max_agents,
             files: Some(&folder),
             inspect: Some(&inspect_fn),
+            seals: crate::seal::available(),
             narrowing: Some(tools::Narrowing { sealed: &runs_sealed, sealed_bodies, scripts_sealed: self.options.profile != Profile::Plain, writes: &marked_writes, caller_sealed: self.live[at].sealed }),
         };
         // Step 4: inside the day's reserve a session wraps up: it writes its journal, arms its

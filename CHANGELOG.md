@@ -15,16 +15,16 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ### Added
 
-- When the day's token budget is spent, `ekip teams` says which roles wait for it and how to raise it, and the screen shows what each held wake was for: who posted, where, and the first words. `ekip budget` also shows what open sessions have used, which the budget already counted (`used_with_open_sessions`). `ekip teams --json` gains `budget_spent` for a team and `held_by_budget` for a role.
+- When the day's token budget is spent, `ekip teams` says which roles wait for it and how to raise it, and the screen says what each held wake was for. When permitted, the screen quotes the latest post behind a held wake. In `ekip budget`, `used_with_open_sessions` adds the latest available estimates for open sessions. Use the same --budget-basis as up or serve: ekip says so when they differ. `ekip teams --json` gains `budget_spent` for a team and `held_by_budget` for a role.
 - `ekip teams` shows what each team and each role used since the team was last added, with the helpers they started, finished ones too, as the harnesses reported it. Sessions that are still open or reported nothing are counted apart. `--json` gains `tokens` and `open_sessions`. It is a report, not a bill and not a limit.
 
 ### Changed
 
-- In a `debate` each side makes its best case, with evidence, before it may give way, and the side that gives way names the point that decided it. The second side used to be free to agree in its first answer.
+- The debate pages now ask both sides to argue before conceding, and the side that gives way to name the point that decided it. The second side used to be free to agree in its first answer.
 
 ### Fixed
 
-- A role that fails says why in `ekip teams`, in the words of its harness, and still does after the terminal where ekip ran is closed: for example a harness that takes a model when the team is added and is refused it once work starts. Until now those words were only on that screen.
+- When a failed session leaves a harness message, `ekip teams` can show an excerpt after the terminal closes. Signed-out sessions omit that detail. Credentials ekip handed to the session, and text that looks like one, are taken out before the message is kept or shown.
 - An agent whose session was cut off because ekip stopped or crashed is woken again by `ekip up`, with nobody typing `ekip wake`. This closes the known issue of 0.2.3 about a team's role. What to know:
   - It is a fresh attempt, not the old process going on. An agent that runs on a harness is told that it was cut off, given the ids of up to 20 of its most recent non-kernel events per listed interruption, and told to do only what is missing. What it was shown is built again within today's limits and permissions, so it can differ.
   - Scripts and plain commands run again without that warning, and can repeat what they did outside ekip. Write them so that a second run does no harm.
@@ -32,9 +32,10 @@ A pull request that changes what a person or an agent sees adds one line under "
   - It counts from the first time 0.2.4 runs on this swarm's state folder: what was cut off before that waits for you. If you go back to 0.2.3 and return, what was cut off in between is woken again.
   - A session that finishes just as ekip stops can still be taken as cut off, and be woken once more.
   - An agent waiting for another attempt counts toward the active-agent limit only if it still has a live subscription. If another agent takes its place, the count can exceed the limit when it wakes.
-- A swarm that `ekip team add` or `ekip up --team` starts runs the team and nothing else that costs tokens. ekip's own orchestrator and tidy agent, which used about 180,000 tokens each before the team had done anything, open no session until you write to them in `#main`, and the orchestrator no longer greets you there with offers of its own.
-- A team whose script runs on Python, such as `quality`, says that Python is missing before a swarm is made or a harness is opened, and gives the commands that name it.
-- On Linux an agent that asks for a script, such as the lead of `hillclimb`, is told at once that scripts cannot run there and to do that work itself. It used to wait for a scoreboard that never came.
+- In a new swarm made for a team, the orchestrator and tidy agent skip their introductory sessions. Mention either in #main to start it. Those sessions used about 180,000 tokens each before the team had done anything.
+- A team whose script runs on Python, such as `quality`, says that no Python is declared before a swarm is made or a harness is opened, and gives the commands that declare it.
+- On systems without sealing, a request to spawn a script agent now fails immediately and tells the caller to do the work itself. The starter's page there no longer offers script agents.
+- The help of `ekip share` and what guests are told no longer promise that `#patches` is gated: checks run there only if the host configured a gate.
 
 ## [0.2.3] - 2026-12-28
 

@@ -2054,9 +2054,8 @@ fn tally_tokens(sessions: &[Sat], basis: Basis) -> HashMap<String, AgentTokens> 
 // A node can close a wake and start its successor before replacing live.json.
 // Read the file first, then take the open wakes and the closed charges together.
 fn session_usage(k: &Kernel, now: u64) -> Result<(Vec<Sat>, Vec<LiveSession>, DailyUsage)> {
-    let (sessions, usage) = k.batch(|| Ok((k.sessions()?, k.usage_today(now)?)))?;
-    let live = kernel::node::open_now(k, &sessions);
-    Ok((sessions, live, usage))
+    let used = kernel::node::UsedToday::read(k, now, k.budget_basis)?;
+    Ok((used.sessions, used.live, used.closed))
 }
 
 /// Pulse's view of the sessions: open ones and those closed inside its horizon, each with what
@@ -4962,6 +4961,7 @@ mod tests {
         let make_live = |key8: &str| LiveSession {
             progress: Default::default(),
             budget_estimate: None,
+            budget_basis: Default::default(),
             agent: key8.repeat(8),
             key: key8.repeat(8),
             label: Some(long_label.into()),
@@ -5568,6 +5568,7 @@ mod tests {
         let live = LiveSession {
             progress: Default::default(),
             budget_estimate: Some(112_905),
+            budget_basis: Default::default(),
             wake: wake.clone(),
             agent: worker.id,
             key: worker.key,
@@ -5987,6 +5988,7 @@ mod tests {
         let live_rows = vec![LiveSession {
             progress: Default::default(),
             budget_estimate: Some(12_345),
+            budget_basis: Default::default(),
             wake: w4,
             agent: live_agent.id.clone(),
             key: live_agent.key.clone(),

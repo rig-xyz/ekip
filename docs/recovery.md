@@ -4,7 +4,7 @@ A scheduler can use a dedicated worker pool to move an unused assignment after a
 
 ## Steer a running swarm
 
-Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. A name works for a space that a person made; for one that an agent made, `/recovery` needs its id, and the plain sentences below cannot name it: use `ekip recovery --in <name>` with `--set`, `--clear` or neither. These examples apply to the build containing this feature.
+Any coordinator with read and write access to a plain coordination space can use this protocol. A model or a script can own the assignments. No starter-specific files are required. Replace `work` with that space's name. A name works for a space that a person made. For a space an agent created, use its ID in agent tools and /recovery. The plain recovery sentence cannot select it by name: use `ekip recovery --in <name>` with `--set`, `--clear` or neither. These examples apply to the build containing this feature.
 
 In the cockpit, enter one command at a time in `#main`. Each edit preserves your other overrides. The edit writes a signed event directly. A subscribed coordinator can then wake to act on it.
 

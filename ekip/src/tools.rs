@@ -238,6 +238,8 @@ pub struct Host<'a> {
     pub files: Option<&'a dyn Files>,
     /// Step 6h: read-only, kernel-observed swarm inspection (bodies, harnesses, agents, holds, schedules, budget).
     pub inspect: Option<Inspector<'a>>,
+    /// Can this system seal a session? A script body runs sealed only, so without it none is made.
+    pub seals: bool,
     /// Open by default, slice 3: what the node says of its bodies and of the caller, for
     /// `sealed` and `writes` on `spawn`. `None`: the node says nothing, and neither is allowed.
     pub narrowing: Option<Narrowing<'a>>,
@@ -640,7 +642,7 @@ pub fn run(session: &Session, host: &Host, tool: &str, value: Value) -> Result<V
                     if a.writes == Some(true) {
                         return bad("spawn: a script body never writes in the project");
                     }
-                    if !crate::seal::available() {
+                    if !host.seals {
                         return bad("spawn: scripts are off here: a script body runs sealed, and this system cannot seal one. Do its work yourself, or spawn a body");
                     }
                     if sealed && !host.narrowing.as_ref().is_some_and(|n| n.scripts_sealed) {

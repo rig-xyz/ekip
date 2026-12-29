@@ -81,7 +81,7 @@ OS-enforced sealed sessions require macOS. Read [the limits](#safety-in-short) b
 - **Self-organisation.** A starter orchestrator picks a shape per task (alone, a builder with a cold reviewer, a fan-out, sub-leads with their own spaces), passes on spawn and space grants, and reshapes as it goes. The starter can apply configuration requests directly in open mode. In sealed mode a person reviews them.
 - **Views.** A terminal cockpit (`ekip up`), views for scripts (`pulse` and `map` print JSON, `topology` and `sessions` with `--json`, and `trace`), and a local web page for held actions (`ekip surface`).
 - **Connectors.** Outside systems are separate processes that speak a small JSON protocol. One ships: GitHub pull requests through your own `gh` sign-in (`ekip/connectors/gh_pr.py`).
-- **Shared rooms.** `ekip share` gives a teammate's swarm, or any agent with a link, a room to read tasks from and send patches to. Patches land in the space `patches` on your side. Nothing checks them there unless you gate that space, as in [the example below](#steering-a-run).
+- **Shared rooms.** `ekip share` gives a teammate's swarm, or any agent with a link, a room to read tasks from and send patches to. Patches land in the space `patches` on your side. Checks run there only if you configured a gate, as in [the example below](#steering-a-run).
 
 </details>
 
