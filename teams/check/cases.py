@@ -909,6 +909,669 @@ def case_restart_repeated_up_wakes_once(ekip: Path) -> list[str]:
         return findings
 
 
+def case_restart_bounds_zero_counter_close(ekip: Path) -> list[str]:
+    """Astra restart hold regression: after one cut-off, an ended or capped close with explicit 0 turns and 0 tool_calls and no writes must not re-wake without end."""
+    findings: list[str] = []
+    for close_mode in ("ended", "capped"):
+        with tempfile.TemporaryDirectory(prefix=f"ekip-case-zero-{close_mode}-") as td:
+            root = Path(td).resolve()
+            hold_file = root / "hold_reviewer"
+            entered_file = root / "entered_reviewer"
+            hold_file.write_text("hold\n", encoding="utf-8")
+            _, repo, state, env = _bench(
+                td,
+                ekip,
+                bodies=["orchestrator", "claude"],
+                extra_env={
+                    "STANDIN_HOLD_ROLE": "reviewer",
+                    "STANDIN_HOLD_FILE": str(hold_file),
+                    "STANDIN_ENTERED_FILE": str(entered_file),
+                },
+            )
+            # Register codex as an ACP stand-in so ekip records explicit turns/tool_calls usage counters.
+            conform.run_cli(
+                ekip, repo, env,
+                "body", "codex", "--acp", "--open", "--", conform.PY, "-IB", conform.STANDIN, "--acp",
+            )
+            log_path = root / "node.log"
+            proc = conform.start_node(ekip, repo, env, log_path)
+            try:
+                conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+                conform.wait_until(
+                    f"[{close_mode}] reviewer role entered and holding open session",
+                    lambda: (
+                        _entered_count(entered_file) >= 1
+                        and (aid := _reviewer_agent_id(tr := conform.load_trace(repo, state))) is not None
+                        and any(end_t is None for _, end_t, _ in tr.sessions.get(aid, []))
+                    ),
+                    timeout=6.0,
+                )
+                proc.send_signal(2)
+                rc = proc.wait(timeout=10)
+                proc._log_file.close()  # type: ignore[attr-defined]
+                proc = None
+                if rc != 0:
+                    findings.append(f"[{close_mode}] initial node did not exit cleanly after SIGINT (rc={rc})")
+                    continue
+            finally:
+                conform.stop_node(proc)
+                proc = None
+
+            tr_cut = conform.load_trace(repo, state)
+            rev_aid = _reviewer_agent_id(tr_cut)
+            if not rev_aid:
+                findings.append(f"[{close_mode}] setup error: reviewer role missing")
+                continue
+            wakes_after_cut = len(tr_cut.sessions.get(rev_aid, []))
+            lost_closes = [
+                c
+                for _, _, wid in tr_cut.sessions.get(rev_aid, [])
+                for c in tr_cut.closes.get(wid, [])
+                if (c.get("op") or {}).get("how") == "lost"
+            ]
+            if not lost_closes:
+                findings.append(f"[{close_mode}] setup error: initial cut-off did not close as lost")
+                continue
+
+            hold_file.unlink()
+            env_zero = {
+                **env,
+                "STANDIN_ACP_ZERO_CLOSE": close_mode,
+                "STANDIN_ACP_ZERO_ROLE": "reviewer",
+            }
+            # Restart 1: reviewer wakes once for the cut-off, closes as ended/capped with explicit 0 turns & 0 tool_calls & no writes.
+            proc = conform.start_node(ekip, repo, env_zero, log_path)
+            try:
+                conform.wait_until(
+                    f"[{close_mode}] resumed reviewer session opened and closed",
+                    lambda: (
+                        (tr := conform.load_trace(repo, state)) is not None
+                        and len(tr.sessions.get(rev_aid, [])) >= wakes_after_cut + 1
+                        and tr.sessions[rev_aid][wakes_after_cut][1] is not None
+                    ),
+                    timeout=6.0,
+                )
+                # Give a buggy scheduler time to re-wake without end (with --rest 0, a loop opens extra sessions rapidly).
+                time.sleep(1.2)
+            finally:
+                conform.stop_node(proc)
+                proc = None
+
+            # Restart 2: must still not wake the reviewer again.
+            proc = conform.start_node(ekip, repo, env_zero, log_path)
+            try:
+                time.sleep(0.6)
+            finally:
+                conform.stop_node(proc)
+                proc = None
+
+            tr_after, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+            findings.extend(f"[{close_mode}] monitor {k}: {v}" for k, v in res.items() if v)
+            spans = tr_after.sessions.get(rev_aid, [])
+            if len(spans) <= wakes_after_cut:
+                findings.append(f"[{close_mode}] cut-off reviewer was not woken after restart")
+                continue
+            resumed_wid = spans[wakes_after_cut][2]
+            resumed_closes = tr_after.closes.get(resumed_wid, [])
+            if not resumed_closes:
+                findings.append(f"[{close_mode}] resumed reviewer session had no close record")
+            else:
+                cop = resumed_closes[0].get("op") or {}
+                usage = cop.get("usage") or {}
+                if cop.get("how") != close_mode:
+                    findings.append(f"[{close_mode}] expected resumed close how={close_mode!r}, got {cop.get('how')!r}")
+                if usage.get("turns") != 0 or usage.get("tool_calls") != 0:
+                    findings.append(f"[{close_mode}] expected explicit zero counters turns=0, tool_calls=0, got usage={usage!r}")
+            expected_total = wakes_after_cut + 1
+            if len(spans) != expected_total:
+                findings.append(
+                    f"[{close_mode}] unbounded re-wake after zero-counter {close_mode} close: expected {expected_total} sessions total, got {len(spans)}"
+                )
+    return findings
+
+
+def case_spent_budget_holds_and_quotes(ekip: Path) -> list[str]:
+    """0.2.4 Step 2 (1): spent budget holds wakes, reports waiting in `teams`/`--json`, quotes the post (including non-pass verdicts), and resumes without `ekip wake` once raised."""
+    with tempfile.TemporaryDirectory(prefix="ekip-case-spent-budget-") as td:
+        root = Path(td).resolve()
+        _, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=[],
+            extra_env={
+                "STANDIN_VERDICT_ROUNDS": "2",
+                "STANDIN_ACP_TOKENS": "orchestrator=1000,builder=60000,reviewer=60000",
+            },
+        )
+        for b in ("orchestrator", "claude", "codex"):
+            conform.run_cli(
+                ekip, repo, env,
+                "body", b, "--acp", "--open", "--", conform.PY, "-IB", conform.STANDIN, "--acp",
+            )
+        conform.run_cli(ekip, repo, env, "budget", "100k/day", "--as", "operator")
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        findings: list[str] = []
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            # Round 1: builder (60k) posts ready, reviewer (60k -> 120k >= 100k) posts non-pass verdict ("does not hold").
+            # Builder's wake on that non-pass verdict must be held by the 100k/day budget.
+            conform.wait_until(
+                "builder held for spent budget on non-pass verdict",
+                lambda: any(
+                    r.get("role") == "builder" and r.get("held_by_budget") is True
+                    for t in json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+                    if t.get("team") == "reviewer"
+                    for r in t.get("roles", [])
+                ),
+                timeout=8.0,
+            )
+            tr_held1 = conform.load_trace(repo, state)
+            builder_aid = next(
+                (aid for aid in tr_held1.team_agents.get("reviewer", []) if tr_held1.label(aid) == "reviewer-builder"),
+                None,
+            )
+            if not builder_aid:
+                return ["setup error: reviewer.builder agent missing"]
+            wakes_held1 = len(tr_held1.sessions.get(builder_aid, []))
+
+            listed1 = json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+            text1 = conform.run_cli(ekip, repo, env, "teams").stdout
+            rev1 = next(t for t in listed1 if t["team"] == "reviewer")
+            brole1 = next(r for r in rev1["roles"] if r["role"] == "builder")
+            if brole1.get("state") != "waiting" or "budget" not in str(brole1.get("waiting_for") or "").lower():
+                findings.append(f"[non-pass] builder JSON does not say waiting for budget: {brole1!r}")
+            bs1 = rev1.get("budget_spent") or {}
+            if not bs1 or bs1.get("per_day") != 100_000 or (bs1.get("used") or 0) < 100_000:
+                findings.append(f"[non-pass] expected budget_spent used>=100000, per_day=100000, got {bs1!r}")
+            if "budget" not in text1.lower() or "budget is spent" not in text1.lower():
+                findings.append(f"[non-pass] `ekip teams` text does not say budget is spent:\n{text1}")
+
+            conform.wait_until(
+                "node notice quotes non-pass verdict post",
+                lambda: (
+                    (txt := log_path.read_text(encoding="utf-8", errors="replace"))
+                    and "reviewer.builder is not started" in txt
+                    and "reviewer.reviewer" in txt
+                    and "reviewer.desk" in txt
+                    and "does not hold" in txt
+                ),
+                timeout=5.0,
+            )
+            time.sleep(0.8)
+            tr_still1 = conform.load_trace(repo, state)
+            if len(tr_still1.sessions.get(builder_aid, [])) != wakes_held1:
+                findings.append("[non-pass] a new builder session opened while budget was spent")
+            main_posts1 = [e for e in tr_still1.events if e.get("in") in tr_still1.main_space_ids()]
+            if any("settled" in (e.get("tags") or []) for e in main_posts1):
+                findings.append("[non-pass] `settled` was wrongly posted in #main while budget was spent")
+            if any("does not hold" in str(e.get("body") or "") for e in main_posts1):
+                findings.append("[non-pass] private verdict was reposted into #main")
+
+            # Raise budget to 200k/day (no `ekip wake`): round 2 runs builder (180k) -> reviewer (240k >= 200k) -> holds!
+            conform.run_cli(ekip, repo, env, "budget", "200k/day", "--as", "operator")
+            conform.wait_until(
+                "builder held again on pass verdict at 200k ceiling",
+                lambda: (
+                    any(
+                        "verdict" in (e.get("tags") or []) and (e.get("body") or "").strip().lower().startswith("holds")
+                        for e in conform.load_trace(repo, state).events
+                    )
+                    and any(
+                        r.get("role") == "builder" and r.get("held_by_budget") is True
+                        for t in json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+                        if t.get("team") == "reviewer"
+                        for r in t.get("roles", [])
+                    )
+                ),
+                timeout=8.0,
+            )
+            conform.wait_until(
+                "node notice quotes pass verdict post",
+                lambda: (
+                    (txt := log_path.read_text(encoding="utf-8", errors="replace"))
+                    and '"holds"' in txt
+                ),
+                timeout=5.0,
+            )
+            tr_held2 = conform.load_trace(repo, state)
+            wakes_held2 = len(tr_held2.sessions.get(builder_aid, []))
+            time.sleep(0.8)
+            if len(conform.load_trace(repo, state).sessions.get(builder_aid, [])) != wakes_held2:
+                findings.append("[pass] a new builder session opened while 200k budget was spent")
+
+            # Raise budget to 5M/day (no `ekip wake`): team finishes and settles by itself.
+            conform.run_cli(ekip, repo, env, "budget", "5M/day", "--as", "operator")
+            conform.wait_until(
+                "team settled automatically after budget raised",
+                lambda: (
+                    any(
+                        "settled" in (e.get("tags") or [])
+                        for e in conform.load_trace(repo, state).events
+                        if e.get("in") in conform.load_trace(repo, state).main_space_ids()
+                    )
+                    and all(
+                        end_t is not None
+                        for spans in conform.load_trace(repo, state).sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=8.0,
+            )
+            listed_done = json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+            rev_done = next(t for t in listed_done if t["team"] == "reviewer")
+            if rev_done.get("budget_spent") is not None:
+                findings.append(f"after raising budget, budget_spent was not cleared: {rev_done.get('budget_spent')!r}")
+            if "budget is spent" in conform.run_cli(ekip, repo, env, "teams").stdout.lower():
+                findings.append("after raising budget, `ekip teams` still says budget is spent")
+        finally:
+            conform.stop_node(proc)
+
+        _, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings.extend(f"monitor {k}: {v}" for k, v in res.items() if v)
+        return findings
+
+
+def case_spend_per_team(ekip: Path) -> list[str]:
+    """0.2.4 Step 2 (2): spend per team adds roles + finished helpers, excludes other teams and orchestrator, separates open/silent sessions, and resets on re-add."""
+    with tempfile.TemporaryDirectory(prefix="ekip-case-spend-team-") as td:
+        root = Path(td).resolve()
+        tokens_file = root / "tokens.txt"
+        hold_file = root / "hold_builder"
+        entered_file = root / "entered_builder"
+        tokens_file.write_text(
+            "orchestrator=900000,fanout-lead=100000,fanout-part=40000,builder=30000,reviewer=silent\n",
+            encoding="utf-8",
+        )
+        _, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=[],
+            extra_env={
+                "STANDIN_ACP_TOKENS_FILE": str(tokens_file),
+                "STANDIN_HOLD_ROLE": "builder",
+                "STANDIN_HOLD_FILE": str(hold_file),
+                "STANDIN_ENTERED_FILE": str(entered_file),
+                "STANDIN_FANOUT_READD": "1",
+            },
+        )
+        for b in ("orchestrator", "claude", "codex"):
+            conform.run_cli(
+                ekip, repo, env,
+                "body", b, "--acp", "--open", "--", conform.PY, "-IB", conform.STANDIN, "--acp",
+            )
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        findings: list[str] = []
+        try:
+            # Let orchestrator finish its first session (900k tokens) so its spend is in the log.
+            conform.wait_until(
+                "orchestrator finished initial session",
+                lambda: any(
+                    end_t is not None
+                    for tr in [conform.load_trace(repo, state)]
+                    for aid, spans in tr.sessions.items()
+                    if tr.label(aid) == "orchestrator"
+                    for _, end_t, _ in spans
+                ),
+                timeout=6.0,
+            )
+
+            # Team 1: fanout (lead 2x100k + 2 helpers x 40k = 280k).
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "fanout"))
+            conform.wait_until(
+                "fanout settled",
+                lambda: (
+                    any("synthesis" in (e.get("tags") or []) for e in conform.load_trace(repo, state).events)
+                    and all(
+                        end_t is not None
+                        for spans in conform.load_trace(repo, state).sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=8.0,
+            )
+            # Undo one finished helper to confirm finished+undone helpers remain counted in their team.
+            tr_f = conform.load_trace(repo, state)
+            lead_key = next(
+                (ag["op"]["key"] for ag in tr_f.agents.values() if ag["op"].get("label") == "fanout-lead"),
+                None,
+            )
+            helper_ids = [
+                aid for aid, ag in tr_f.agents.items()
+                if ag.get("by") == lead_key and aid not in tr_f.undone_at
+            ]
+            if not helper_ids:
+                return ["setup error: fanout.lead spawned no helper agents"]
+            conform.run_cli(ekip, repo, env, "undo", helper_ids[0], "--as", "operator")
+
+            # Team 2: reviewer (builder 2x30k=60k, reviewer 1x silent=unreported).
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "reviewer settled",
+                lambda: (
+                    any("settled" in (e.get("tags") or []) for e in conform.load_trace(repo, state).events)
+                    and all(
+                        end_t is not None
+                        for spans in conform.load_trace(repo, state).sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=8.0,
+            )
+            # Open one held session on reviewer.builder so open_sessions == 1.
+            hold_file.write_text("hold\n", encoding="utf-8")
+            conform.run_cli(ekip, repo, env, "wake", "reviewer.builder", "stay open", "--in", "main", "--as", "operator")
+            conform.wait_until(
+                "reviewer.builder holding open session",
+                lambda: (
+                    _entered_count(entered_file) >= 1
+                    and any(
+                        end_t is None
+                        for tr in [conform.load_trace(repo, state)]
+                        for aid, spans in tr.sessions.items()
+                        if tr.label(aid) == "reviewer-builder"
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=6.0,
+            )
+
+            listed = {t["team"]: t for t in json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)}
+            text_out = conform.run_cli(ekip, repo, env, "teams").stdout
+
+            fan = listed.get("fanout") or {}
+            rev = listed.get("reviewer") or {}
+            if (fan.get("tokens") or {}).get("reported_total") != 280_000:
+                findings.append(f"fanout team reported_total={(fan.get('tokens') or {}).get('reported_total')!r}, expected 280000 (2x100k lead + 2x40k helpers)")
+            fan_lead = next((r for r in fan.get("roles", []) if r.get("role") == "lead"), {})
+            if (fan_lead.get("tokens") or {}).get("reported_total") != 280_000:
+                findings.append(f"fanout.lead reported_total={(fan_lead.get('tokens') or {}).get('reported_total')!r}, expected 280000")
+            if fan.get("open_sessions") != 0:
+                findings.append(f"fanout open_sessions={fan.get('open_sessions')!r}, expected 0")
+
+            rev_tok = rev.get("tokens") or {}
+            if rev_tok.get("reported_total") != 60_000:
+                findings.append(f"reviewer team reported_total={rev_tok.get('reported_total')!r}, expected 60000 (2x30k builder)")
+            if rev_tok.get("unreported_sessions") != 1:
+                findings.append(f"reviewer team unreported_sessions={rev_tok.get('unreported_sessions')!r}, expected 1")
+            if rev.get("open_sessions") != 1:
+                findings.append(f"reviewer team open_sessions={rev.get('open_sessions')!r}, expected 1")
+            rev_b = next((r for r in rev.get("roles", []) if r.get("role") == "builder"), {})
+            rev_r = next((r for r in rev.get("roles", []) if r.get("role") == "reviewer"), {})
+            if (rev_b.get("tokens") or {}).get("reported_total") != 60_000 or rev_b.get("open_sessions") != 1:
+                findings.append(f"reviewer.builder tokens/open mismatch: {rev_b!r}")
+            if (rev_r.get("tokens") or {}).get("unreported_sessions") != 1 or "reported nothing" not in str(rev_r.get("spent") or ""):
+                findings.append(f"silent reviewer.reviewer role not marked as reported nothing: {rev_r!r}")
+            if "0 tokens" in str(rev_r.get("spent") or ""):
+                findings.append(f"silent reviewer.reviewer role was counted as 0 tokens: {rev_r.get('spent')!r}")
+            if "still open" not in text_out or "reported nothing" not in text_out or "no tokens reported yet" not in text_out:
+                findings.append(f"`ekip teams` text missing open/silent spend notes:\n{text_out}")
+            if "280k tokens" not in text_out or "60k tokens" not in text_out:
+                findings.append(f"`ekip teams` text missing 280k/60k team totals:\n{text_out}")
+
+            # Release open session, stop fanout, change token figures, and re-add fanout.
+            hold_file.unlink()
+            conform.wait_until(
+                "reviewer.builder open session closed",
+                lambda: all(
+                    end_t is not None
+                    for spans in conform.load_trace(repo, state).sessions.values()
+                    for _, end_t, _ in spans
+                ),
+                timeout=6.0,
+            )
+            conform.run_cli(ekip, repo, env, "team", "stop", "fanout")
+            stopped_fan = next(
+                t for t in json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+                if t["team"] == "fanout"
+            )
+            if (stopped_fan.get("tokens") or {}).get("reported_total") != 280_000:
+                findings.append(f"stopped fanout lost its spend figure: {stopped_fan.get('tokens')!r}")
+
+            tokens_file.write_text(
+                "orchestrator=900000,fanout-lead=15000,fanout-part=5000,builder=30000,reviewer=silent\n",
+                encoding="utf-8",
+            )
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "fanout"))
+            conform.wait_until(
+                "second fanout addition settled",
+                lambda: (
+                    len([e for e in conform.load_trace(repo, state).events if "synthesis" in (e.get("tags") or [])]) >= 2
+                    and all(
+                        end_t is not None
+                        for spans in conform.load_trace(repo, state).sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=8.0,
+            )
+            readded_fan = next(
+                t for t in json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+                if t["team"] == "fanout"
+            )
+            # Second addition: lead 2x15k + 2 helpers x 5k = 40k (NOT 280k + 40k).
+            if (readded_fan.get("tokens") or {}).get("reported_total") != 40_000:
+                findings.append(
+                    f"after stop+re-add, fanout reported_total={(readded_fan.get('tokens') or {}).get('reported_total')!r}, expected 40000 (new addition only)"
+                )
+        finally:
+            if hold_file.exists():
+                hold_file.unlink()
+            conform.stop_node(proc)
+
+        _, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings.extend(f"monitor {k}: {v}" for k, v in res.items() if v)
+        return findings
+
+
+def case_quiet_start(ekip: Path) -> list[str]:
+    """0.2.4 Step 2 (3): `ekip team add` on a fresh folder opens no orchestrator/gardener session until a person writes in #main; plain `ekip up` opens them as before."""
+    findings: list[str] = []
+
+    def _acp_node_env(root: Path, state: Path) -> dict[str, str]:
+        env = conform.setup_offline_env(root, state)
+        node_stub = root / "bin" / "node"
+        node_stub.write_text(
+            f"#!/bin/sh\nexec {conform.PY} -IB {conform.STANDIN} --acp\n",
+            encoding="utf-8",
+        )
+        node_stub.chmod(0o755)
+        return env
+
+    def _wakes_of(repo: Path, state: Path, lbl: str) -> int:
+        tr = conform.load_trace(repo, state)
+        return sum(len(spans) for aid, spans in tr.sessions.items() if tr.label(aid) == lbl)
+
+    # Part 1: swarm started by `ekip team add`
+    with tempfile.TemporaryDirectory(prefix="ekip-case-quiet-add-") as td:
+        root = Path(td).resolve()
+        repo = root / "project"
+        state = root / "state"
+        state.mkdir()
+        env = _acp_node_env(root, state)
+        conform.init_git_repo(repo, env)
+        log_path = root / "node.log"
+        lf = log_path.open("a", encoding="utf-8")
+        proc = sp.Popen(
+            [str(ekip), "--dir", str(repo), "team", "add", "reviewer", "--as", "operator"],
+            cwd=repo,
+            env=env,
+            stdout=lf,
+            stderr=sp.STDOUT,
+            stdin=sp.DEVNULL,
+            text=True,
+        )
+        proc._log_file = lf  # type: ignore[attr-defined]
+        try:
+            conform.wait_until(
+                "`ekip team add` started swarm and reviewer posted verdict",
+                lambda: (
+                    (repo / ".ekip" / "log").is_dir()
+                    and any("verdict" in (e.get("tags") or []) for e in conform.load_trace(repo, state).events)
+                    and all(
+                        end_t is not None
+                        for spans in conform.load_trace(repo, state).sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=15.0,
+            )
+            time.sleep(1.0)
+            orch_before = _wakes_of(repo, state, "orchestrator")
+            gard_before = _wakes_of(repo, state, "gardener")
+            if orch_before != 0:
+                findings.append(f"[team add] orchestrator opened {orch_before} session(s) before a person wrote in #main")
+            if gard_before != 0:
+                findings.append(f"[team add] gardener opened {gard_before} session(s) before a person wrote in #main")
+
+            # Person writes to orchestrator in #main -> orchestrator wakes, gardener stays quiet.
+            conform.run_cli(ekip, repo, env, "wake", "orchestrator", "hello orchestrator", "--in", "main", "--as", "operator")
+            conform.wait_until(
+                "orchestrator woke after person wrote in #main",
+                lambda: _wakes_of(repo, state, "orchestrator") >= 1,
+                timeout=10.0,
+            )
+            if _wakes_of(repo, state, "gardener") != 0:
+                findings.append("[team add] gardener woke when person wrote only to orchestrator")
+
+            # Person writes to gardener in #main -> gardener wakes.
+            conform.run_cli(ekip, repo, env, "wake", "gardener", "hello gardener", "--in", "main", "--as", "operator")
+            conform.wait_until(
+                "gardener woke after person wrote in #main",
+                lambda: _wakes_of(repo, state, "gardener") >= 1,
+                timeout=10.0,
+            )
+            conform.wait_until(
+                "all sessions closed before stop",
+                lambda: all(
+                    end_t is not None
+                    for spans in conform.load_trace(repo, state).sessions.values()
+                    for _, end_t, _ in spans
+                ),
+                timeout=8.0,
+            )
+        finally:
+            conform.stop_node(proc)
+
+        _, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings.extend(f"[team add] monitor {k}: {v}" for k, v in res.items() if v)
+
+    # Part 2: plain `ekip up` behaves as before (orchestrator and gardener both open their first session)
+    with tempfile.TemporaryDirectory(prefix="ekip-case-quiet-up-") as td:
+        root = Path(td).resolve()
+        repo = root / "project"
+        state = root / "state"
+        state.mkdir()
+        env = _acp_node_env(root, state)
+        conform.init_git_repo(repo, env)
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path, subcmd="up", extra_args=["--as", "operator"])
+        try:
+            conform.wait_until(
+                "plain `ekip up` woke orchestrator and gardener without a person writing in #main",
+                lambda: (
+                    (repo / ".ekip" / "log").is_dir()
+                    and _wakes_of(repo, state, "orchestrator") >= 1
+                    and _wakes_of(repo, state, "gardener") >= 1
+                    and all(
+                        end_t is not None
+                        for spans in conform.load_trace(repo, state).sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                ),
+                timeout=10.0,
+            )
+        finally:
+            conform.stop_node(proc)
+
+        _, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings.extend(f"[plain up] monitor {k}: {v}" for k, v in res.items() if v)
+
+    return findings
+
+
+def case_failed_role_words_after_restart(ekip: Path) -> list[str]:
+    """0.2.4 Step 2 (4): a role refused by its harness after the add shows as failed with the harness's words in `ekip teams` after the node is restarted."""
+    refusal = "The model 'sonnet' is not available on your plan"
+    with tempfile.TemporaryDirectory(prefix="ekip-case-refused-restart-") as td:
+        root = Path(td).resolve()
+        _, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=["orchestrator", "codex"],
+            extra_env={
+                "STANDIN_ACP_MODEL": "sonnet",
+                "STANDIN_ACP_REFUSE_PROMPT": refusal,
+                "STANDIN_ACP_REFUSE_ROLE": "builder",
+            },
+        )
+        conform.run_cli(
+            ekip, repo, env,
+            "body", "claude", "--acp", "--open", "--model", "sonnet",
+            "--", conform.PY, "-IB", conform.STANDIN, "--acp",
+        )
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "builder session failed after harness refusal",
+                lambda: any(
+                    any(c["op"].get("how") == "failed" for c in tr.closes.get(wid, []))
+                    for tr in [conform.load_trace(repo, state)]
+                    for wid, w in tr.wakes.items()
+                    if tr.label(w["op"]["agent"]) == "reviewer-builder"
+                ),
+                timeout=6.0,
+            )
+            conform.wait_until(
+                "all sessions closed before restart",
+                lambda: all(
+                    end_t is not None
+                    for spans in conform.load_trace(repo, state).sessions.values()
+                    for _, end_t, _ in spans
+                ),
+                timeout=4.0,
+            )
+        finally:
+            conform.stop_node(proc)
+            proc = None
+
+        # Restart the node and check `ekip teams` and `ekip teams --json` after restart.
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            time.sleep(0.5)
+            listed = json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+            text_out = conform.run_cli(ekip, repo, env, "teams").stdout
+        finally:
+            conform.stop_node(proc)
+            proc = None
+
+        findings: list[str] = []
+        rev_team = next((t for t in listed if t["team"] == "reviewer"), None)
+        if not rev_team:
+            return ["reviewer team missing from `ekip teams --json` after restart"]
+        brole = next((r for r in rev_team.get("roles", []) if r.get("role") == "builder"), None)
+        if not brole:
+            return ["builder role missing from `ekip teams --json` after restart"]
+        if brole.get("state") != "failed":
+            findings.append(f"after restart, builder state={brole.get('state')!r}, expected 'failed'")
+        said = str(brole.get("said") or "")
+        if refusal not in said:
+            findings.append(f"after restart, builder `said` missing harness words ({refusal!r}): got {said!r}")
+        if refusal not in text_out:
+            findings.append(f"after restart, `ekip teams` text output missing harness words ({refusal!r}):\n{text_out}")
+        if "failed" not in text_out.lower():
+            findings.append(f"after restart, `ekip teams` text output does not say failed:\n{text_out}")
+
+        _, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings.extend(f"monitor {k}: {v}" for k, v in res.items() if v)
+        return findings
+
+
+
+
 def case_readd_waiting_for(ekip: Path) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="ekip-case-wait-") as td:
         root, repo, state, env = _bench(td, ekip, bodies=["orchestrator", "claude", "codex"])
@@ -2396,6 +3059,11 @@ CASES: dict[str, Callable[[Path], list[str]]] = {
     "restart_bounds_repeated_cutoffs": case_restart_bounds_repeated_cutoffs,
     "restart_skips_pre_upgrade_loss": case_restart_skips_pre_upgrade_loss,
     "restart_repeated_up_wakes_once": case_restart_repeated_up_wakes_once,
+    "restart_bounds_zero_counter_close": case_restart_bounds_zero_counter_close,
+    "spent_budget_holds_and_quotes": case_spent_budget_holds_and_quotes,
+    "spend_per_team": case_spend_per_team,
+    "quiet_start": case_quiet_start,
+    "failed_role_words_after_restart": case_failed_role_words_after_restart,
     "readd_waiting_for": case_readd_waiting_for,
     "readd_unfinished": case_readd_unfinished,
     "budget_notice": case_budget_notice,
