@@ -641,7 +641,8 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
             _ => ("waiting", Some(waits(k, a, &names)?)),
         };
         let why = why.filter(|_| state == "failed");
-        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "waiting_for": waiting_for, "held_by_budget": held, "tokens": tokens, "open_sessions": open, "spent": spend_words(&tokens, open, k.budget_basis) }));
+        let said = last.filter(|_| why.is_some()).map(|sat| k.failed_with(sat)).transpose()?.flatten();
+        roles.push(json!({ "role": role_of(name), "agent": name, "body": a.body, "model": model, "asked_model": asked, "state": state, "why": why, "said": said, "waiting_for": waiting_for, "held_by_budget": held, "tokens": tokens, "open_sessions": open, "spent": spend_words(&tokens, open, k.budget_basis) }));
     }
     // roles that share a model are not the separate pairs of eyes their names promise
     let runs = |r: &Value| {
@@ -688,7 +689,10 @@ fn print(teams: &[Value], person: &str) {
             let waits = match (r["why"].as_str(), r["waiting_for"].as_str()) {
                 (_, None) => String::new(),
                 (None, Some(waits)) => format!(": {}", prompt::for_terminal(waits)),
-                (Some(why), Some(waits)) => format!(": {}. The terminal where {NAME} runs says more. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits)),
+                (Some(why), Some(waits)) => {
+                    let said = r["said"].as_str().map_or(format!("The terminal where {NAME} runs says more"), |said| format!("It said: \"{}\"", prompt::for_terminal(said).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect::<String>()));
+                    format!(": {}. {said}. It now waits for {}", prompt::for_terminal(why), prompt::for_terminal(waits))
+                }
             };
             println!("  {:<12} {}{asked}{same} · {}{waits}{}", text(&r["role"]), with_model(&text(&r["body"]), Some(&text(&r["model"]))), text(&r["state"]), spent(r, ""));
         }

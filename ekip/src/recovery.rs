@@ -198,6 +198,13 @@ impl Kernel {
         })
     }
 
+    /// What the harness or the node said as a session failed, when its trace has it. Another
+    /// program's words: quoted, and cleaned for the terminal by whoever shows them.
+    pub fn failed_with(&self, sat: &Sat) -> Result<Option<String>> {
+        let Some(hash) = sat.trace.as_ref().filter(|_| sat.how == Some(How::Failed)) else { return Ok(None) };
+        Ok(self.trace(hash)?.and_then(|v| v.pointer("/reported/detail").and_then(Value::as_str).map(String::from)))
+    }
+
     /// The signed close already references a content-addressed trace. An old or
     /// absent trace gives only the original close disposition, never a handoff.
     pub(crate) fn session_signal(&self, sat: &Sat, key: &str) -> Result<Signal> {

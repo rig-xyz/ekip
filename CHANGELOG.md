@@ -24,6 +24,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ### Fixed
 
+- A role that fails says why in `ekip teams`, in the words of its harness, and still does after the terminal where ekip ran is closed: for example a harness that takes a model when the team is added and is refused it once work starts. Until now those words were only on that screen.
 - An agent whose session was cut off because ekip stopped or crashed is woken again by `ekip up`, with nobody typing `ekip wake`. This closes the known issue of 0.2.3 about a team's role. What to know:
   - It is a fresh attempt, not the old process going on. An agent that runs on a harness is told that it was cut off, given the ids of up to 20 of its most recent non-kernel events per listed interruption, and told to do only what is missing. What it was shown is built again within today's limits and permissions, so it can differ.
   - Scripts and plain commands run again without that warning, and can repeat what they did outside ekip. Write them so that a second run does no harm.

@@ -189,6 +189,9 @@ pub enum About {
     Other(&'static str),
 }
 
+/// How many bytes of why a session failed are kept in its trace.
+const DETAIL_KEPT: usize = 1_000;
+
 /// How many characters of a post a notice shows.
 const FIRST_WORDS: usize = 200;
 
@@ -1818,6 +1821,13 @@ impl Node {
         // took by the node's clock, where its body asked the proxy to go, and what the
         // kernel's client around the body answered. `reported` is the body's own account,
         // which a harness can leave out or make up.
+        // 0.2.4: why it failed, in the words the screen shows, is found again when the terminal is
+        // gone. Of a harness that is signed out only that is kept, as before
+        if how == How::Failed && !ended.signed_out && !ended.detail.trim().is_empty() {
+            if let Some(fields) = ended.trace.get_or_insert_with(|| json!({})).as_object_mut() {
+                fields.insert("detail".into(), json!(crate::acp::clip_text(ended.detail.trim(), DETAIL_KEPT)));
+            }
+        }
         let trace = match (&ended.trace, &ended.observed, reached.is_empty()) {
             (None, None, true) if outcome.source == crate::recovery::Source::Kernel => None,
             _ => {

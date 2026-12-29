@@ -903,7 +903,28 @@ fn a_role_whose_session_failed_is_shown_as_failed() {
     let why = b.team("reviewer")["roles"][1]["why"].as_str().unwrap().to_string();
     assert!(why.contains("broke off with an error"), "{why}");
     let said = b.ok(&["teams"]);
-    assert!(said.contains(&format!("failed: {why}. The terminal")) && said.contains("a post tagged ready"), "{said}");
+    assert!(said.contains(&format!("failed: {why}. It said: \"")) && said.contains("a post tagged ready"), "{said}");
+}
+
+/// A harness takes a model at the addition and refuses it once work starts: the role is shown as
+/// failed with what the harness said, also when the terminal where ekip ran is closed.
+#[test]
+fn a_model_refused_after_the_addition_is_said_after_the_terminal_is_closed() {
+    let b = Bench::made("late-refusal", &["claude"], "idle");
+    let k = b.k();
+    let mut all = body::bodies(&k.store).unwrap();
+    all.insert("claude".into(), Spec { acp: vec![env!("CARGO_BIN_EXE_fake-acp").into(), "refuses-model".into(), "sonnet".into()], model: Some("sonnet".into()), habitat: Some(body::Profile::Open), ..Spec::default() });
+    body::set_bodies(&k.store, &all).unwrap();
+    drop(k);
+    let node = b.serve();
+    let said = b.ok(&["team", "add", "reviewer"]);
+    assert!(said.contains("builder      claude (sonnet)"), "the addition finds nothing wrong: {said}");
+    until("the builder failed", || b.team("reviewer")["roles"][0]["state"] == "failed");
+    drop(node);
+    let t = b.team("reviewer");
+    assert!(t["roles"][0]["said"].as_str().unwrap().contains("The model 'sonnet' is not available on your plan"), "{t}");
+    let said = b.ok(&["teams"]);
+    assert!(said.contains("failed: its last session ended before it did anything. It said: \"session/prompt") && said.contains("not available on your plan"), "{said}");
 }
 
 /// What a role falls back to is the harness the fewest other roles of its team are on.
