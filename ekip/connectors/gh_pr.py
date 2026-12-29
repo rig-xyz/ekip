@@ -33,8 +33,8 @@ The connector answers `ok: true` to an undo only when the outside really changed
 
 A push, and the undo of one, goes through only while the branch on the remote is at the commit this
 connector last put there, which it keeps in its own state. When someone else pushed to the branch,
-took commits back, replaced or deleted it, nothing is sent, and the answer says what is there: a
-person settles it by hand. The same goes for a pull request opened before the connector kept it.
+took commits back, replaced or deleted it, the connector refuses the update. Fetch the branch and
+reconcile it by hand. The same goes for a pull request opened before the connector kept it.
 
 A merge (`pr_merge`, body `{"pr": "<number or address>"}`) cannot be taken back, so it is
 declared `final` and waits for a person's yes each time. The connector merges only a pull
@@ -792,7 +792,7 @@ def main() -> None:
     parser.add_argument("--rate-limit-wait", type=int, default=600, help="Seconds without asking GitHub after it refused for the hourly limit (default: 600)")
     parser.add_argument("--merge-wait", type=float, default=2.0, help="Seconds between two looks while GitHub has not said whether a pull request can merge (default: 2)")
     parser.add_argument("--watch-pr", action="append", default=[], help="PR number or URL to poll for comments/reviews/CI (repeatable)")
-    parser.add_argument("--state", default="", help="Path to connector state JSON (default: inside $EKIP_SWARM/.ekip-gh-state.json)")
+    parser.add_argument("--state", default="", help="Path to connector state JSON (default: gh_pr_state.json in EKIP_ADAPTER_STATE or the system temporary directory if unset)")
     parser.add_argument("--dry-run", action="store_true", help="Apply & commit in a temporary worktree without pushing or calling gh")
     args = parser.parse_args()
 

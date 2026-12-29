@@ -4560,14 +4560,15 @@ text) is held for a person whatever its kind's tier, and is answered with `ekip 
 - A `pr_push` names a branch in the connector's own record of the pull requests it opened, closed ones
   included. That is a name and says nothing of whose commits are there. So since 0.2.4 a push, and the
   undo of one, also requires the commit: the branch is fetched to `refs/remotes/<remote>/<branch>` and
-  read by that whole name, and it must be the last commit this connector put there. Any other tip, or
-  no record of one, sends nothing, and the answer gives both commits.
+  read by that whole name, and it must be the last commit this connector put there. A mismatch at fetch
+  reports both commit IDs. A missing branch or missing record also blocks the update. A race during
+  publication can give only Git's rejection and the expected tip.
 - The last commit is `tips.<branch>` in the connector's `gh_pr_state.json`, in the adapter's state
   folder: this node's own, not in the log and not part of the format. A second node, or a connector
   whose file was lost, pushes nothing to the branch. `sending.<branch>` is written before each push to
-  a branch already there, with the new commit and the action. When the connector stops before it saw
-  the push end and the remote has that commit, it is taken for the last one, and the same action run
-  again does not push twice. For a `pr_open` that stops there nothing is kept, and a person finishes it.
+  a branch already there, with the new commit and the action. If the remote still points to the pending commit and the same
+  action runs again before another write to that branch, the connector records success without
+  pushing again. A later write can replace the pending record. For a `pr_open` that stops there nothing is kept, and a person finishes it.
 - The push names the commit by its id, and is one the remote takes only while the branch is at the
   commit that was fetched, or, for `pr_open`, while there is none (`--force-with-lease` with that
   exact value). A lease allows a rewrite, so before it the new commit's own bytes must name the fetched
