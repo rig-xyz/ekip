@@ -186,7 +186,7 @@ impl Kernel {
     /// Who wrote a post, in which space, and its first words on one line: for the screen of this
     /// node. None when there is no such post, or a person whose key is here may not read it.
     pub(crate) fn first_words(&self, id: &str, max: usize) -> Result<Option<(String, String, String)>> {
-        let Some(event) = self.strings("SELECT event FROM events WHERE id = ?1", &[&id])?.pop() else { return Ok(None) };
+        let Some(event) = self.strings("SELECT event FROM events WHERE id = ?1", &[id])?.pop() else { return Ok(None) };
         let event: Event = serde_json::from_str(&event)?;
         for (_, key) in self.store.keys()? {
             if self.is_person(&key)? && !self.can_read(&key, &event.space)? {
