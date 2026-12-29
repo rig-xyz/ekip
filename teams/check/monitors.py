@@ -116,7 +116,8 @@ class Trace:
         self.spaces: dict[str, dict[str, Any]] = {}        # space id -> event
         self.space_by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.agents: dict[str, dict[str, Any]] = {}        # agent record id -> event
-        self.agent_of_key: dict[str, str] = {}             # author key -> agent record id
+        self.agent_of_key: dict[str, str] = {}             # author key -> latest agent record id
+        self.agents_of_key: dict[str, list[str]] = defaultdict(list)  # author key -> all agent record ids
         self.undone_at: dict[str, int] = {}                # record id -> first undo time
         self.wakes: dict[str, dict[str, Any]] = {}         # wake id -> event
         self.closes: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -172,6 +173,7 @@ class Trace:
             elif kind == "agent":
                 self.agents[e["id"]] = e
                 self.agent_of_key[op["key"]] = e["id"]
+                self.agents_of_key[op["key"]].append(e["id"])
                 tname = team_of_label(op.get("label")) or self.key_team.get(e["by"])
                 if tname:
                     self.agent_team[e["id"]] = tname
@@ -244,8 +246,8 @@ class Trace:
         a = self.agents.get(agent_id)
         return (a["op"].get("label") or agent_id[:8]) if a else agent_id[:8]
 
-    def awake(self, agent_id: str, t: int) -> bool:
-        return any(s <= t and (e is None or t <= e) for s, e, _ in self.sessions.get(agent_id, ()))
+    def awake(self, agent_id: str, t: int, slack_ms: int = 0) -> bool:
+        return any(s <= t and (e is None or t <= e + slack_ms) for s, e, _ in self.sessions.get(agent_id, ()))
 
     def main_space_ids(self) -> set[str]:
         ids = {e["id"] for e in self.space_by_name.get("main", ())}
@@ -330,14 +332,14 @@ def quiet_after_undo(tr: Trace) -> Iterator[str]:
 def speaks_only_while_awake(tr: Trace) -> Iterator[str]:
     """An agent writes only inside one of its own sessions."""
     for e in tr.events:
-        agent = tr.agent_of_key.get(e["by"])
-        if agent is None:
+        aids = tr.agents_of_key.get(e["by"])
+        if not aids:
             continue
-        if e["op"] and e["t"] - tr.agents[agent]["t"] < SETUP_MS:
+        if any(e["op"] and 0 <= e["t"] - tr.agents[aid]["t"] < SETUP_MS for aid in aids):
             continue
-        if not tr.awake(agent, e["t"]) and not tr.awake(agent, e["t"] - CLOSE_SLACK_MS):
+        if not any(tr.awake(aid, e["t"], CLOSE_SLACK_MS) for aid in aids):
             kind = e["op"]["op"] if e["op"] else "post"
-            yield f"{tr.label(agent)}: wrote a {kind} with no session open"
+            yield f"{tr.label(aids[-1])}: wrote a {kind} with no session open"
 
 
 def owed_wakes_are_taken(tr: Trace) -> Iterator[str]:

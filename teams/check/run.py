@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Single entry point for the ekip 0.2.3 teams verification bar.
+"""Single entry point for the ekip teams verification bar.
 
-    python3 -IB teams/check/run.py [--ekip <path>] [--base <ref>]
+    python3 -IB teams/check/run.py [--ekip <path>] [--base <ref>] [--jobs <n>]
 
 Runs, with one line per check and total time at the end:
   1. Verifier self-test (`selftest.py`, no ekip binary)
@@ -9,14 +9,20 @@ Runs, with one line per check and total time at the end:
   3. `conform.py` on every folder under `teams/` except `check/`
   4. All cases in `cases.py`
 
+Pass `--jobs N` (or `-j N`, default 1) to run conformance checks and cases
+concurrently up to N at a time (e.g. `--jobs 12` for under-load verification).
+
 Exits 0 if every check passes, 1 if any check fails, 2 on usage error.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -38,6 +44,7 @@ def _team_folders() -> list[Path]:
 def main(argv: list[str]) -> int:
     ekip_arg = None
     base_ref = "main"
+    jobs = 1
     i = 1
     while i < len(argv):
         if argv[i] == "--ekip" and i + 1 < len(argv):
@@ -45,6 +52,16 @@ def main(argv: list[str]) -> int:
             i += 2
         elif argv[i] == "--base" and i + 1 < len(argv):
             base_ref = argv[i + 1]
+            i += 2
+        elif argv[i] in ("--jobs", "-j") and i + 1 < len(argv):
+            try:
+                jobs = int(argv[i + 1])
+            except ValueError:
+                print(f"invalid --jobs value: {argv[i + 1]}", file=sys.stderr)
+                return 2
+            if jobs < 1:
+                print("--jobs must be >= 1", file=sys.stderr)
+                return 2
             i += 2
         elif argv[i] in ("-h", "--help"):
             print(__doc__)
@@ -56,17 +73,19 @@ def main(argv: list[str]) -> int:
     t_all = time.monotonic()
     passed = 0
     failed = 0
+    report_lock = threading.Lock()
 
     def report(ok: bool, name: str, dt: float, detail: str = "") -> None:
         nonlocal passed, failed
-        if ok:
-            passed += 1
-            suffix = f" — {detail}" if detail else ""
-            print(f"PASS {name} ({dt:.2f}s){suffix}", flush=True)
-        else:
-            failed += 1
-            suffix = f": {detail}" if detail else ""
-            print(f"FAIL {name} ({dt:.2f}s){suffix}", flush=True)
+        with report_lock:
+            if ok:
+                passed += 1
+                suffix = f" — {detail}" if detail else ""
+                print(f"PASS {name} ({dt:.2f}s){suffix}", flush=True)
+            else:
+                failed += 1
+                suffix = f": {detail}" if detail else ""
+                print(f"FAIL {name} ({dt:.2f}s){suffix}", flush=True)
 
     # 1. Self-test (no ekip binary)
     t0 = time.monotonic()
@@ -87,35 +106,50 @@ def main(argv: list[str]) -> int:
     except Exception as exc:
         report(False, "guards", time.monotonic() - t0, str(exc))
 
-    # 3. Conformance on every team folder under teams/ except check/
+    # 3 & 4. Conformance on every team folder + all cases
     try:
         ekip = conform.find_ekip_binary(ekip_arg)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    for folder in _team_folders():
+    def _run_conform(folder: Path) -> tuple[bool, str, float, str]:
         t0 = time.monotonic()
         try:
             code, msg = conform.conform(folder, ekip_path=str(ekip))
             first = msg.splitlines()[0] if msg else ""
             if code != 0 and len(msg.splitlines()) > 1:
                 first = msg.splitlines()[1].strip()
-            report(code == 0, f"conform:{folder.name}", time.monotonic() - t0, "" if code == 0 else first)
+            return code == 0, f"conform:{folder.name}", time.monotonic() - t0, "" if code == 0 else first
         except Exception as exc:
-            report(False, f"conform:{folder.name}", time.monotonic() - t0, str(exc))
+            return False, f"conform:{folder.name}", time.monotonic() - t0, str(exc)
 
-    # 4. All cases
-    for name, fn in cases.CASES.items():
+    def _run_case(name: str, fn: Callable[[Path], list[str]]) -> tuple[bool, str, float, str]:
         t0 = time.monotonic()
         try:
             findings = fn(ekip)
         except Exception as exc:
             findings = [f"exception: {exc}"]
-        report(not findings, f"case:{name}", time.monotonic() - t0, findings[0] if findings else "")
+        return not findings, f"case:{name}", time.monotonic() - t0, findings[0] if findings else ""
+
+    tasks: list[Callable[[], tuple[bool, str, float, str]]] = [
+        (lambda f=folder: _run_conform(f)) for folder in _team_folders()
+    ] + [
+        (lambda n=name, f=fn: _run_case(n, f)) for name, fn in cases.CASES.items()
+    ]
+
+    if jobs == 1:
+        for task in tasks:
+            report(*task())
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(task) for task in tasks]
+            for fut in as_completed(futures):
+                report(*fut.result())
 
     total = time.monotonic() - t_all
-    print(f"\nSummary: {passed} passed, {failed} failed in {total:.2f}s")
+    jobs_note = f" (jobs={jobs})" if jobs > 1 else ""
+    print(f"\nSummary: {passed} passed, {failed} failed in {total:.2f}s{jobs_note}")
     return 1 if failed else 0
 
 
