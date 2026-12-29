@@ -1821,7 +1821,10 @@ impl Node {
         // took by the node's clock, where its body asked the proxy to go, and what the
         // kernel's client around the body answered. `reported` is the body's own account,
         // which a harness can leave out or make up.
-        // 0.2.4: why it failed, in the words the screen shows, is found again when the terminal is
+        // 0.2.4: the credentials go out of the whole of its words, before any of them is shortened,
+        // kept or shown: those it was handed by their value, and its own by their looks
+        ended.detail = guard::mask(&guard::cut(&ended.detail, &live.handed));
+        // why it failed, in the words the screen shows, is found again when the terminal is
         // gone. Of a harness that is signed out only that is kept, as before
         if how == How::Failed && !ended.signed_out && !ended.detail.trim().is_empty() {
             if let Some(fields) = ended.trace.get_or_insert_with(|| json!({})).as_object_mut() {
@@ -1856,7 +1859,7 @@ impl Node {
             }
         };
         // and what the session leaves behind holds none of what it was handed: not its
-        // trace, and not the line the node says about it
+        // trace, and (above) not the line the node says about it
         // The one part that is not cut is the kernel's own list of where the body tried to
         // go: a host is shown as it was asked for, also when a secret names the same host.
         let trace = trace.map(|mut trace| {
@@ -1867,7 +1870,6 @@ impl Node {
             }
             trace
         });
-        ended.detail = guard::cut(&ended.detail, &live.handed);
         // What a body says it used goes into a record only as a record can hold it: plain
         // names, whole numbers up to 2^53 − 1, at most 32 of them. And nothing a body says
         // can leave a wake open: if the record is still refused, it is written without.

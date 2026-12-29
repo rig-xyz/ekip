@@ -35,8 +35,6 @@ pub const GRACE: Duration = Duration::from_secs(5);
 /// How much of a trace is kept, in bytes of JSON, and how much of any one text in it.
 pub const TRACE_MAX: usize = 512 * 1024;
 pub const TEXT_MAX: usize = 4096;
-/// How much of the harness's standard error is kept, from the end.
-const STDERR_KEPT: usize = 2048;
 /// The longest line read from a harness. A longer one is passed over to its end: a harness
 /// decides how much it prints, and the node does not keep it all to find out it was no message.
 pub const LINE_MAX: usize = 4 * 1024 * 1024;
@@ -394,7 +392,7 @@ struct Shared {
     /// The node says the session's time is over: its turn is asked to end, as at a cap of its own.
     time_over: AtomicBool,
     ended: Mutex<Option<Ended>>,
-    stderr: Mutex<Vec<u8>>,
+    stderr: Mutex<crate::body::Tail>,
     started: Instant,
     /// When the harness last sent anything: an update, a request, an answer. A session that
     /// says nothing for long is stalled.
@@ -892,7 +890,7 @@ fn start(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat) -
     let mut child = command.spawn().map_err(|e| Error::Bad(format!("the harness could not be started: {e}")))?;
     let (Some(stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else { return crate::bad("the harness has no pipes") };
     let wire = Wire { stdin: Mutex::new(Some(stdin)), next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) };
-    let shared = Arc::new(Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::new(Vec::new()), started: Instant::now(), active: Mutex::new(Instant::now()), spec: spec.clone() });
+    let shared = Arc::new(Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::default(), started: Instant::now(), active: Mutex::new(Instant::now()), spec: spec.clone() });
 
     let reading = shared.clone();
     std::thread::Builder::new().name("acp-read".into()).spawn(move || read(&reading, stdout))?;
@@ -903,10 +901,7 @@ fn start(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat) -
             if n == 0 {
                 break;
             }
-            let mut kept = lock(&kept.stderr);
-            kept.extend_from_slice(&chunk[..n]);
-            let over = kept.len().saturating_sub(STDERR_KEPT);
-            kept.drain(..over);
+            lock(&kept.stderr).add(&chunk[..n]);
         }
     })?;
     Ok((shared, Arc::new(Mutex::new(child))))
@@ -944,7 +939,7 @@ impl Body for AcpBody {
             }
             kill(&mut lock(&theirs));
             if !ok && !capped {
-                let said = String::from_utf8_lossy(&lock(&driving.stderr)).trim().to_string();
+                let said = lock(&driving.stderr).text();
                 if !said.is_empty() {
                     detail = format!("{detail}: {said}");
                 }
@@ -975,7 +970,7 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
     let held = open_as_asked(&shared, habitat, say).is_some_and(|(session, held)| examine(&shared, session, held, say));
     lock(&shared.wire.stdin).take();
     kill(&mut lock(&child));
-    let said = String::from_utf8_lossy(&lock(&shared.stderr)).trim().to_string();
+    let said = crate::guard::mask(&lock(&shared.stderr).text());
     if !held && !said.is_empty() {
         say(format!("the harness's last words: {}", clip_text(&said, 600)));
     }
@@ -1104,7 +1099,7 @@ fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(
         } else {
             held = false;
             say(match (answer.is_some(), text.trim()) {
-                (_, said) if !said.is_empty() => format!("FAILED: the model did not answer as asked, which is how a harness says its credential was refused. It said: {}", clip_text(said, 300)),
+                (_, said) if !said.is_empty() => format!("FAILED: the model did not answer as asked, which is how a harness says its credential was refused. It said: {}", clip_text(&crate::guard::mask(said), 300)),
                 (true, _) => "FAILED: the turn ended with no answer from the model".to_string(),
                 (false, _) => "FAILED: the model did not answer in time".to_string(),
             });
@@ -1659,7 +1654,7 @@ mod tests {
             .spawn()
             .unwrap();
         let wire = Wire { stdin: Mutex::new(child.stdin.take()), next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) };
-        let shared = Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::new(Vec::new()), started: Instant::now(), active: Mutex::new(Instant::now()), spec };
+        let shared = Shared { wire, seen: Mutex::new(Seen::default()), stop: AtomicBool::new(false), time_over: AtomicBool::new(false), ended: Mutex::new(None), stderr: Mutex::default(), started: Instant::now(), active: Mutex::new(Instant::now()), spec };
         (shared, child)
     }
 

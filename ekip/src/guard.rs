@@ -84,8 +84,104 @@ pub fn holds_bytes(bytes: &[u8], values: &[String]) -> bool {
     values.iter().any(|value| !value.is_empty() && bytes.windows(value.len()).any(|window| window == value.as_bytes()))
 }
 
-/// A text with every one of the values cut out.
+/// What stands where something was taken out that may be a credential nobody handed over.
+pub const MASKED: &str = "[taken out: it may be a credential]";
+/// What a credential of a known kind begins with.
+const BEGINS: [&str; 21] = ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xapp-", "AKIA", "ASIA", "AIza", "ya29.", "eyJ", "npm_", "sess-"];
+
+/// 0.2.4: a harness's own words with what looks like a credential taken out, for words that are
+/// kept or shown. An open agent signs in by itself, so its credentials are not among the values
+/// handed over and can only be known by their looks: what follows a name such as `token` or
+/// `password`, or the word `Bearer`; what begins as a known kind does; the sign-in part of a link;
+/// and what is long and unbroken. A sentence, a path and a model's name stay.
+///
+/// `cut` first: it knows the values that were handed, whatever they look like. What neither finds
+/// is a short credential nobody handed over, with no name beside it, or one written another way.
+pub fn mask(text: &str) -> String {
+    let part = |c: char| c.is_ascii_alphanumeric() || "-_.+/~%".contains(c);
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    // what stands before the next piece says that it is a credential
+    let (mut told, mut link) = (false, false);
+    while let Some(first) = rest.chars().next() {
+        if !part(first) {
+            // a name and its value have `:` or `=` between them, and quotes or spaces at most
+            let end = rest.find(part).unwrap_or(rest.len());
+            let between = &rest[..end];
+            let scheme = out.rsplit(|c| !part(c)).next().is_some_and(|w| ["bearer", "basic"].contains(&w.to_ascii_lowercase().as_str()));
+            let name = out.rsplit(|c| !part(c)).next().is_some_and(named);
+            let joins = between.chars().all(|c| c.is_whitespace() || ":=\"'\\".contains(c));
+            told = joins && ((scheme && between.trim().is_empty()) || (name && between.contains([':', '='])));
+            link = between.ends_with(':') && rest[end..].starts_with("//");
+            out.push_str(between);
+            rest = &rest[end..];
+            continue;
+        }
+        // after a name the value goes to the next space or quote, whatever signs are in it
+        let whole = rest.find(|c: char| c.is_whitespace() || "\"'`,;)}]\\".contains(c)).unwrap_or(rest.len());
+        let piece = rest.find(|c: char| !part(c)).unwrap_or(rest.len());
+        if let Some(at) = rest[..whole].rfind('@').filter(|at| link && !rest[2..*at].contains('/')) {
+            out.push_str(&format!("//{MASKED}"));
+            rest = &rest[at..];
+        } else if told && guarded(&rest[..whole]) {
+            out.push_str(MASKED);
+            rest = &rest[whole..];
+        } else {
+            let one = &rest[..piece];
+            out.push_str(if looks_like_one(one) { MASKED } else { one });
+            rest = &rest[piece..];
+        }
+        (told, link) = (false, false);
+    }
+    out
+}
+
+/// Is what stands after a credential's name a credential, and not a word of a sentence or a count?
+fn guarded(value: &str) -> bool {
+    let digits = value.bytes().filter(u8::is_ascii_digit).count();
+    let mixed = value.chars().skip(1).any(|c| c.is_ascii_uppercase()) && value.chars().any(|c| c.is_ascii_lowercase());
+    value.len() >= 16 || (value.len() >= 4 && digits > 0 && digits < value.len()) || (value.len() >= VALUE_MIN && (mixed || digits == value.len()))
+}
+
+/// Does an unbroken piece of text look like a credential by itself?
+fn looks_like_one(piece: &str) -> bool {
+    // the word the node gives a body in a credential's place opens nothing but its own proxy, for
+    // one session: `body --check` shows it to say which of the two the harness had
+    if piece.strip_prefix(crate::NAME).and_then(|p| p.strip_prefix("-stand-in-")).is_some_and(|p| p.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return false;
+    }
+    if piece.len() >= VALUE_MIN + 4 && BEGINS.iter().any(|b| piece.starts_with(b)) {
+        return true;
+    }
+    // a path is judged folder by folder
+    if piece.contains('/') && (piece.starts_with(['/', '~', '.']) || piece.contains("//")) {
+        return piece.split('/').any(looks_like_one);
+    }
+    // of words and numbers put together, as a model's name is, or not
+    let word = |w: &str| w.len() < 4 || (w.len() < UNBROKEN_MIN && (w.bytes().all(|b| b.is_ascii_digit()) || (w.bytes().all(|b| b.is_ascii_alphabetic()) && !w.bytes().skip(1).any(|b| b.is_ascii_uppercase() != w.as_bytes()[w.len() - 1].is_ascii_uppercase()))));
+    unbroken(piece) && !piece.split(['-', '_', '.', '/']).all(word)
+}
+
+/// A text with every one of the values cut out, and what is left of one where the text was
+/// shortened: `clip_text` says so with a mark, and the piece before the mark may begin a value.
 pub fn cut(text: &str, values: &[String]) -> String {
+    let mut text = cut_whole(text, values);
+    let mut from = 0;
+    while let Some(at) = text[from..].find(" bytes more]").map(|at| from + at) {
+        from = at + 1;
+        let Some(mark) = text[..at].rfind('[').filter(|open| text[open + 1..at].bytes().all(|b| b.is_ascii_digit())) else { continue };
+        let left = |v: &String| (PIECE_MIN..v.len()).rev().find(|n| v.is_char_boundary(*n) && text[..mark].ends_with(&v[..*n]));
+        if let Some(n) = values.iter().filter_map(left).max() {
+            text.replace_range(mark - n..mark, CUT);
+            from = from - n + CUT.len();
+        }
+    }
+    text
+}
+
+/// A beginning of a value shorter than this is not looked for at a cut.
+const PIECE_MIN: usize = 4;
+
+fn cut_whole(text: &str, values: &[String]) -> String {
     // Replace longer credentials first. Otherwise cutting a short prefix can leave the
     // suffix of a longer credential in the trace.
     let mut values: Vec<_> = values.iter().collect();
@@ -110,6 +206,61 @@ pub fn cut_all(value: Value, values: &[String]) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_a_shortened_text_keeps_of_a_value_is_cut_too() {
+        let values = vec!["EXAMPLE-CREDENTIAL".to_string()];
+        for pad in 980..1002 {
+            let text = crate::acp::clip_text(&format!("{} {} and more", "x".repeat(pad), values[0]), 1_000);
+            let said = cut(&text, &values);
+            assert!(!said.contains("EXAM"), "{pad}: {}", &said[970..]);
+            assert!(said.contains(" bytes more]"));
+        }
+        assert_eq!(cut("[x bytes more] EXAMPLE-CRED [3 bytes more]", &values), "[x bytes more] EXAMPLE-CRED [3 bytes more]", "it is not at the cut");
+    }
+
+    #[test]
+    fn what_looks_like_a_credential_is_taken_out_of_a_harness_s_words() {
+        for (said, secret) in [
+            ("Authorization: Bearer abc123def", "abc123def"),
+            ("401 with \"x-api-key\": \"p4ss!w@rd\", go on", "p4ss!w@rd"),
+            ("{\\\"access_token\\\":\\\"zz9-plural\\\"}", "zz9-plural"),
+            ("MY_PASSWORD=hunter2 npm start", "hunter2"),
+            ("key sk-ant-short99 refused", "sk-ant-short99"),
+            (concat!("cannot reach https:", "//ada:hunter2", "@example.com/x"), "hunter2"),
+            ("GET /v1?key=AbCdEfGhIj&x=1", "AbCdEfGhIj"),
+            ("saw eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "eyJhb"),
+            ("saw 0f0e0d0c0b0a09080706050403020100", "0f0e0d"),
+            ("saw QWxhZGRpbjpvcGVuIHNlc2FtZQ/0123456789+abc", "QWxh"),
+        ] {
+            let left = mask(said);
+            assert!(!left.contains(secret) && left.contains(MASKED), "{said} -> {left}");
+            assert_eq!(mask(&left), left, "a second time changes nothing");
+        }
+        for honest in [
+            "session/prompt: Internal error: The model 'us.anthropic.claude-sonnet-4-5-20250929-v1' is not available on your plan",
+            "exit status: 3: cannot open /srv/ada/projects/a-long-name-of-a-folder/src/lib.rs:12",
+            "authentication_error: Invalid x-api-key",
+            "rate limited: 4000 tokens a minute, see https://docs.example.com/limits",
+            "the session token: expired",
+            "bad login ekip-stand-in-0f0e0d0c0b0a09080706050403020100",
+        ] {
+            assert_eq!(mask(honest), honest);
+        }
+    }
+
+    #[test]
+    fn taking_out_comes_to_an_end_for_every_short_text() {
+        // a word that began with a dot and held no slash was looked at for ever, and ended the node
+        for honest in ["...", "waiting ... ~ .hidden", "./run ../x ~/y"] {
+            assert_eq!(mask(honest), honest);
+        }
+        let signs = [".", "~", "/", "@", ":", "=", " ", "\"", "a", "é", "key", "Bearer", "https"];
+        for n in 0..signs.len().pow(4) {
+            let text: String = (0..4).map(|at| signs[n / signs.len().pow(at) % signs.len()]).collect();
+            mask(&text);
+        }
+    }
 
     #[test]
     fn a_token_is_one_value_and_a_sign_in_file_is_each_of_its_credentials() {

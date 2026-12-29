@@ -399,6 +399,30 @@ pub const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// How much of a child's standard error the node keeps, from the end.
 const STDERR_KEPT: usize = 2048;
 
+/// The end of what a process wrote on its error output. What was dropped from its front may have
+/// been the beginning of a credential, so what is left of a line, or of a word, goes with it.
+#[derive(Default)]
+pub(crate) struct Tail {
+    kept: Vec<u8>,
+    dropped: bool,
+}
+
+impl Tail {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        self.kept.extend_from_slice(bytes);
+        let over = self.kept.len().saturating_sub(STDERR_KEPT);
+        self.dropped |= over > 0;
+        self.kept.drain(..over);
+    }
+    pub(crate) fn text(&self) -> String {
+        let from = match self.dropped {
+            false => 0,
+            true => [b"\n".as_slice(), b" \t".as_slice()].iter().find_map(|ends| self.kept.iter().position(|b| ends.contains(b))).unwrap_or(self.kept.len()),
+        };
+        String::from_utf8_lossy(&self.kept[from..]).trim().to_string()
+    }
+}
+
 impl Body for CommandBody {
     fn open(&self, opening: &Opening, habitat: &dyn Habitat) -> Result<Box<dyn Running>> {
         let env = environment(habitat, &self.env, opening.env);
@@ -414,7 +438,7 @@ impl Body for CommandBody {
                 let _ = stdin.write_all(input.as_bytes());
             });
         }
-        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Tail::default()));
         if let Some(mut pipe) = child.stderr.take() {
             let kept = stderr.clone();
             std::thread::spawn(move || {
@@ -423,10 +447,7 @@ impl Body for CommandBody {
                     if n == 0 {
                         break;
                     }
-                    let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
-                    kept.extend_from_slice(&chunk[..n]);
-                    let over = kept.len().saturating_sub(STDERR_KEPT);
-                    kept.drain(..over);
+                    kept.lock().unwrap_or_else(|p| p.into_inner()).add(&chunk[..n]);
                 }
             });
         }
@@ -436,7 +457,7 @@ impl Body for CommandBody {
 
 struct RunningChild {
     child: Child,
-    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Tail>>,
     ended: Option<Ended>,
 }
 
@@ -446,7 +467,7 @@ impl Running for RunningChild {
             match self.child.try_wait() {
                 Ok(None) => {}
                 Ok(Some(status)) => {
-                    let said = String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(|p| p.into_inner())).trim().to_string();
+                    let said = self.stderr.lock().unwrap_or_else(|p| p.into_inner()).text();
                     let detail = if said.is_empty() { status.to_string() } else { format!("{status}: {said}") };
                     self.ended = Some(Ended::new(status.success(), detail));
                 }

@@ -945,6 +945,48 @@ fn a_model_refused_after_the_addition_is_said_after_the_terminal_is_closed() {
     assert!(said.contains("failed: its last session ended before it did anything. It said: \"session/prompt") && said.contains("not available on your plan"), "{said}");
 }
 
+/// A harness's own words are kept and shown without a credential in them: one it was handed,
+/// wherever the words are shortened, and one it signed in with by itself.
+#[test]
+fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
+    const HANDED: &str = "EXAMPLE-CREDENTIAL";
+    let b = Bench::made("no-credential", &["claude"], "idle");
+    let k = b.k();
+    k.store.save_secret("sample", HANDED.as_bytes()).unwrap();
+    let mut all = body::bodies(&k.store).unwrap();
+    // "exit status: 1: " stands before the words, and 1,000 bytes are kept
+    let xs = |n: usize| "x".repeat(n);
+    let words = [
+        ("across", format!("echo {} $SAMPLE >&2", xs(970))),
+        ("one-past", format!("echo {} $SAMPLE >&2", xs(1_001 - 16 - 1 - HANDED.len()))),
+        ("dropped", format!("echo $SAMPLE {} >&2; echo the reason >&2", xs(2_048 - 12 - 8))),
+        ("its-own", "echo 'refused with Authorization: Bearer abc123def456, key sk-ant-short99 and TOKEN=hunter2' >&2".to_string()),
+    ];
+    for (name, says) in &words {
+        let spec = Spec { secret_env: BTreeMap::from([("SAMPLE".to_string(), "sample".to_string())]), ..Spec::command(vec!["/bin/sh".into(), "-c".into(), format!("{says}; exit 1")], BTreeMap::new()) };
+        all.insert(name.to_string(), spec);
+    }
+    body::set_bodies(&k.store, &all).unwrap();
+    drop(k);
+    let agents: Vec<Value> = words.iter().map(|(name, _)| json!({ "name": name, "body": name, "seed": "page.md", "read": ["yard"], "write": ["yard"] })).collect();
+    let folder = b.folder("leaky", &json!({ "spaces": [{ "name": "yard" }], "agents": agents }), &[("page.md", "Do it.")]);
+    let _node = b.serve();
+    b.ok(&["team", "add", &folder]);
+    until("each has failed", || b.team("leaky")["roles"].as_array().unwrap().iter().all(|r| r["state"] == "failed"));
+    let k = b.k();
+    let traces: Vec<String> = k.sessions().unwrap().iter().filter_map(|s| s.trace.clone()).map(|hash| k.trace(&hash).unwrap().unwrap().to_string()).collect();
+    assert_eq!(traces.iter().filter(|t| t.contains("\"detail\"")).count(), words.len(), "{traces:?}");
+    let screen = std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
+    for (place, said) in [("the traces", traces.join("\n")), ("the JSON", b.team("leaky").to_string()), ("the list", b.ok(&["teams"])), ("the screen", screen)] {
+        // no piece of it either
+        for piece in ["EXAM", "DENTIAL", "abc123", "sk-ant", "hunter2"] {
+            assert!(!said.contains(piece), "{place} says {piece}: {said}");
+        }
+    }
+    let said = |role: &str| b.team("leaky")["roles"].as_array().unwrap().iter().find(|r| r["role"] == role).unwrap()["said"].as_str().unwrap().to_string();
+    assert!(said("dropped").contains("the reason") && said("its-own").contains("refused with Authorization: Bearer [taken out"), "{} {}", said("dropped"), said("its-own"));
+}
+
 /// What a role falls back to is the harness the fewest other roles of its team are on.
 #[test]
 fn a_role_falls_back_to_the_harness_the_fewest_others_are_on() {

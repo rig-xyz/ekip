@@ -4836,9 +4836,12 @@ before the team is written: a session is opened, no prompt is sent (`acp::takes_
 refusal counts as not ready, of a model the entry names by default as of one that was asked for. A plain command has no model to choose, so a model named for one counts
 as refused. A sealed body is not asked, and a harness may open a session and refuse the prompt: that
 is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
-record and its trace (`Kernel::why_failed`). Since 0.2.4 the trace of a failed session keeps the line the screen
-showed, cut at 1,000 bytes, as `reported.detail` (`Kernel::failed_with`), so that line outlives the terminal.
-Not for a harness that is signed out.
+record and its trace (`Kernel::why_failed`). For a failed session with a nonempty message and no sign-out, `reported.detail`
+keeps up to 1,000 bytes of the message plus a truncation marker (0.2.4, `Kernel::failed_with`). Before the
+message is shortened, kept or shown, the values handed to the session are cut out of the whole of it
+(`guard::cut`), then whatever looks like a credential (`guard::mask`): an open harness signs in by itself, and
+ekip does not know with what. The end of its error output that is kept starts at a whole line or word, so half
+a credential does not stay. A short credential nobody handed over, with no name beside it, is not found.
 
 A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
 "space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared
