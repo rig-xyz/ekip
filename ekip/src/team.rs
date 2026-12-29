@@ -611,27 +611,33 @@ fn spend_words(tokens: &DailyUsage, open: u64, basis: Basis) -> String {
 }
 
 /// The day so far, read once for a whole list, in what the node that runs here counts the budget in,
-/// or else in what was asked for.
-fn used_today(k: &Kernel) -> Result<UsedToday> {
-    UsedToday::read(k, kernel::kernel::wall_clock(), k.store.served_basis().unwrap_or(k.budget_basis))
+/// or, when none runs, in what was asked for. With it, the figure the budget is held against: none when
+/// that node does not say what it counts in, or an open session's figure cannot be added.
+fn used_today(k: &Kernel) -> Result<(UsedToday, Option<u64>)> {
+    let basis = k.store.served_basis();
+    let day = UsedToday::read(k, kernel::kernel::wall_clock(), basis.unwrap_or(k.budget_basis))?;
+    let used = day.all().filter(|_| basis.is_some() || !k.store.is_served());
+    Ok((day, used))
 }
 
 /// One team, as `ekip teams --json` prints it.
-fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str, day: &UsedToday) -> Result<Value> {
+fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str, (day, used): &(UsedToday, Option<u64>)) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
     let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
     let fallbacks = fallbacks(me)?;
     let (sessions, now) = (&day.sessions, kernel::kernel::wall_clock());
-    // not known when an open session counts in other units
-    let spent = k.budget()?.zip(day.all()).filter(|(per_day, used)| used >= per_day);
-    // as the node decides it: a reason to wake that has come, and none of them from a person
-    let held = |a: &Agent| -> Result<bool> {
-        if spent.is_none() || a.script.is_some() || k.needs_review(sessions, &a.id, &a.key)? {
-            return Ok(false);
+    let budget = k.budget()?;
+    let spent = budget.zip(*used).filter(|(per_day, used)| used >= per_day);
+    // as the node decides it: a reason to wake that has come, and none of them from a person. None:
+    // it would be held if the budget is spent, and whether it is cannot be told
+    let held = |a: &Agent| -> Result<Option<bool>> {
+        if budget.is_none() || (used.is_some() && spent.is_none()) || a.script.is_some() || k.needs_review(sessions, &a.id, &a.key)? {
+            return Ok(Some(false));
         }
         let mut fired = k.triggers_of(a, &a.key)?;
         fired.retain(|t| t.fired(now, &Config::default()));
-        Ok(!fired.is_empty() && !fired.iter().any(|t| matches!(t, Trigger::Event { person: true, .. })))
+        let waits = !fired.is_empty() && !fired.iter().any(|t| matches!(t, Trigger::Event { person: true, .. }));
+        Ok(if waits { used.map(|_| true) } else { Some(false) })
     };
     let last: HashMap<String, &Sat> = sessions.iter().map(|sat| (sat.agent.clone(), sat)).collect();
     let mut roles = Vec::new();
@@ -642,11 +648,11 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str, day: &UsedToday) -> 
         let why = last.map(|sat| k.why_failed(sat, &a.key)).transpose()?.flatten();
         let (tokens, open) = spend(sessions, &log.started_by(HashSet::from([a.key.as_str()])));
         let idle = log.live.contains(&a.id) && last.is_none_or(|sat| sat.how.is_some());
-        let held = idle && held(a)?;
+        let held = if idle { held(a)? } else { Some(false) };
         let (state, waiting_for) = match last {
             _ if !log.live.contains(&a.id) => ("stopped", None),
             Some(sat) if sat.how.is_none() => ("working", None),
-            _ if held => (if why.is_some() { "failed" } else { "waiting" }, Some("the day's budget, which is spent".to_string())),
+            _ if held == Some(true) => (if why.is_some() { "failed" } else { "waiting" }, Some("the day's budget, which is spent".to_string())),
             Some(_) if why.is_some() => ("failed", Some(waits(k, a, &names)?)),
             Some(_) if k.triggers_of(a, &a.key)?.iter().any(|t| matches!(t, Trigger::CutOff { .. })) => ("waiting", Some(match k.needs_review(sessions, &a.id, &a.key)? {
                 true => "a word from you: it was cut off too many times in a row".to_string(),
@@ -715,6 +721,9 @@ fn print(teams: &[Value], person: &str) {
             let units = t["budget_spent"]["basis"].as_str().filter(|b| *b != "total").map(|b| format!(" {b} tokens")).unwrap_or_default();
             let more = used.max(per_day).saturating_mul(2).div_ceil(1_000_000).max(1);
             println!("  The day's token budget is spent ({} of {}{units}). To raise it, run `{NAME} budget {more}M/day --as {person}`. Automatic model sessions can resume when budget is available if nothing else blocks them.", short(used), short(per_day));
+        }
+        if t["roles"].as_array().into_iter().flatten().any(|r| r["held_by_budget"].is_null()) {
+            println!("  Whether the day's token budget holds a role back is not known: {NAME} here cannot tell what every session is counted in, as with one before 0.2.4 running.");
         }
     }
 }

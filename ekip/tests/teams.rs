@@ -1006,7 +1006,7 @@ fn a_credential_in_a_harness_s_words_is_neither_kept_nor_shown() {
 fn the_budget_is_what_the_node_counts() {
     let b = Bench::crew("other-basis", &["codex"]);
     let log = std::fs::File::create(b.base.join("serve.txt")).unwrap();
-    let _node = Node(b.command(&["serve", "--habitat", "plain", "--window", "0", "--jitter", "0", "--budget-basis", "output"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    let node = Node(b.command(&["serve", "--habitat", "plain", "--window", "0", "--jitter", "0", "--budget-basis", "output"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
     until("the node serves", || std::fs::read_to_string(b.base.join("serve.txt")).unwrap().contains("serving http"));
     let read = |args: &[&str]| b.run(args).1;
     let plain = read(&["budget"]);
@@ -1017,6 +1017,25 @@ fn the_budget_is_what_the_node_counts() {
     b.ok(&["team", "add", "reviewer"]);
     until("it is held", || b.team("reviewer")["budget_spent"]["basis"] == "output");
     assert!(b.ok(&["teams"]).contains("budget is spent (100k of 50k output tokens)"));
+
+    // the node is killed, and one from before 0.2.4 takes its place: it holds the same file, and
+    // leaves in it what the other wrote. What it counts in is not known, with no session open too
+    drop(node);
+    assert_eq!(b.k().store.served_basis(), None, "no node runs");
+    let earlier = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(b.k().store.state.join("serving")).unwrap();
+    earlier.try_lock().unwrap();
+    assert_eq!(std::fs::read_to_string(b.k().store.state.join("serving")).unwrap(), "output");
+    let said: Value = serde_json::from_slice(&b.command(&["budget"]).output().unwrap().stdout).unwrap();
+    assert!(said["node_basis"].is_null(), "{said}");
+    assert!(read(&["budget"]).contains("does not say what it counts the budget in"));
+    let t = b.team("reviewer");
+    assert!(t["budget_spent"].is_null() && t["roles"].as_array().unwrap().iter().any(|r| r["held_by_budget"].is_null()), "{t}");
+    let said = b.ok(&["teams"]);
+    assert!(!said.contains("budget is spent") && !said.contains("budget, which is spent") && said.contains("holds a role back is not known"), "{said}");
+    drop(earlier);
+    // and a node of this build says it again
+    let _node = b.serve();
+    assert_eq!(b.k().store.served_basis(), Some(kernel::usage::Basis::Total));
 }
 
 /// What a role falls back to is the harness the fewest other roles of its team are on.

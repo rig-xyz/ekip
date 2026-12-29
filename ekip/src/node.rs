@@ -444,6 +444,8 @@ pub struct Node {
     next_look: u64,
     /// A clock that stops while the machine sleeps, when the node was given one.
     awake: Option<Clock>,
+    /// Held while what the file below says is this node's own word, and let go before it.
+    _says: Option<std::fs::File>,
     /// Held for as long as the node lives: a second node on the same swarm and the same state
     /// folder would close this one's sessions as lost and wake every agent a second time.
     _only: std::fs::File,
@@ -467,9 +469,9 @@ pub struct LiveSession {
     /// Provisional, in the running node's budget units. Not a close record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_estimate: Option<u64>,
-    /// 0.2.4: what those units are.
-    #[serde(default)]
-    pub budget_basis: Basis,
+    /// 0.2.4: what those units are. None: written by an earlier build, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_basis: Option<Basis>,
     pub wake: String,
     pub agent: String,
     pub key: String,
@@ -501,7 +503,7 @@ pub struct UsedToday {
     pub basis: Basis,
     pub open: u64,
     /// The open sessions of agents that run on a model, how many of them gave no figure yet, and
-    /// how many gave one in other units than `basis`: that one is not added.
+    /// how many gave one in other units than `basis`, or in units nobody said: that one is not added.
     pub open_sessions: u64,
     pub open_silent: u64,
     pub open_other: u64,
@@ -522,7 +524,7 @@ impl UsedToday {
         for sat in sessions.iter().filter(|s| s.how.is_none() && !scripts.contains(s.agent.as_str())) {
             open_sessions += 1;
             match live.iter().find(|l| l.wake == sat.wake).and_then(|l| Some((l.budget_estimate?, l.budget_basis))) {
-                Some((n, of)) if of == basis => open = open.saturating_add(n),
+                Some((n, of)) if of == Some(basis) => open = open.saturating_add(n),
                 Some(_) => open_other += 1,
                 None => open_silent += 1,
             }
@@ -530,7 +532,7 @@ impl UsedToday {
         Ok(UsedToday { sessions, live, closed, basis, open, open_sessions, open_silent, open_other })
     }
 
-    /// None when an open session counts in other units, and the sum would be of neither.
+    /// None when an open session counts in other units, or in unknown ones: there is no sum of them.
     pub fn all(&self) -> Option<u64> {
         (self.open_other == 0).then(|| self.closed.charged(self.basis).saturating_add(self.open))
     }
@@ -645,6 +647,7 @@ impl Node {
         // folder, once the file is right: the system lets go of both however the process ends
         only.set_len(0)?;
         std::io::Write::write_all(&mut &only, k.budget_basis.label().as_bytes())?;
+        let says = std::fs::File::open(&k.store.state).ok().filter(|folder| folder.lock().is_ok());
         for wake in k.wakes()? {
             if wake.closed.is_none() {
                 // what the proxy counted for it, when it counted anything
@@ -708,6 +711,7 @@ impl Node {
             cmd_baseline_dirty: false,
             next_look: 0,
             awake: None,
+            _says: says,
             _only: only,
             checking: Vec::new(),
             last_live: String::new(),
@@ -1328,7 +1332,7 @@ impl Node {
                 LiveSession {
                     progress: act.progress,
                     budget_estimate: l.running.budget_tokens(self.k.budget_basis),
-                    budget_basis: self.k.budget_basis,
+                    budget_basis: Some(self.k.budget_basis),
                     wake: l.wake.clone(),
                     agent: l.agent.id.clone(),
                     key: l.agent.key.clone(),

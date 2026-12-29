@@ -141,6 +141,21 @@ fn a_wake_that_is_cancelled_is_not_said_to_be_held() {
     assert_eq!(held(&mut w), []);
 }
 
+/// What a node counts in is its own word only while it runs: one that stopped, however it stopped,
+/// leaves the word behind, and an earlier build that serves next does not change it.
+#[test]
+fn what_an_earlier_node_counted_in_is_not_taken_for_what_this_one_does() {
+    let w = world("stale-basis");
+    let (store, dir) = (w.node.k.store.state.clone(), w.dir.clone());
+    let served = || kernel::Kernel::open_with(&dir, kernel::Setup { state: Some(store.clone()), ..Default::default() }).unwrap().store.served_basis();
+    assert_eq!(served(), Some(Basis::Total));
+    drop(w.node);
+    assert_eq!(served(), None);
+    let earlier = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("serving")).unwrap();
+    earlier.try_lock().unwrap();
+    assert_eq!((served(), std::fs::read_to_string(store.join("serving")).unwrap().as_str()), (None, "total"));
+}
+
 /// The node's own figure for an open session is read before the log: when the session ends in
 /// between, what it used is in the log, and is not counted a second time.
 #[test]
@@ -159,6 +174,13 @@ fn a_session_that_ends_while_the_day_is_read_is_counted_once() {
     // in other units: no sum
     let other = day(&w, row("output", 700), Basis::Total);
     assert_eq!((other.open, other.open_other, other.all()), (0, 1, None));
+    // written by an earlier build, which names no unit: no sum either, on any basis
+    let mut unsaid = serde_json::to_value(row("total", 700)).unwrap();
+    unsaid.as_object_mut().unwrap().remove("budget_basis").unwrap();
+    for basis in [Basis::Total, Basis::Output] {
+        let old = day(&w, serde_json::from_value(unsaid.clone()).unwrap(), basis);
+        assert_eq!((old.open, old.open_other, old.all()), (0, 1, None));
+    }
     let before = row("total", 700);
     let mut end = kernel::body::Ended::new(true, "exit 0");
     end.usage = serde_json::from_value(json!({ "reported_tokens": 1_000 })).unwrap();

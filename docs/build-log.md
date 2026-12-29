@@ -692,7 +692,9 @@ tests where the format number or a record is written out.
   agents/<name>.key    the secret keys of the agents this node runs, apart from keys/
   bodies.json          the commands this node may run as bodies, by name
   tainted              the habitats a tainted session ran in, one id per line
-  serving              an empty file the running node holds a lock on
+  serving              the file the running node holds a lock on. Since 0.2.4 it says what that node counts
+                       the day's budget in, which holds only while the node also locks <root id>/
+                       itself: an earlier build takes the file and leaves the word of the node before it
 ```
 
 `keys/` holds the keys of people and the keys made by hand with `ekip id`. `agents/` holds the

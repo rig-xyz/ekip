@@ -3513,7 +3513,10 @@ fn run(cli: &Cli) -> Result<()> {
             if let Some(node) = node.filter(|node| node != budget_basis) {
                 eprintln!("{NAME}: these figures are in {} tokens, and the node that runs here holds the budget against {} tokens: `{NAME} budget --budget-basis {}` shows what it counts", budget_basis.label(), node.label(), node.label());
             }
-            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": closed, "closed_usage": used.closed, "used_by_finished_sessions": closed, "used_by_open_sessions": all.map(|_| used.open), "used_with_open_sessions": all, "open_sessions": used.open_sessions, "open_sessions_with_no_figure": used.open_silent, "open_sessions_on_another_basis": used.open_other, "node_basis": node }).to_string()));
+            if node.is_none() && k.store.is_served() {
+                eprintln!("{NAME}: the node that runs here does not say what it counts the budget in, as one before 0.2.4 does not: these figures are in {} tokens, and it may count others", budget_basis.label());
+            }
+            println!("{}", terminal_json(&json!({ "budget": k.budget()?, "basis": budget_basis, "used_today": closed, "closed_usage": used.closed, "used_by_finished_sessions": closed, "used_by_open_sessions": all.map(|_| used.open), "used_with_open_sessions": all, "open_sessions": used.open_sessions, "open_sessions_with_no_figure": used.open_silent, "open_sessions_not_added": used.open_other, "node_basis": node }).to_string()));
         }
         Command::Budget { amount: Some(amount), who, .. } => {
             let who = who.clone().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "me".to_string());
