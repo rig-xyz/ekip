@@ -254,9 +254,11 @@ An event that can never be allowed is left out as soon as its dependencies are p
 waiting for its turn by the clock, and what names it no longer waits for it. (Until 0.2.2 it kept
 its place. The index as it is written never knew of it, so an allowed event that named one with a
 clock far ahead sat in one place live and in another after a rebuild, and the last budget set
-could change.) Two records are judged also by what they do not name: a space an agent makes, by
-how many there are, and a promotion, by the kinds its outbox was last given. Refused, from a writer
-who holds the grant either takes, such a record keeps its turn, and the node reads the files again
+could change.) Three records are judged also by what they do not name: a space an agent makes, by
+how many there are; a promotion, by the kinds its outbox was last given; and (since 0.2.4) an open
+agent, when the giver of its writer's grant also wrote a sealed agent record for the writer's key,
+by whether the writer is a person. Refused, from a writer who holds the grant each takes, such a
+record keeps its turn, and the node reads the files again
 after a write that belongs before it. No other refused line causes that. An accepted one dated
 ahead does, and some take no grant (a timer): `review/BACKLOG.md`. (`tests/order_live.rs`)
 

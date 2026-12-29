@@ -13,6 +13,14 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Fixed
+
+- An agent is no longer lost when the index is rebuilt. It could vanish, with its journal, when the key that started it had first been proposed as a sealed agent, was given the right to start agents, and only then was named a person.
+
+### Upgrading
+
+- The first open builds the index again. An agent an earlier version had lost in a rebuild (see "Fixed") is back, with its journal and what it was allowed, and may wake: `ekip map` lists the agents, and is worth a look before you let the swarm go on, and `ekip undo` one you do not want. A node still on 0.2.3 or older leaves such an agent out, so two people sharing a swarm should both upgrade.
+
 ## [0.2.3] - 2026-12-28
 
 Format: 4 (opens 2, 3, 4).

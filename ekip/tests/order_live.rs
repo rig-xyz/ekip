@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use kernel::agent::Give;
 use kernel::event::{Draft, Line, KERNEL_SPACE};
 use kernel::{At, Body, Event, Filter, Identity, Kernel, Op, Rule, What};
 use std::path::PathBuf;
@@ -230,4 +231,63 @@ fn an_allowed_record_dated_far_ahead_slows_writes_and_holds_back_what_names_it()
         assert_eq!(t.k.budget().unwrap(), Some(budget), "{ahead} ms ahead, rebuilt");
         assert_eq!(t.k.dump().unwrap(), dump, "a rebuild changed the index");
     }
+}
+
+fn open_agent(key: &Identity, label: Option<&str>, sealed: Option<bool>) -> String {
+    serde_json::to_string(&Op::Agent { key: key.id(), body: "stand-in".into(), seed: "".into(), label: label.map(String::from), script: None, model: None, effort: None, sealed, writes: None }).unwrap()
+}
+
+/// A key a person proposed as a sealed agent, that never answered, and gave a spawn grant.
+fn proposed(t: &Two) -> (Identity, String) {
+    let kay = Identity::generate();
+    let ada = t.k.store.load_any("ada").unwrap();
+    let after = t.k.session_as("ada").unwrap().set_budget(500).unwrap().at;
+    t.foreign(&ada, At(after.0, after.1 + 1), Some(&t.k.root()), KERNEL_SPACE, &[], &open_agent(&kay, None, Some(true)));
+    let grant = t.k.session_as("ada").unwrap().grant(&kay.id(), What::Spawn, None, true).unwrap().id;
+    (kay, grant)
+}
+
+/// An open agent is judged by whether its writer is a person, which it does not name. Refused
+/// when what it names is placed, it keeps its turn, and is allowed there once the writer is one.
+#[test]
+fn an_open_agent_keeps_its_turn_until_its_writer_is_known_to_be_a_person() {
+    let t = two("live-open-agent");
+    let (kay, grant) = proposed(&t);
+    t.foreign(&kay, At(NOW + HOUR, 0), Some(&grant), KERNEL_SPACE, &[], &open_agent(&Identity::generate(), None, None));
+    assert_eq!(t.k.rejected().unwrap().len(), 1, "no person yet");
+    t.tick(20);
+    t.k.session_as("ada").unwrap().name_person(&kay.id()).unwrap();
+    assert!(t.k.rejected().unwrap().is_empty(), "it comes after the person record, and is allowed there");
+    let dump = t.k.dump().unwrap();
+    t.k.rebuild().unwrap();
+    assert_eq!(t.k.dump().unwrap(), dump, "a rebuild changed the index");
+}
+
+/// One that naming its writer a person would not allow is left out at once: written on a grant
+/// from a sealed agent, by a key that answered its sealed record, or wrong in another way.
+#[test]
+fn an_open_agent_that_could_never_be_allowed_forces_no_rebuild() {
+    let t = two("live-open-never");
+    let (kay, grant) = proposed(&t);
+    t.foreign(&kay, At(NOW + HOUR, 0), Some(&grant), KERNEL_SPACE, &[], &open_agent(&Identity::generate(), Some("no label\n"), None));
+    let ada = t.k.session_as("ada").unwrap();
+    let sealed = kernel::agent::Narrow { sealed: true, writes: None };
+    let par = ada.spawn_narrowed(Some("par"), None, "", "stand-in", None, None, sealed, &[Give::new(What::Spawn, None, true)], None).unwrap();
+    let direct = ada.grant(&par.key, What::Spawn, None, false).unwrap().id;
+    let next = Identity::generate();
+    let passed = t.k.session_as("par").unwrap().grant(&next.id(), What::Spawn, None, false).unwrap().id;
+    t.foreign(&next, At(NOW + HOUR, 0), Some(&passed), KERNEL_SPACE, &[], &open_agent(&Identity::generate(), None, None));
+    t.foreign(&t.k.store.load_any("par").unwrap(), At(NOW + HOUR, 0), Some(&direct), KERNEL_SPACE, &[], &open_agent(&Identity::generate(), None, None));
+    assert_eq!(t.k.rejected().unwrap().len(), 3);
+    t.mark();
+    t.tick(100);
+    for key in [&kay.id(), &next.id(), &par.key] {
+        ada.name_person(key).unwrap();
+    }
+    ada.set_budget(1_000).unwrap();
+    assert!(t.marked(), "writing after a record that can never be allowed read every file again");
+    t.tick(200);
+    t.k.session_as("bea").unwrap().set_budget(2_000).unwrap();
+    t.agrees();
+    assert_eq!(t.k.rejected().unwrap().len(), 3);
 }
