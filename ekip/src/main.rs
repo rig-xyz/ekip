@@ -1702,6 +1702,22 @@ const TIDY_WATCH: &str = include_str!("../starter/tidy_watch.py");
 /// Step 6i: adaptive topology reference guide stored in `work` for leads and sub-leads.
 const TOPOLOGIES: &str = include_str!("../starter/topologies.md");
 
+/// 0.2.4: the step of each page that says what its first session does, and what it says instead in a
+/// swarm that was started for a team: there neither runs until it is spoken to.
+const FIRST_WAKES: [(&str, &str); 2] = [
+    (
+        "1. First wake: scan the project folder, greet the person in {main} with ready bodies and 2–3 tasks, subscribe to {main}, and end.",
+        "1. First wake: the person wrote to you in {main}. Do what they ask, with no greeting, subscribe to {main}, and end. This swarm was started for a team of agents, which has its own request and spaces: leave its work to it, and do not guess what it waits for.",
+    ),
+    (
+        "1. On your first wake (just created), do NOT post in {main} (let the orchestrator greet). Call inspect once, record a brief baseline in your journal (ready bodies, repo state), subscribe with no timer (a filter on mentions of you, in {main}), and end.",
+        "1. Nothing wakes you before the first mention of you in {main}: start at step 2 then. Before you end, always subscribe with no timer (a filter on mentions of you, in {main}).",
+    ),
+];
+/// A built-in page, as it is in a swarm that was started for a team or not.
+fn page(text: &str, team: bool) -> String {
+    FIRST_WAKES.iter().filter(|_| team).fold(text.to_string(), |text, (alone, with_team)| text.replace(alone, with_team))
+}
 /// Step 6d: the example module `up` hands the orchestrator, as a stored item in `work`.
 const REFEREE: &str = include_str!("../starter/referee.py");
 
@@ -1923,6 +1939,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
             ModeArg::Hillclimb => HILLCLIMB.to_string(),
         },
     };
+    let text = page(&text, team);
     // the spaces' ids are known once they are made: the size is checked first, with ids as long
     // step 6d: what it may build for itself, which depends on an interpreter being here
     let python = python_here();
@@ -2066,6 +2083,16 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
     }
     gives.push(Give { what: What::Spawn, space: None, pass: true, bodies: Some(workers.clone()), scripts: true });
     let orchestrator = me.spawn_labelled(Some("orchestrator"), Some("orchestrator"), &seed, "orchestrator", &gives, None)?;
+    // 0.2.4: a swarm started for a team opens no session of ekip's own agents until they are
+    // spoken to: the person asked for the team, and pays for each
+    let speak_first = |name: &str, origin: Option<kernel::Origin>| -> Result<()> {
+        let key = k.store.load_agent_key(name)?;
+        let named = Filter { spaces: vec![main.clone()], tags: vec![kernel::lens::mention(&key.id())], origin, ..Filter::default() };
+        k.session(key).wakes_on(&named).map(drop)
+    };
+    if team {
+        speak_first("orchestrator", Some(kernel::Origin::Person))?;
+    }
     // step 6d/6i: passable space creation so the orchestrator can promote sub-leads with sub-spaces
     let create_cap = starter_pack.as_ref().map_or(16, starter::LoadedStarter::orchestrator_create_spaces);
     if create_cap > 0 {
@@ -2074,7 +2101,7 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
     let run_tidy = starter_pack.as_ref().map_or(!no_tidy, |p| p.effective_tidy(no_tidy));
     // Step 6h: built-in tidy agent caretaker agent (quiet repeating health/repo loop; opt out with --no-tidy or manifest tidy:false).
     if run_tidy {
-        let g_seed = TIDY
+        let g_seed = page(TIDY, team)
             .replace("{access}", if open { ACCESS_OPEN } else { "read-only" })
             .replace("{project}", &project.display().to_string())
             .replace("{main}", prompt::FIRST_SPACE)
@@ -2092,6 +2119,9 @@ fn starter_up(folder: &std::path::Path, who: Option<&str>, read: &[PathBuf], sta
         }
         // The label stays "gardener": it is written in the log and older builds look for it. Only the display says "tidy".
         me.spawn_labelled(Some("gardener"), Some("gardener"), &g_seed, "orchestrator", &g_gives, None)?;
+        if team {
+            speak_first("gardener", None)?;
+        }
         // The health check itself is a script on a timer: no model turn while all is well. It
         // posts in the main space only when the set of problems changes. Without python it is off,
         // and tidy only answers the person.

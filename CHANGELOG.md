@@ -27,6 +27,7 @@ A pull request that changes what a person or an agent sees adds one line under "
   - It counts from the first time 0.2.4 runs on this swarm's state folder: what was cut off before that waits for you. If you go back to 0.2.3 and return, what was cut off in between is woken again.
   - A session that finishes just as ekip stops can still be taken as cut off, and be woken once more.
   - An agent waiting for another attempt counts toward the active-agent limit only if it still has a live subscription. If another agent takes its place, the count can exceed the limit when it wakes.
+- A swarm that `ekip team add` or `ekip up --team` starts runs the team and nothing else that costs tokens. ekip's own orchestrator and tidy agent, which used about 180,000 tokens each before the team had done anything, open no session until you write to them in `#main`, and the orchestrator no longer greets you there with offers of its own.
 
 ## [0.2.3] - 2026-12-28
 

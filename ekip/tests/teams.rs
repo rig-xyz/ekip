@@ -384,6 +384,42 @@ fn adding_a_team_where_no_swarm_is_starts_one() {
     assert_eq!(b.team("reviewer")["state"], "running");
 }
 
+/// A swarm started for a team runs that team and nothing else that costs tokens: ekip's own two
+/// agents open no session until a person speaks to them, and what a person says to a role is not
+/// said to them.
+#[test]
+fn a_swarm_started_for_a_team_is_quiet_about_everything_else() {
+    let b = Bench::new("quiet-start", &["claude"]);
+    b.ok(&["up", "--make", "--as", "ada", "--team", "reviewer", "look", "at", "my", "change"]);
+    b.stand_in("idle");
+    b.stand_in_crew(&["claude"]);
+    let _node = b.serve();
+    until("the team did its work", || !b.events("main", &["settled"]).is_empty());
+    b.ok(&["wake", "reviewer.builder", "thank you", "--in", "main", "--as", "ada"]);
+    until("the role was woken", || b.wakes("reviewer.builder") >= 3);
+    b.ok(&["team", "add", &b.copied("second")]);
+    until("a second team works too", || b.events("main", &["settled"]).len() >= 2);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((b.wakes("orchestrator"), b.wakes("gardener")), (0, 0));
+    let k = b.k();
+    let page = |name: &str| kernel_seed(&k, name);
+    assert!(page("orchestrator").contains("started for a team") && !page("orchestrator").contains("greet the person"), "{}", page("orchestrator"));
+    assert!(page("gardener").contains("Nothing wakes you before") && !page("gardener").contains("just created"), "{}", page("gardener"));
+    // a line typed in the terminal is a person's, and names the one it is for
+    for (name, other) in [("orchestrator", 0), ("gardener", 1)] {
+        let key = k.store.load_agent_key(name).unwrap().id();
+        k.session_as("ada").unwrap().emit(&k.space_id("main").unwrap(), "are you there?", &[], &[kernel::lens::mention(&key)], None, None).unwrap();
+        until("it answers a person", || b.wakes(name) == 1);
+        assert_eq!(b.wakes(if other == 0 { "gardener" } else { "orchestrator" }), other);
+    }
+}
+
+fn kernel_seed(k: &Kernel, name: &str) -> String {
+    let key = k.store.load_agent_key(name).unwrap();
+    let agent = k.agent_of(&key.id()).unwrap().unwrap();
+    k.digest(&agent, &key, Vec::new(), false, &kernel::lens::Caps::default()).unwrap().seed.body.unwrap()
+}
+
 /// A folder with one page is one lead with that page and the person's words.
 #[test]
 fn a_page_of_words_is_a_team_and_starts_a_swarm() {
