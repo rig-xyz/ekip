@@ -10,6 +10,9 @@ environment knobs drive specific edge-case scenarios without modifying team fold
   - STANDIN_HILLCLIMB_MODE=two_goals  on 1st add runs Goal 1 (target 5); on 2nd add runs Goal 2 (target 10, 1 attempt=18)
   - STANDIN_FAIL_MODEL=<name>         exit non-zero when asked to run with this model
   - STANDIN_SLEEP_MS=<ms>             sleep before emitting (for mid-session stop checks)
+  - STANDIN_HOLD_FILE=<path>          while this file exists, hold the session open until killed or removed
+  - STANDIN_HOLD_ROLE=<role>          restrict STANDIN_HOLD_FILE to one role (e.g. "reviewer", "builder", or "*")
+  - STANDIN_ENTERED_FILE=<path>       append a line when a held session enters its hold loop
 """
 
 from __future__ import annotations
@@ -696,20 +699,48 @@ def run_content_editor(mcp: dict[str, Any], seed: str) -> None:
             reviewed.add(draft["id"])
 
 
+def _role_of_seed(seed: str) -> str:
+    if seed.startswith("You are the builder"):
+        return "builder"
+    if seed.startswith("You are the reviewer of a team of four"):
+        return "build-reviewer"
+    if seed.startswith("You are the reviewer"):
+        return "reviewer"
+    if seed.startswith("You are the coordinator of a team of four"):
+        return "coordinator"
+    if seed.startswith("You are the implementer of a team of four"):
+        return "implementer"
+    if seed.startswith("You are the verifier of a team of four"):
+        return "verifier"
+    return ""
+
+
 def main() -> int:
     opening = json.load(sys.stdin)
     fail_model = os.environ.get("STANDIN_FAIL_MODEL")
     if fail_model and opening.get("model") == fail_model:
         sys.stderr.write(f"unknown model: {fail_model}\n")
         return 1
-    sleep_ms = int(os.environ.get("STANDIN_SLEEP_MS", "0") or "0")
-    if sleep_ms > 0:
-        time.sleep(sleep_ms / 1000.0)
     mcp = opening["mcp"]
     digest = opening.get("digest", {})
     seed = (digest.get("seed") or {}).get("body", "")
     why = digest.get("why") or []
     first_wake = any(w.get("kind") == "spawn" for w in why if isinstance(w, dict))
+
+    hold_file = os.environ.get("STANDIN_HOLD_FILE")
+    hold_role = os.environ.get("STANDIN_HOLD_ROLE", "*")
+    if hold_file and (hold_role == "*" or _role_of_seed(seed) == hold_role):
+        entered_file = os.environ.get("STANDIN_ENTERED_FILE")
+        if entered_file:
+            with open(entered_file, "a", encoding="utf-8") as ef:
+                ef.write("entered\n")
+                ef.flush()
+        while os.path.exists(hold_file):
+            time.sleep(0.05)
+
+    sleep_ms = int(os.environ.get("STANDIN_SLEEP_MS", "0") or "0")
+    if sleep_ms > 0:
+        time.sleep(sleep_ms / 1000.0)
 
     if seed.startswith("You are the builder"):
         run_builder(mcp, digest, seed)

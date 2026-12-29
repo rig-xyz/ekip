@@ -187,26 +187,36 @@ def make_swarm(ekip: Path, repo: Path, env: dict[str, str], bodies: list[str]) -
         run_cli(ekip, repo, env, "body", bname, "--open", "--", PY, "-IB", STANDIN)
 
 
-def start_node(ekip: Path, repo: Path, env: dict[str, str], log_path: Path) -> sp.Popen[str]:
+def start_node(
+    ekip: Path,
+    repo: Path,
+    env: dict[str, str],
+    log_path: Path,
+    *,
+    extra_args: list[str] | None = None,
+) -> sp.Popen[str]:
     lf = log_path.open("a", encoding="utf-8")
+    cmd = [
+        str(ekip),
+        "serve",
+        "--open",
+        "--max-agents",
+        "16",
+        "--max-sessions",
+        "8",
+        "--timer-floor",
+        "500",
+        "--rest",
+        "0",
+        "--jitter",
+        "0",
+        "--window",
+        "0",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
     proc = sp.Popen(
-        [
-            str(ekip),
-            "serve",
-            "--open",
-            "--max-agents",
-            "16",
-            "--max-sessions",
-            "8",
-            "--timer-floor",
-            "500",
-            "--rest",
-            "0",
-            "--jitter",
-            "0",
-            "--window",
-            "0",
-        ],
+        cmd,
         cwd=repo,
         env=env,
         stdout=lf,
@@ -493,9 +503,6 @@ def conform(team_folder: Path, *, ekip_path: str | None = None) -> tuple[int, st
 
             # 8. Re-add the first team (Property 10)
             spaces_before_readd = list(tr_restart.team_spaces.get(team, []))
-            cmds_before_readd = len(
-                [e for e in tr_restart.events if e.get("in") in spaces_before_readd and "cmd" in (e.get("tags") or [])]
-            )
             run_cli(ekip, repo, env, "team", "add", str(team_folder.resolve()))
             wait_until(
                 "re-added team running",
@@ -517,38 +524,39 @@ def conform(team_folder: Path, *, ekip_path: str | None = None) -> tuple[int, st
                 timeout=4.0,
             )
             if team == "quality":
-                # Restart once while quality.lead is idle so pulse.py runs with lead inactive
-                # and emits the updated board (confirming the defect survives the later "holds" run).
-                cmds_now = len(
-                    [
-                        e
-                        for e in load_trace(repo, state).events
-                        if e.get("in") in spaces_before_readd and "cmd" in (e.get("tags") or [])
-                    ]
-                )
-                stop_node(proc)
-                proc = start_node(ekip, repo, env, node_log)
-                wait_until(
-                    "quality pulse cmd after idle restart",
-                    lambda: len(
-                        [
-                            e
-                            for e in load_trace(repo, state).events
-                            if e.get("in") in spaces_before_readd and "cmd" in (e.get("tags") or [])
-                        ]
+                # Ensure pulse.py runs while quality.lead is idle and emits the updated board
+                # (confirming the defect survives the later "holds" run). Under load, re-add
+                # may already have emitted that board before we reach this point; if so,
+                # restarting would produce identical output and be deduplicated by the watch baseline.
+                def _has_fix_board() -> bool:
+                    tr_q = load_trace(repo, state)
+                    for e in tr_q.events:
+                        if e.get("in") in spaces_before_readd and "cmd" in (e.get("tags") or []):
+                            try:
+                                out = json.loads(json.loads(e["body"]).get("output", "{}"))
+                                if any(item.get("why") == "fix" for item in out.get("next", [])):
+                                    return True
+                            except (ValueError, TypeError, AttributeError):
+                                pass
+                    return False
+
+                if not _has_fix_board():
+                    stop_node(proc)
+                    proc = start_node(ekip, repo, env, node_log)
+                    wait_until(
+                        "quality pulse cmd after idle restart",
+                        _has_fix_board,
+                        timeout=5.0,
                     )
-                    > cmds_now,
-                    timeout=5.0,
-                )
-                wait_until(
-                    "quality sessions closed after pulse",
-                    lambda: all(
-                        end_t is not None
-                        for aid in load_trace(repo, state).team_agents.get(team, [])
-                        for _, end_t, _ in load_trace(repo, state).sessions.get(aid, [])
-                    ),
-                    timeout=4.0,
-                )
+                    wait_until(
+                        "quality sessions closed after pulse",
+                        lambda: all(
+                            end_t is not None
+                            for aid in load_trace(repo, state).team_agents.get(team, [])
+                            for _, end_t, _ in load_trace(repo, state).sessions.get(aid, [])
+                        ),
+                        timeout=4.0,
+                    )
             tr_readd = load_trace(repo, state)
             if tr_readd.team_spaces.get(team, []) != spaces_before_readd:
                 raise AssertionError("Property 10 broken: re-adding team duplicated spaces")

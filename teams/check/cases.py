@@ -15,7 +15,12 @@ Cases:
   - first_wake_without_wakes_on    Astra #4: agents without `wakes_on` wake first even if pre-subscribed
   - hillclimb_goal_boundary        Astra #5: previous climb's winning score does not stop a new goal
   - concurrent_add                 two teams (with watches) added at the same moment to a running node
-  - add_during_restart             team added during node SIGINT + restart
+  - add_during_restart             team added during node SIGINT + restart (no manual `ekip wake`)
+  - restart_resumes_lost_session   deterministic mid-session shutdown cut-off auto-resumes with no dupes
+  - restart_ignores_capped_session capped session is not auto-restarted on node restart
+  - restart_ignores_failed_session failed session is not auto-restarted on node restart
+  - restart_keeps_stopped_team_stopped team stopped with `ekip team stop` stays stopped across restart
+  - restart_bounds_repeated_cutoffs repeated mid-session cut-offs on the same role are bounded
   - readd_waiting_for              re-added reviewer's waiting_for has no duplicate filter
   - readd_unfinished               Property 10: work left while stopped is picked up once on re-add
   - budget_notice                  Property 2 holds and team folder budget/limits are not silently ignored
@@ -283,38 +288,6 @@ def case_concurrent_add(ekip: Path) -> list[str]:
         return findings
 
 
-def shutdown_cut_off_role(
-    tr: monitors.Trace,
-    *,
-    first_node_returncode: int | None,
-) -> str | None:
-    """Return the reviewer role cut off by clean node shutdown, or None.
-
-    Recovery via `ekip wake` is permitted only when the first node exited normally
-    after SIGINT (returncode 0) and a role that has not yet posted its expected
-    event has a last pre-restart wake with exactly one close whose `op.how == "lost"`.
-    """
-    if first_node_returncode != 0:
-        return None
-    has_ready_before = any("ready" in (e.get("tags") or []) for e in tr.events)
-    has_verdict_before = any("verdict" in (e.get("tags") or []) for e in tr.events)
-    for role, expected_done in (("reviewer", has_verdict_before), ("builder", has_ready_before)):
-        if expected_done:
-            continue
-        role_agents = shapes._role_agents(tr, "reviewer", role)
-        if not role_agents:
-            continue
-        aid = role_agents[0]["id"]
-        spans = tr.sessions.get(aid, [])
-        if not spans:
-            continue
-        last_wid = spans[-1][2]
-        closes = tr.closes.get(last_wid, [])
-        if len(closes) == 1 and (closes[0].get("op") or {}).get("how") == "lost":
-            return role
-    return None
-
-
 def case_add_during_restart(ekip: Path) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="ekip-case-restart-") as td:
         root, repo, state, env = _bench(td, ekip, bodies=["orchestrator", "claude", "codex"])
@@ -334,57 +307,10 @@ def case_add_during_restart(ekip: Path) -> list[str]:
             if add_res.returncode != 0:
                 findings.append(f"team add during node shutdown failed ({add_res.returncode}): {add_res.stderr.strip()}")
                 return findings
-            tr_before = conform.load_trace(repo, state)
-            cut_off_role = shutdown_cut_off_role(tr_before, first_node_returncode=first_rc)
 
             proc = conform.start_node(ekip, repo, env, log_path)
-            if cut_off_role is not None:
-                # 0.2.3 known issue: a role cut off mid-session by node shutdown does not
-                # auto-resume on `ekip up`; give it a brief chance in case it already settled
-                # or auto-resumed, then apply the documented `ekip wake` step.
-                def _has_verdict() -> bool:
-                    return any("verdict" in (e.get("tags") or []) for e in conform.load_trace(repo, state).events)
-
-                deadline = time.monotonic() + 1.0
-                while time.monotonic() < deadline:
-                    if _has_verdict():
-                        break
-                    time.sleep(0.05)
-                else:
-                    conform.wait_until(
-                        "sessions closed before documented wake",
-                        lambda: all(
-                            end_t is not None
-                            for spans in conform.load_trace(repo, state).sessions.values()
-                            for _, end_t, _ in spans
-                        ),
-                        timeout=4.0,
-                    )
-                    if not _has_verdict():
-                        listed = json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
-                        rev = next((t for t in listed if t["team"] == "reviewer"), None)
-                        role_entry = next((r for r in (rev or {}).get("roles", []) if r["role"] == cut_off_role), None)
-                        if not rev or rev.get("state") != "running" or not role_entry or role_entry.get("state") != "waiting":
-                            findings.append(
-                                f"cut-off role reviewer.{cut_off_role} not in expected waiting state after restart: {rev!r}"
-                            )
-                            return findings
-                        if not _has_verdict():
-                            conform.run_cli(
-                                ekip,
-                                repo,
-                                env,
-                                "wake",
-                                f"reviewer.{cut_off_role}",
-                                "resume after shutdown",
-                                "--in",
-                                "main",
-                                "--as",
-                                "operator",
-                            )
-
             conform.wait_until(
-                "reviewer settled after restart",
+                "reviewer settled after restart without manual wake",
                 lambda: any(
                     "verdict" in (e.get("tags") or [])
                     for e in conform.load_trace(repo, state).events
@@ -405,6 +331,389 @@ def case_add_during_restart(ekip: Path) -> list[str]:
         tr, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
         findings.extend(f"monitor {k}: {v}" for k, v in res.items() if v)
         findings.extend(shapes.check_reviewer(tr, "reviewer"))
+        return findings
+
+
+def _entered_count(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    return len(path.read_text(encoding="utf-8").splitlines())
+
+
+def _reviewer_agent_id(tr: monitors.Trace) -> str | None:
+    agents = shapes._role_agents(tr, "reviewer", "reviewer")
+    return agents[0]["id"] if agents else None
+
+
+def case_restart_resumes_lost_session(ekip: Path) -> list[str]:
+    """Deterministic restart: a role held mid-session across node stop auto-resumes on restart with no dupes."""
+    with tempfile.TemporaryDirectory(prefix="ekip-case-resume-lost-") as td:
+        hold_file = Path(td).resolve() / "hold_reviewer"
+        entered_file = Path(td).resolve() / "entered_reviewer"
+        hold_file.write_text("hold\n", encoding="utf-8")
+        root, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=["orchestrator", "claude", "codex"],
+            extra_env={
+                "STANDIN_HOLD_ROLE": "reviewer",
+                "STANDIN_HOLD_FILE": str(hold_file),
+                "STANDIN_ENTERED_FILE": str(entered_file),
+            },
+        )
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        findings: list[str] = []
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "reviewer role entered and holding open session",
+                lambda: (
+                    _entered_count(entered_file) >= 1
+                    and (aid := _reviewer_agent_id(tr := conform.load_trace(repo, state))) is not None
+                    and any(end_t is None for _, end_t, _ in tr.sessions.get(aid, []))
+                ),
+                timeout=6.0,
+            )
+            # Stop node cleanly while reviewer is certainly mid-session
+            proc.send_signal(2)
+            first_rc = proc.wait(timeout=10)
+            proc._log_file.close()  # type: ignore[attr-defined]
+            proc = None
+            if first_rc != 0:
+                return [f"first node did not exit cleanly after SIGINT (returncode {first_rc})"]
+
+            tr_before = conform.load_trace(repo, state)
+            rev_aid = _reviewer_agent_id(tr_before)
+            if not rev_aid or not tr_before.sessions.get(rev_aid):
+                return ["setup error: reviewer role did not open a session before shutdown"]
+            last_wid = tr_before.sessions[rev_aid][-1][2]
+            closes = tr_before.closes.get(last_wid, [])
+            if len(closes) != 1 or (closes[0].get("op") or {}).get("how") != "lost":
+                return [f"setup error: expected single 'lost' close on shutdown, got {closes!r}"]
+            if any("verdict" in (e.get("tags") or []) for e in tr_before.events):
+                return ["setup error: verdict was already posted before shutdown"]
+
+            # Release hold and restart node with NO `ekip wake` and NO person action
+            hold_file.unlink()
+            proc = conform.start_node(ekip, repo, env, log_path)
+
+            def _settled_and_closed() -> bool:
+                tr_now = conform.load_trace(repo, state)
+                return (
+                    any("verdict" in (e.get("tags") or []) for e in tr_now.events)
+                    and any("settled" in (e.get("tags") or []) for e in tr_now.events)
+                    and all(
+                        end_t is not None
+                        for spans in tr_now.sessions.values()
+                        for _, end_t, _ in spans
+                    )
+                )
+
+            conform.wait_until(
+                "team finished after restart without manual wake",
+                _settled_and_closed,
+                timeout=6.0,
+            )
+        finally:
+            conform.stop_node(proc)
+
+        tr, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings.extend(f"monitor {k}: {v}" for k, v in res.items() if v)
+        findings.extend(shapes.check_reviewer(tr, "reviewer"))
+        desk = set(tr.team_spaces.get("reviewer", []))
+        main_ids = tr.main_space_ids()
+        readies = [e for e in tr.events if e.get("in") in desk and "ready" in (e.get("tags") or [])]
+        verdicts = [e for e in tr.events if e.get("in") in desk and "verdict" in (e.get("tags") or [])]
+        settled = [e for e in tr.events if e.get("in") in main_ids and "settled" in (e.get("tags") or [])]
+        if len(readies) != 1:
+            findings.append(f"expected exactly 1 ready post (no duplicates), got {len(readies)}")
+        if len(verdicts) != 1:
+            findings.append(f"expected exactly 1 verdict post (no duplicates), got {len(verdicts)}")
+        elif not str(verdicts[0].get("body") or "").strip().lower().startswith("holds"):
+            findings.append(f"expected accepted outcome ('holds'), got {verdicts[0].get('body')!r}")
+        if len(settled) != 1:
+            findings.append(f"expected exactly 1 settled outcome in #main, got {len(settled)}")
+        elif verdicts and verdicts[0]["id"] not in (settled[0].get("refs") or []):
+            findings.append("settled post in #main did not ref the accepted verdict")
+        return findings
+
+
+def case_restart_ignores_capped_session(ekip: Path) -> list[str]:
+    """Negative: a session closed as `capped` must NOT be auto-restarted on node restart."""
+    with tempfile.TemporaryDirectory(prefix="ekip-case-nocap-resume-") as td:
+        hold_file = Path(td).resolve() / "hold_reviewer"
+        entered_file = Path(td).resolve() / "entered_reviewer"
+        hold_file.write_text("hold\n", encoding="utf-8")
+        root, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=["orchestrator", "claude", "codex"],
+            extra_env={
+                "STANDIN_HOLD_ROLE": "reviewer",
+                "STANDIN_HOLD_FILE": str(hold_file),
+                "STANDIN_ENTERED_FILE": str(entered_file),
+            },
+        )
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path, extra_args=["--session-cap", "400", "--grace", "100"])
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "reviewer session closed as capped",
+                lambda: (
+                    (aid := _reviewer_agent_id(tr := conform.load_trace(repo, state))) is not None
+                    and any(
+                        (c.get("op") or {}).get("how") == "capped"
+                        for _, _, wid in tr.sessions.get(aid, [])
+                        for c in tr.closes.get(wid, [])
+                    )
+                ),
+                timeout=6.0,
+            )
+            conform.wait_until(
+                "all sessions closed before restart",
+                lambda: all(
+                    end_t is not None
+                    for spans in conform.load_trace(repo, state).sessions.values()
+                    for _, end_t, _ in spans
+                ),
+                timeout=4.0,
+            )
+        finally:
+            conform.stop_node(proc)
+            proc = None
+
+        hold_file.unlink()
+        tr_before = conform.load_trace(repo, state)
+        rev_aid = _reviewer_agent_id(tr_before)
+        if not rev_aid:
+            return ["setup error: reviewer role missing"]
+        wakes_before = len(tr_before.sessions.get(rev_aid, []))
+
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            time.sleep(1.0)
+        finally:
+            conform.stop_node(proc)
+
+        tr_after, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings = [f"monitor {k}: {v}" for k, v in res.items() if v]
+        wakes_after = len(tr_after.sessions.get(rev_aid, []))
+        if wakes_after != wakes_before:
+            findings.append(f"capped reviewer session was wrongly restarted on node restart ({wakes_before} -> {wakes_after} wakes)")
+        return findings
+
+
+def case_restart_ignores_failed_session(ekip: Path) -> list[str]:
+    """Negative: a session closed as `failed` must NOT be auto-restarted on node restart."""
+    with tempfile.TemporaryDirectory(prefix="ekip-case-nofail-resume-") as td:
+        root, repo, state, env = _bench(td, ekip, bodies=["orchestrator", "claude"])
+        conform.run_cli(ekip, repo, env, "body", "codex", "--open", "--", "/usr/bin/false")
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "reviewer session closed as failed",
+                lambda: (
+                    (aid := _reviewer_agent_id(tr := conform.load_trace(repo, state))) is not None
+                    and any(
+                        (c.get("op") or {}).get("how") == "failed"
+                        for _, _, wid in tr.sessions.get(aid, [])
+                        for c in tr.closes.get(wid, [])
+                    )
+                ),
+                timeout=6.0,
+            )
+            conform.wait_until(
+                "all sessions closed before restart",
+                lambda: all(
+                    end_t is not None
+                    for spans in conform.load_trace(repo, state).sessions.values()
+                    for _, end_t, _ in spans
+                ),
+                timeout=4.0,
+            )
+        finally:
+            conform.stop_node(proc)
+            proc = None
+
+        tr_before = conform.load_trace(repo, state)
+        rev_aid = _reviewer_agent_id(tr_before)
+        if not rev_aid:
+            return ["setup error: reviewer role missing"]
+        wakes_before = len(tr_before.sessions.get(rev_aid, []))
+
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            time.sleep(1.0)
+        finally:
+            conform.stop_node(proc)
+
+        tr_after, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings = [f"monitor {k}: {v}" for k, v in res.items() if v]
+        wakes_after = len(tr_after.sessions.get(rev_aid, []))
+        if wakes_after != wakes_before:
+            findings.append(f"failed reviewer session was wrongly restarted on node restart ({wakes_before} -> {wakes_after} wakes)")
+        return findings
+
+
+def case_restart_keeps_stopped_team_stopped(ekip: Path) -> list[str]:
+    """Negative: a team stopped with `ekip team stop` before restart stays stopped and wakes nobody."""
+    with tempfile.TemporaryDirectory(prefix="ekip-case-stopped-restart-") as td:
+        hold_file = Path(td).resolve() / "hold_reviewer"
+        entered_file = Path(td).resolve() / "entered_reviewer"
+        hold_file.write_text("hold\n", encoding="utf-8")
+        root, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=["orchestrator", "claude", "codex"],
+            extra_env={
+                "STANDIN_HOLD_ROLE": "reviewer",
+                "STANDIN_HOLD_FILE": str(hold_file),
+                "STANDIN_ENTERED_FILE": str(entered_file),
+            },
+        )
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "reviewer role entered and holding open session",
+                lambda: (
+                    _entered_count(entered_file) >= 1
+                    and (aid := _reviewer_agent_id(tr := conform.load_trace(repo, state))) is not None
+                    and any(end_t is None for _, end_t, _ in tr.sessions.get(aid, []))
+                ),
+                timeout=6.0,
+            )
+            conform.run_cli(ekip, repo, env, "team", "stop", "reviewer")
+            conform.wait_until(
+                "stopped team sessions closed",
+                lambda: all(
+                    end_t is not None
+                    for spans in conform.load_trace(repo, state).sessions.values()
+                    for _, end_t, _ in spans
+                ),
+                timeout=4.0,
+            )
+        finally:
+            conform.stop_node(proc)
+            proc = None
+
+        hold_file.unlink()
+        tr_before = conform.load_trace(repo, state)
+        team_aids = list(tr_before.team_agents.get("reviewer", []))
+        wakes_before = sum(len(tr_before.sessions.get(a, [])) for a in team_aids)
+
+        proc = conform.start_node(ekip, repo, env, log_path)
+        listed: list[dict] = []
+        try:
+            time.sleep(1.0)
+            listed = json.loads(conform.run_cli(ekip, repo, env, "teams", "--json").stdout)
+        finally:
+            conform.stop_node(proc)
+
+        tr_after, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings = [f"monitor {k}: {v}" for k, v in res.items() if v]
+        rev_entry = next((t for t in listed if t["team"] == "reviewer"), None)
+        if not rev_entry or rev_entry.get("state") != "stopped":
+            findings.append(f"stopped team 'reviewer' did not stay stopped after restart: {rev_entry!r}")
+        wakes_after = sum(len(tr_after.sessions.get(a, [])) for a in tr_after.team_agents.get("reviewer", []))
+        if wakes_after != wakes_before:
+            findings.append(f"stopped team 'reviewer' woke after restart ({wakes_before} -> {wakes_after} wakes)")
+        return findings
+
+
+def case_restart_bounds_repeated_cutoffs(ekip: Path) -> list[str]:
+    """Bound: cutting the same role off repeatedly across restarts does not loop without end."""
+    max_restarts = 8
+    with tempfile.TemporaryDirectory(prefix="ekip-case-restart-bound-") as td:
+        hold_file = Path(td).resolve() / "hold_reviewer"
+        entered_file = Path(td).resolve() / "entered_reviewer"
+        hold_file.write_text("hold\n", encoding="utf-8")
+        root, repo, state, env = _bench(
+            td,
+            ekip,
+            bodies=["orchestrator", "claude", "codex"],
+            extra_env={
+                "STANDIN_HOLD_ROLE": "reviewer",
+                "STANDIN_HOLD_FILE": str(hold_file),
+                "STANDIN_ENTERED_FILE": str(entered_file),
+            },
+        )
+        log_path = root / "node.log"
+        proc = conform.start_node(ekip, repo, env, log_path)
+        try:
+            conform.run_cli(ekip, repo, env, "team", "add", str(REPO_ROOT / "teams" / "reviewer"))
+            conform.wait_until(
+                "initial reviewer session entered",
+                lambda: (
+                    _entered_count(entered_file) >= 1
+                    and (aid := _reviewer_agent_id(tr := conform.load_trace(repo, state))) is not None
+                    and any(end_t is None for _, end_t, _ in tr.sessions.get(aid, []))
+                ),
+                timeout=6.0,
+            )
+            proc.send_signal(2)
+            rc = proc.wait(timeout=10)
+            proc._log_file.close()  # type: ignore[attr-defined]
+            proc = None
+            if rc != 0:
+                return [f"initial node did not exit cleanly after SIGINT (returncode {rc})"]
+
+            rev_aid = _reviewer_agent_id(conform.load_trace(repo, state))
+            if not rev_aid:
+                return ["setup error: reviewer role missing"]
+
+            resumed_cycles = 0
+            for cycle in range(1, max_restarts + 1):
+                wakes_prev = len(conform.load_trace(repo, state).sessions.get(rev_aid, []))
+                entered_prev = _entered_count(entered_file)
+                proc = conform.start_node(ekip, repo, env, log_path)
+                deadline = time.monotonic() + 1.5
+                woke = False
+                while time.monotonic() < deadline:
+                    tr_now = conform.load_trace(repo, state)
+                    if len(tr_now.sessions.get(rev_aid, [])) > wakes_prev:
+                        woke = True
+                        break
+                    time.sleep(0.05)
+                if not woke:
+                    conform.stop_node(proc)
+                    proc = None
+                    break
+                resumed_cycles += 1
+                # Wait until the resumed session is actually holding open before cutting it off again
+                conform.wait_until(
+                    f"resumed reviewer session entered (cycle {cycle})",
+                    lambda: (
+                        _entered_count(entered_file) > entered_prev
+                        and any(end_t is None for _, end_t, _ in conform.load_trace(repo, state).sessions.get(rev_aid, []))
+                    ),
+                    timeout=5.0,
+                )
+                proc.send_signal(2)
+                rc = proc.wait(timeout=10)
+                proc._log_file.close()  # type: ignore[attr-defined]
+                proc = None
+                if rc != 0:
+                    return [f"node cycle {cycle} did not exit cleanly after SIGINT (returncode {rc})"]
+        finally:
+            conform.stop_node(proc)
+
+        tr, res = monitors.run_monitors(repo / ".ekip" / "log", state_dir=state, strict=True, skip_usage=True)
+        findings = [f"monitor {k}: {v}" for k, v in res.items() if v]
+        total_wakes = len(tr.sessions.get(rev_aid, []))
+        if resumed_cycles == 0:
+            findings.append(
+                f"cut-off role was never auto-resumed after first shutdown (total_wakes={total_wakes})"
+            )
+        elif resumed_cycles >= max_restarts:
+            findings.append(
+                f"cut-off role auto-resumed on all {max_restarts} consecutive restarts without hitting a bound (total_wakes={total_wakes})"
+            )
         return findings
 
 
@@ -1888,6 +2197,11 @@ CASES: dict[str, Callable[[Path], list[str]]] = {
     "script_watches_slash_and_dash": case_script_watches_slash_and_dash,
     "concurrent_add": case_concurrent_add,
     "add_during_restart": case_add_during_restart,
+    "restart_resumes_lost_session": case_restart_resumes_lost_session,
+    "restart_ignores_capped_session": case_restart_ignores_capped_session,
+    "restart_ignores_failed_session": case_restart_ignores_failed_session,
+    "restart_keeps_stopped_team_stopped": case_restart_keeps_stopped_team_stopped,
+    "restart_bounds_repeated_cutoffs": case_restart_bounds_repeated_cutoffs,
     "readd_waiting_for": case_readd_waiting_for,
     "readd_unfinished": case_readd_unfinished,
     "budget_notice": case_budget_notice,
