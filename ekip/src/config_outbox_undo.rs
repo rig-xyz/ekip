@@ -287,3 +287,18 @@ fn a_backup_of_an_older_build_restores_no_body_and_no_limit() {
     s.limit(|l| l.max_agents = None);
     s.undo('a');
 }
+
+/// An action run again, after a crash took its "done", changes nothing more, and its undo still
+/// goes back to what was there before the first run.
+#[test]
+fn a_request_run_twice_is_undone_whole() {
+    let mut s = with_bodies("twice", &["worker"]);
+    let was = s.bodies();
+    let op = r#"{"op":"batch","changes":[{"op":"set_body","body":"worker","turns":7},{"op":"set_limits","max_agents":7}]}"#;
+    s.apply('a', op);
+    let once = s.bodies();
+    s.apply('a', op);
+    assert!(s.bodies() == once && s.limits().max_agents == Some(7));
+    s.undo('a');
+    assert!(s.bodies() == was && s.limits() == Default::default());
+}

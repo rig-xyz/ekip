@@ -16,6 +16,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 ### Security
 
 - `ekip undo` of a settings request no longer undoes what you changed afterwards. Undoing a request about one body put every body back as it was before the request, so a body you had sealed since ran open again; the same went for the agent and session limits. Undo now puts back only what the request changed. If you, or a later request, changed the same body or limit since, the undo fails, says which, and changes nothing.
+- A settings request to add a body no longer replaces one you have. Asked for under a name that was taken, it put a new body in its place: the turns or token cap you had set was gone, and the body could read the extra folders you had given another one. Such a request is now refused and says the name is taken.
 
 ### Fixed
 
@@ -28,6 +29,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 - The first open builds the index again. An agent an earlier version had lost in a rebuild (see "Fixed") is back, with its journal and what it was allowed, and may wake: `ekip map` lists the agents, and is worth a look before you let the swarm go on, and `ekip undo` one you do not want. A node still on 0.2.3 or older leaves such an agent out, so two people sharing a swarm should both upgrade.
 - With the GitHub connector, a `pr_open` that names a branch your repository already has now fails and says so: ask for another name. After a `pr_push` the local branch stays where it was, so run `git pull` on it to see what was pushed.
 - A settings request about a body or a limit that was applied before this upgrade can no longer be undone with `ekip undo`: the older version did not keep what it needs to leave your later changes alone. The undo fails and changes nothing. Set the body with `ekip body`, or ask for the change back. One about the budget or the dollar ceiling alone is undone as before.
+- A body that a settings request replaced this way before the upgrade stays as the request left it. If an agent ever asked to add a body in your swarm, look at its caps and at what it reads with `ekip body <name>`.
 
 ## [0.2.3] - 2026-12-28
 

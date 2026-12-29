@@ -336,6 +336,10 @@ impl ConfigApplier {
                 if !name_ok(name) {
                     return Err(format!("invalid body name \"{name}\""));
                 }
+                // the map as this request leaves it so far: a name it added itself is taken too
+                if bodies.contains_key(name) {
+                    return Err(format!("a body named \"{name}\" exists already, and adding one does not replace it: use set_body to change it, or add one by another name"));
+                }
                 if let Some(m) = model {
                     if !model_ok(m) {
                         return Err("invalid model name".into());
@@ -522,6 +526,35 @@ fn by_name(limits: &kernel::node::NodeLimits) -> std::result::Result<BTreeMap<St
 /// Why a request of an older build is not undone when what it changed is not as it was before it.
 const NOT_KEPT: &str = "an older ekip applied this request and did not keep what it changed, so undoing it could take back a later change too. Nothing of it was undone";
 
+impl Applied {
+    fn load(bdir: &Path, act: &str) -> std::result::Result<Applied, String> {
+        Ok(backup(&bdir.join(format!("{act}.{APPLIED}")))?.unwrap_or_default())
+    }
+}
+
+/// The bodies `now` with the request `act` taken back. None when it changed none.
+fn bodies_without(bdir: &Path, act: &str, now: BTreeMap<String, Spec>, applied: &Applied) -> std::result::Result<Option<BTreeMap<String, Spec>>, String> {
+    let Some(was) = backup::<BTreeMap<String, Spec>>(&bdir.join(act))? else { return Ok(None) };
+    match &applied.bodies {
+        Some(applied) => take_back(&now, &was, applied).map(Some).map_err(|name| format!("the body \"{name}\" was changed after this request, and undoing it would take that back too. Nothing of this request was undone. Set the body as you want it with `ekip body {name}`")),
+        None if now == was => Ok(Some(now)),
+        None => Err(NOT_KEPT.into()),
+    }
+}
+
+/// The same for the limits.
+fn limits_without(bdir: &Path, act: &str, now: &kernel::node::NodeLimits, applied: &Applied) -> std::result::Result<Option<kernel::node::NodeLimits>, String> {
+    let Some(was) = backup::<kernel::node::NodeLimits>(&bdir.join(format!("{act}.limits")))? else { return Ok(None) };
+    match &applied.limits {
+        Some(applied) => {
+            let back = take_back(&by_name(now)?, &by_name(&was)?, applied).map_err(|name| format!("the limit {name} was changed after this request, and undoing it would take that back too. Nothing of this request was undone"))?;
+            serde_json::to_value(back).and_then(serde_json::from_value).map(Some).map_err(|e| e.to_string())
+        }
+        None if *now == was => Ok(Some(was)),
+        None => Err(NOT_KEPT.into()),
+    }
+}
+
 /// What a backup file holds. None when there is no such file.
 fn backup<T: serde::de::DeserializeOwned>(path: &Path) -> std::result::Result<Option<T>, String> {
     if !path.is_file() {
@@ -544,9 +577,16 @@ impl Outside for ConfigApplier {
         }
         let op: ConfigOp = serde_json::from_slice(body).map_err(|e| format!("invalid configure JSON: {e}"))?;
         let k = Kernel::open(&self.dir).map_err(|e| e.to_string())?;
-        let before = body::bodies(&k.store).map_err(|e| e.to_string())?;
+        // An action whose "done" was lost in a crash is run again. It starts from what was there
+        // before its own first run, so a body it added is not in its own way, and undo still
+        // goes back past both.
+        let bdir = Self::backup_dir(&k);
+        let earlier = Applied::load(&bdir, act)?;
+        let now = body::bodies(&k.store).map_err(|e| e.to_string())?;
+        let before = bodies_without(&bdir, act, now.clone(), &earlier).ok().flatten().unwrap_or(now);
         let mut after = before.clone();
-        let before_limits = kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?;
+        let now = kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?;
+        let before_limits = limits_without(&bdir, act, &now, &earlier).ok().flatten().unwrap_or(now);
         let mut after_limits = before_limits.clone();
         let mut added_bodies = Vec::new();
         let before_budget = k.budget().map_err(|e| e.to_string())?;
@@ -578,7 +618,6 @@ impl Outside for ConfigApplier {
         }
 
         // Save backups before mutating bodies.json / limits.json so `undo` can revert cleanly.
-        let bdir = Self::backup_dir(&k);
         let applied = Applied { bodies: (after != before).then(|| after.clone()), limits: if after_limits != before_limits { Some(by_name(&after_limits)?) } else { None } };
         if applied.bodies.is_some() || applied.limits.is_some() {
             std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
@@ -635,31 +674,9 @@ impl Outside for ConfigApplier {
         // As a batch is applied, so it is undone, whole or not at all: read and check all of it
         // first, and write nothing until every step is known to pass.
         let applied_name = format!("{act}.{APPLIED}");
-        let applied: Applied = backup(&bdir.join(&applied_name))?.unwrap_or_default();
-        let bodies = match backup::<BTreeMap<String, Spec>>(&bdir.join(act))? {
-            Some(was) => {
-                let now = body::bodies(&k.store).map_err(|e| e.to_string())?;
-                let back = match &applied.bodies {
-                    Some(applied) => take_back(&now, &was, applied).map_err(|name| format!("the body \"{name}\" was changed after this request, and undoing it would take that back too. Nothing of this request was undone. Set the body as you want it with `ekip body {name}`"))?,
-                    None if now == was => now,
-                    None => return Err(NOT_KEPT.into()),
-                };
-                Some(back)
-            }
-            None => None,
-        };
-        let limits = match backup::<kernel::node::NodeLimits>(&bdir.join(&lim_name))? {
-            Some(was) => {
-                let (now, was) = (by_name(&kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?)?, by_name(&was)?);
-                let back = match &applied.limits {
-                    Some(applied) => take_back(&now, &was, applied).map_err(|name| format!("the limit {name} was changed after this request, and undoing it would take that back too. Nothing of this request was undone"))?,
-                    None if now == was => now,
-                    None => return Err(NOT_KEPT.into()),
-                };
-                Some(serde_json::to_value(back).and_then(serde_json::from_value::<kernel::node::NodeLimits>).map_err(|e| e.to_string())?)
-            }
-            None => None,
-        };
+        let applied = Applied::load(&bdir, act)?;
+        let bodies = bodies_without(&bdir, act, body::bodies(&k.store).map_err(|e| e.to_string())?, &applied)?;
+        let limits = limits_without(&bdir, act, &kernel::node::read_limits(&k.store).map_err(|e| e.to_string())?, &applied)?;
         let budget_now = k.budget_record().map_err(|e| e.to_string())?;
         let ceiling_now = k.ceiling_record().map_err(|e| e.to_string())?;
         let budget = Kept::load(&bdir.join(format!("{act}.{BUDGET}")))?;
