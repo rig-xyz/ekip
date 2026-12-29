@@ -120,7 +120,7 @@ gate, it depends on a quiet machine, and that is a fault of the test or of ekip.
      under Rosetta and the two Linux ones in Docker;
    - leaves the four archives, `SHA256SUMS` and `install.sh` in `dist/`. It publishes nothing.
 
-   Read every NOT RUN line: it names an archive that was not tried here. Rosetta and Docker
+   Read every NOT RUN line. Each names a target and the check that did not run. Record program execution and installer coverage separately. Rosetta and Docker
    stand in for an Intel Mac and for Linux machines. They are not those machines.
 
    If it fails, nothing has left this machine: delete the tag (`git tag -d v0.2.4`), fix
@@ -209,8 +209,7 @@ checks it, and puts `ekip` and `ekip-bridge` in `~/.local/bin` and the connector
   `https://github.com/rig-xyz/ekip/releases/latest/download/install.sh`.
 - `scripts/dist.sh install-test` serves `dist/` on this machine as a release and installs
   from it: the latest, a named version, a missing version, and an archive that does not
-  match its checksum. With a target after it, it does the same for that archive under Rosetta
-  or in Docker. `scripts/dist.sh release` runs it for all four.
+  match its checksum. On Apple Silicon, omit the target for the native archive. Pass x86_64-apple-darwin for Rosetta or either Linux target for Docker. `scripts/dist.sh release` runs it for all four.
 
 ## Not here yet
 
