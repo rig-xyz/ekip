@@ -55,6 +55,7 @@ impl Bench {
 
     /// One node tick with the node's clock `ahead_ms` in the future: a delay that has run out.
     fn node_step_at(&self, ahead_ms: u64) {
+        // EKIP_STATE is the process's: tests running side by side take turns with it
         static TURN: Mutex<()> = Mutex::new(());
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("EKIP_STATE", &self.state);
@@ -66,21 +67,7 @@ impl Bench {
 
     /// Run one node tick (advancing holds / releases / undos) against this swarm.
     fn node_step(&self) {
-        // EKIP_STATE is the process's: tests running side by side take turns with it
-        static TURN: Mutex<()> = Mutex::new(());
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("EKIP_STATE", &self.state);
-        let k = Kernel::open(&self.dir).unwrap();
-        let mut node = Node::new(
-            k,
-            Arc::new(kernel::kernel::wall_clock),
-            Options::default(),
-            BTreeMap::new(),
-            "http://127.0.0.1:1/mcp".into(),
-            Arc::new(Mutex::new(HashSet::new())),
-        )
-        .unwrap();
-        node.tick().unwrap();
+        self.node_step_at(0);
     }
 }
 
@@ -558,6 +545,47 @@ else:
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The adapter run once, with the programs in `bin` before all others.
+    fn adapter_with(&self, bin: Option<&PathBuf>) {
+        let mut command = self.b.command(&["adapter", "github", "--once", "--", "python3", self.connector.to_str().unwrap(), "--repo", self.b.dir.to_str().unwrap()]);
+        if let Some(bin) = bin {
+            command.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
+        }
+        let out = command.env("EKIP_GH_BIN", &self.mock_gh).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Let an action of a free kind go, and the connector carry it. Its card after.
+    fn carry_free(&self, act: &str, bin: Option<&PathBuf>) -> Value {
+        self.b.node_step();
+        self.adapter_with(bin);
+        self.card(act)
+    }
+
+    fn undo(&self, act: &str, bin: Option<&PathBuf>) {
+        self.b.ok(&["undo", act, "--as", "ada"]);
+        self.b.node_step();
+        self.adapter_with(bin);
+    }
+
+    /// One request asked of the connector itself, with `env` set for it.
+    fn ask(&self, req: &Value, env: &[(&str, PathBuf)]) -> Value {
+        use std::io::Write;
+        let mut child = plain::command("python3")
+            .arg(&self.connector)
+            .args(["--repo", self.b.dir.to_str().unwrap()])
+            .env("EKIP_GH_BIN", &self.mock_gh)
+            .env("EKIP_ADAPTER_STATE", self.adapter_state())
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
     }
 
     fn gh_calls(&self) -> String {
@@ -1364,6 +1392,154 @@ fn pr_push_and_its_undo_send_no_other_commit_of_this_repository() {
     assert_eq!(g.remote_branches(), "ekip/demo\nmain\n");
 }
 
+/// A `git` that, on the connector's first push, runs `change` in the remote and then pushes: what
+/// someone else does between the connector's look at the branch and its push.
+fn git_that_first(g: &Gh, tag: &str, change: &str) -> PathBuf {
+    let bin = g.b.base.join(format!("bin-{tag}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = String::from_utf8(plain::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" push \"*) if mkdir '{bin}/done' 2>/dev/null; then (cd '{remote}' && {change}) || exit 99; fi;; esac\nexec '{real}' \"$@\"\n",
+        bin = bin.display(),
+        remote = g.remote.display(),
+        change = change.replace("git ", &format!("'{}' ", real.trim())),
+        real = real.trim()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// A commit someone else made in the remote on `parent`, with a file of theirs. On no branch yet.
+fn of_another(g: &Gh, parent: &str) -> String {
+    let run = |args: &[&str]| {
+        let out = plain::command("git").args(["-c", "user.name=bea", "-c", "user.email=bea@example.com"]).args(args).current_dir(&g.remote).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["commit-tree", &format!("{parent}^{{tree}}"), "-p", parent, "-m", "of another"])
+}
+
+/// A pull request opened and pushed to by the connector, and its two commits: the opening one and
+/// the last. Then a diff that applies to the last.
+fn pushed_twice(tag: &str) -> (Gh, String, Vec<String>, String) {
+    let g = Gh::new(tag, &["pr_open=free", "pr_push=free"]);
+    let d = g.diff(GREETING, "ada");
+    let open = g.act("pr_open", &json!({ "diff": d, "branch": "ekip/demo" }), &[&d]);
+    assert_eq!(g.carry_free(&open, None)["state"], "done", "{}", g.card(&open));
+    let more = g.diff(MORE, "ada");
+    let push = g.act("pr_push", &json!({ "diff": more, "branch": "ekip/demo" }), &[&more]);
+    assert_eq!(g.carry_free(&push, None)["state"], "done", "{}", g.card(&push));
+    let log = g.remote_log("ekip/demo");
+    let last = g.diff(LAST, "ada");
+    (g, push, log, last)
+}
+
+const LAST: &str = "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,3 +1,4 @@\n hello world\n hello ekip\n and more\n+and the last\n";
+
+/// A push, and the undo of one, goes through only on the commit the connector last put there. A
+/// collaborator's commit on top, a rewind and a replacement are each refused, and the words say
+/// where the branch is and where the connector left it. Put back, the branch takes pushes again.
+#[test]
+fn a_push_and_an_undo_are_refused_when_the_branch_is_not_as_the_connector_left_it() {
+    let (g, push, log, last) = pushed_twice("moved");
+    let set = |to: &str| git(&g.remote, &["update-ref", "refs/heads/ekip/demo", to]);
+    let try_push = || g.carry_free(&g.act("pr_push", &json!({ "diff": last, "branch": "ekip/demo" }), &[&last]), None);
+    // (a collaborator's advance, a rewind, a replacement at the same height)
+    let moves = [(of_another(&g, &log[0]), "did not put there"), (log[1].clone(), "taken back to an earlier"), (of_another(&g, &log[1]), "was replaced")];
+    for (to, how) in &moves {
+        set(to);
+        let card = try_push();
+        let said = card["error"].as_str().unwrap_or_default().to_string();
+        assert!(card["state"] == "failed" && said.contains(how) && said.contains(to.as_str()) && said.contains(&log[0]) && said.contains("Nothing was sent"), "{how}: {card}");
+        assert_eq!(&g.remote_log("ekip/demo")[0], to, "{how}: the push went through");
+    }
+    // as the connector left it again: a push, then the undo of it, both ordinary
+    set(&log[0]);
+    let card = try_push();
+    assert_eq!(card["state"], "done", "{card}");
+    let after = g.remote_log("ekip/demo");
+    assert_eq!(after[1..], log[..]);
+    g.undo(card["act"].as_str().unwrap(), None);
+    assert_eq!(g.card(card["act"].as_str().unwrap())["state"], "reverted");
+    assert_eq!(g.remote_log("ekip/demo")[1..], after[..]);
+    // the undo of the earlier push, with a collaborator's commit on top
+    let theirs = of_another(&g, &g.remote_log("ekip/demo")[0]);
+    set(&theirs);
+    g.undo(&push, None);
+    let card = g.card(&push);
+    assert!(card["state"] == "revert_failed" && card["error"].as_str().is_some_and(|e| e.contains("did not put there")), "{card}");
+    assert_eq!(g.remote_log("ekip/demo")[0], theirs);
+}
+
+/// The same between the connector's look and its push: the remote takes the commit only on the
+/// one that was looked at, so a rewind is not undone, a branch deleted is not made again, and
+/// one replaced is not pushed over.
+#[test]
+fn a_branch_that_moves_just_before_the_push_is_left_as_it_was_put() {
+    let (g, push, log, last) = pushed_twice("race");
+    let other = of_another(&g, &log[1]);
+    let ahead = of_another(&g, &log[0]);
+    let at = || plain::command("git").args(["rev-parse", "--verify", "--quiet", "refs/heads/ekip/demo"]).current_dir(&g.remote).output().unwrap().stdout;
+    let to = |id: &str| (format!("git update-ref refs/heads/ekip/demo {id}"), format!("{id}\n"));
+    let moves = [("rewind", to(&log[1])), ("replace", to(&other)), ("advance", to(&ahead)), ("delete", ("git update-ref -d refs/heads/ekip/demo".to_string(), String::new()))];
+    for (tag, (change, want)) in &moves {
+        git(&g.remote, &["update-ref", "refs/heads/ekip/demo", &log[0]]);
+        let act = g.act("pr_push", &json!({ "diff": last, "branch": "ekip/demo" }), &[&last]);
+        let card = g.carry_free(&act, Some(&git_that_first(&g, tag, change)));
+        assert!(card["state"] == "failed" && card["error"].as_str().is_some_and(|e| e.contains("git push failed")), "{tag}: {card}");
+        assert_eq!(String::from_utf8_lossy(&at()), *want, "{tag}");
+    }
+    // the undo of a push, and the branch deleted under it
+    git(&g.remote, &["update-ref", "refs/heads/ekip/demo", &log[0]]);
+    g.undo(&push, Some(&git_that_first(&g, "undo", &moves[0].1 .0)));
+    assert_eq!(g.card(&push)["state"], "revert_failed", "{}", g.card(&push));
+    assert_eq!(String::from_utf8_lossy(&at()), moves[0].1 .1);
+    // a `pr_open` whose branch someone made meanwhile, at a commit it could be pushed on top of
+    let main = g.remote_log("main")[0].clone();
+    let d = g.diff(GREETING, "ada");
+    let open = g.act("pr_open", &json!({ "diff": d, "branch": "ekip/new" }), &[&d]);
+    let card = g.carry_free(&open, Some(&git_that_first(&g, "open", &format!("git update-ref refs/heads/ekip/new {main}"))));
+    assert!(card["state"] == "failed" && card["error"].as_str().is_some_and(|e| e.contains("git push failed")), "{card}");
+    assert_eq!(g.remote_log("ekip/new")[0], main);
+    assert_eq!(local(&g, "ekip/new"), "");
+}
+
+/// With no record of the last commit it put there (a pull request an older connector opened, a
+/// state file that was lost in part), the connector pushes nothing. One whose push landed, and
+/// which stopped before it could say so, knows the commit for its own and does not push it twice.
+#[test]
+fn the_last_commit_the_connector_put_there_is_known_or_nothing_is_pushed() {
+    let (g, _, log, last) = pushed_twice("unknown");
+    let file = g.adapter_state().join("gh_pr_state.json");
+    let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(kept["tips"]["ekip/demo"], log[0]);
+    let mut lost = kept.clone();
+    lost.as_object_mut().unwrap().remove("tips");
+    std::fs::write(&file, lost.to_string()).unwrap();
+    let diff = g.b.base.join("last.diff");
+    std::fs::write(&diff, LAST).unwrap();
+    let act = "a".repeat(64);
+    let req = json!({ "op": "apply", "act": act, "kind": "pr_push", "body": json!({ "diff": last, "branch": "ekip/demo" }).to_string(), "refs": [{ "id": last, "size": LAST.len(), "path": diff }] });
+    let said = g.ask(&req, &[]);
+    assert!(said["ok"] == false && said["error"].as_str().is_some_and(|e| e.contains("no record of the last commit")), "{said}");
+    assert_eq!(g.remote_log("ekip/demo"), log);
+
+    std::fs::write(&file, kept.to_string()).unwrap();
+    assert_eq!(g.ask(&req, &[])["ok"], true);
+    let after = g.remote_log("ekip/demo");
+    assert_eq!(after[1..], log[..]);
+    // as if it had stopped between the push and its last write
+    let mut stopped = kept.clone();
+    stopped["sending"] = json!({ "ekip/demo": { "what": format!("push {act}"), "commit": after[0] } });
+    std::fs::write(&file, stopped.to_string()).unwrap();
+    let said = g.ask(&req, &[]);
+    assert_eq!(said["ok"], true, "{said}");
+    assert_eq!(g.remote_log("ekip/demo"), after, "the push was made twice");
+    let now: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!((&now["tips"]["ekip/demo"], &now["pushes"][&act]["sha"]), (&json!(after[0]), &json!(after[0])));
+}
+
 /// A branch that is no longer on the remote is not made again by a push, from whatever this
 /// repository still has of it.
 #[test]
@@ -1375,7 +1551,7 @@ fn pr_push_to_a_branch_gone_from_the_remote_sends_nothing() {
     git(&g.remote, &["update-ref", "-d", "refs/heads/ekip/demo"]);
     let more = g.diff(MORE, "ada");
     let card = g.carry(&g.act("pr_push", &json!({ "diff": more, "branch": "ekip/demo" }), &[&more]));
-    assert!(card["state"] == "failed" && card["error"].as_str().is_some_and(|e| e.contains("could not be fetched")), "{card}");
+    assert!(card["state"] == "failed" && card["error"].as_str().is_some_and(|e| e.contains("no longer on origin")), "{card}");
     assert_eq!(g.remote_branches(), "main\n");
 }
 
