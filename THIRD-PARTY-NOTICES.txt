@@ -8,8 +8,10 @@ texts are printed once with the corresponding sources listed above each text.
 
 Ekip uses icons from lucide-static 0.460.0 and Feather. The SQLite amalgamation
 bundled by libsqlite3-sys is in the public domain (https://sqlite.org/copyright.html).
-Linux builds include musl. The Rust standard library notices for the build
-toolchain are supplied separately in COPYRIGHT-library.html.
+Linux programs are linked with the static musl 1.2.5 that comes with the Rust
+toolchain for each Linux target, whether built with cargo-zigbuild or inside
+Alpine Linux: not with the musl of zig or of Alpine. The Rust standard library
+notices for the build toolchain are supplied separately in COPYRIGHT-library.html.
 
 ========================================================================
 Lucide Static 0.460.0 (ISC), 25 icons assembled as SVG symbols
@@ -56,7 +58,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ========================================================================
-musl libc 1.2.6 (static Linux builds)
+musl libc 1.2.5 (static Linux builds)
+
+Contributors are named as in musl's current COPYRIGHT file (1.2.6), whose terms are
+those of 1.2.5.
 
 musl as a whole is licensed under the following standard MIT license:
 
@@ -253,10 +258,10 @@ permissive licensing, and of not having licensing issues being an
 obstacle to adoption, that text has been removed.
 
 ========================================================================
-musl-1.2.6/src/complex/__cexp.c
-musl-1.2.6/src/complex/__cexpf.c
-musl-1.2.6/src/complex/cexp.c
-musl-1.2.6/src/complex/cexpf.c
+musl-1.2.5/src/complex/__cexp.c
+musl-1.2.5/src/complex/__cexpf.c
+musl-1.2.5/src/complex/cexp.c
+musl-1.2.5/src/complex/cexpf.c
 
 /*-
  * Copyright (c) 2011 David Schultz <das@FreeBSD.ORG>
@@ -285,20 +290,20 @@ musl-1.2.6/src/complex/cexpf.c
  */
 
 ========================================================================
-musl-1.2.6/src/complex/catan.c
-musl-1.2.6/src/complex/catanf.c
-musl-1.2.6/src/complex/catanl.c
-musl-1.2.6/src/math/__polevll.c
-musl-1.2.6/src/math/erfl.c
-musl-1.2.6/src/math/expl.c
-musl-1.2.6/src/math/expm1l.c
-musl-1.2.6/src/math/lgammal.c
-musl-1.2.6/src/math/log10l.c
-musl-1.2.6/src/math/log1pl.c
-musl-1.2.6/src/math/log2l.c
-musl-1.2.6/src/math/logl.c
-musl-1.2.6/src/math/powl.c
-musl-1.2.6/src/math/tgammal.c
+musl-1.2.5/src/complex/catan.c
+musl-1.2.5/src/complex/catanf.c
+musl-1.2.5/src/complex/catanl.c
+musl-1.2.5/src/math/__polevll.c
+musl-1.2.5/src/math/erfl.c
+musl-1.2.5/src/math/expl.c
+musl-1.2.5/src/math/expm1l.c
+musl-1.2.5/src/math/lgammal.c
+musl-1.2.5/src/math/log10l.c
+musl-1.2.5/src/math/log1pl.c
+musl-1.2.5/src/math/log2l.c
+musl-1.2.5/src/math/logl.c
+musl-1.2.5/src/math/powl.c
+musl-1.2.5/src/math/tgammal.c
 
 /*
  * Copyright (c) 2008 Stephen L. Moshier <steve@moshier.net>
@@ -317,10 +322,10 @@ musl-1.2.6/src/math/tgammal.c
  */
 
 ========================================================================
-musl-1.2.6/src/complex/ccosh.c
-musl-1.2.6/src/complex/ccoshf.c
-musl-1.2.6/src/complex/csinh.c
-musl-1.2.6/src/complex/csinhf.c
+musl-1.2.5/src/complex/ccosh.c
+musl-1.2.5/src/complex/ccoshf.c
+musl-1.2.5/src/complex/csinh.c
+musl-1.2.5/src/complex/csinhf.c
 
 /*-
  * Copyright (c) 2005 Bruce D. Evans and Steven G. Kargl
@@ -349,8 +354,8 @@ musl-1.2.6/src/complex/csinhf.c
  */
 
 ========================================================================
-musl-1.2.6/src/complex/csqrt.c
-musl-1.2.6/src/complex/csqrtf.c
+musl-1.2.5/src/complex/csqrt.c
+musl-1.2.5/src/complex/csqrtf.c
 
 /*-
  * Copyright (c) 2007 David Schultz <das@FreeBSD.ORG>
@@ -379,8 +384,8 @@ musl-1.2.6/src/complex/csqrtf.c
  */
 
 ========================================================================
-musl-1.2.6/src/complex/ctanh.c
-musl-1.2.6/src/complex/ctanhf.c
+musl-1.2.5/src/complex/ctanh.c
+musl-1.2.5/src/complex/ctanhf.c
 
 /*-
  * Copyright (c) 2011 David Schultz
@@ -409,7 +414,7 @@ musl-1.2.6/src/complex/ctanhf.c
  */
 
 ========================================================================
-musl-1.2.6/src/crypt/crypt_blowfish.c
+musl-1.2.5/src/crypt/crypt_blowfish.c
 
 /*
  * The crypt_blowfish homepage is:
@@ -457,7 +462,7 @@ musl-1.2.6/src/crypt/crypt_blowfish.c
  */
 
 ========================================================================
-musl-1.2.6/src/crypt/crypt_des.c
+musl-1.2.5/src/crypt/crypt_des.c
 
 /*
  * FreeSec: libcrypt for NetBSD
@@ -498,7 +503,7 @@ musl-1.2.6/src/crypt/crypt_des.c
  */
 
 ========================================================================
-musl-1.2.6/src/crypt/crypt_md5.c
+musl-1.2.5/src/crypt/crypt_md5.c
 
 /*-
  * Copyright (c) 2003 Poul-Henning Kamp
@@ -527,18 +532,18 @@ musl-1.2.6/src/crypt/crypt_md5.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__cos.c
-musl-1.2.6/src/math/__rem_pio2_large.c
-musl-1.2.6/src/math/__sin.c
-musl-1.2.6/src/math/acos.c
-musl-1.2.6/src/math/acosl.c
-musl-1.2.6/src/math/asin.c
-musl-1.2.6/src/math/asinl.c
-musl-1.2.6/src/math/j0.c
-musl-1.2.6/src/math/j1.c
-musl-1.2.6/src/math/jn.c
-musl-1.2.6/src/math/log10.c
-musl-1.2.6/src/math/scalb.c
+musl-1.2.5/src/math/__cos.c
+musl-1.2.5/src/math/__rem_pio2_large.c
+musl-1.2.5/src/math/__sin.c
+musl-1.2.5/src/math/acos.c
+musl-1.2.5/src/math/acosl.c
+musl-1.2.5/src/math/asin.c
+musl-1.2.5/src/math/asinl.c
+musl-1.2.5/src/math/j0.c
+musl-1.2.5/src/math/j1.c
+musl-1.2.5/src/math/jn.c
+musl-1.2.5/src/math/log10.c
+musl-1.2.5/src/math/scalb.c
 
 /*
  * ====================================================
@@ -552,38 +557,38 @@ musl-1.2.6/src/math/scalb.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__cosdf.c
-musl-1.2.6/src/math/__rem_pio2f.c
-musl-1.2.6/src/math/__sindf.c
-musl-1.2.6/src/math/acosf.c
-musl-1.2.6/src/math/asinf.c
-musl-1.2.6/src/math/atan.c
-musl-1.2.6/src/math/atan2f.c
-musl-1.2.6/src/math/atanf.c
-musl-1.2.6/src/math/atanl.c
-musl-1.2.6/src/math/cbrtf.c
-musl-1.2.6/src/math/cos.c
-musl-1.2.6/src/math/cosf.c
-musl-1.2.6/src/math/erf.c
-musl-1.2.6/src/math/erff.c
-musl-1.2.6/src/math/erfl.c
-musl-1.2.6/src/math/expm1.c
-musl-1.2.6/src/math/expm1f.c
-musl-1.2.6/src/math/j0f.c
-musl-1.2.6/src/math/j1f.c
-musl-1.2.6/src/math/jnf.c
-musl-1.2.6/src/math/lgammaf_r.c
-musl-1.2.6/src/math/lgammal.c
-musl-1.2.6/src/math/log10f.c
-musl-1.2.6/src/math/log1p.c
-musl-1.2.6/src/math/log1pf.c
-musl-1.2.6/src/math/scalbf.c
-musl-1.2.6/src/math/sin.c
-musl-1.2.6/src/math/sincos.c
-musl-1.2.6/src/math/sincosf.c
-musl-1.2.6/src/math/sinf.c
-musl-1.2.6/src/math/tan.c
-musl-1.2.6/src/math/tanf.c
+musl-1.2.5/src/math/__cosdf.c
+musl-1.2.5/src/math/__rem_pio2f.c
+musl-1.2.5/src/math/__sindf.c
+musl-1.2.5/src/math/acosf.c
+musl-1.2.5/src/math/asinf.c
+musl-1.2.5/src/math/atan.c
+musl-1.2.5/src/math/atan2f.c
+musl-1.2.5/src/math/atanf.c
+musl-1.2.5/src/math/atanl.c
+musl-1.2.5/src/math/cbrtf.c
+musl-1.2.5/src/math/cos.c
+musl-1.2.5/src/math/cosf.c
+musl-1.2.5/src/math/erf.c
+musl-1.2.5/src/math/erff.c
+musl-1.2.5/src/math/erfl.c
+musl-1.2.5/src/math/expm1.c
+musl-1.2.5/src/math/expm1f.c
+musl-1.2.5/src/math/j0f.c
+musl-1.2.5/src/math/j1f.c
+musl-1.2.5/src/math/jnf.c
+musl-1.2.5/src/math/lgammaf_r.c
+musl-1.2.5/src/math/lgammal.c
+musl-1.2.5/src/math/log10f.c
+musl-1.2.5/src/math/log1p.c
+musl-1.2.5/src/math/log1pf.c
+musl-1.2.5/src/math/scalbf.c
+musl-1.2.5/src/math/sin.c
+musl-1.2.5/src/math/sincos.c
+musl-1.2.5/src/math/sincosf.c
+musl-1.2.5/src/math/sinf.c
+musl-1.2.5/src/math/tan.c
+musl-1.2.5/src/math/tanf.c
 
 /*
  * ====================================================
@@ -597,8 +602,8 @@ musl-1.2.6/src/math/tanf.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__cosl.c
-musl-1.2.6/src/math/__sinl.c
+musl-1.2.5/src/math/__cosl.c
+musl-1.2.5/src/math/__sinl.c
 
 /*
  * ====================================================
@@ -613,7 +618,7 @@ musl-1.2.6/src/math/__sinl.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__rem_pio2.c
+musl-1.2.5/src/math/__rem_pio2.c
 
 /*
  * ====================================================
@@ -629,7 +634,7 @@ musl-1.2.6/src/math/__rem_pio2.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__rem_pio2l.c
+musl-1.2.5/src/math/__rem_pio2l.c
 
 /*
  * ====================================================
@@ -646,8 +651,8 @@ musl-1.2.6/src/math/__rem_pio2l.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__tan.c
-musl-1.2.6/src/math/__tandf.c
+musl-1.2.5/src/math/__tan.c
+musl-1.2.5/src/math/__tandf.c
 
 /*
  * ====================================================
@@ -660,7 +665,7 @@ musl-1.2.6/src/math/__tandf.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/__tanl.c
+musl-1.2.5/src/math/__tanl.c
 
 /*
  * ====================================================
@@ -674,9 +679,9 @@ musl-1.2.6/src/math/__tanl.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/atan2.c
-musl-1.2.6/src/math/atan2l.c
-musl-1.2.6/src/math/lgamma_r.c
+musl-1.2.5/src/math/atan2.c
+musl-1.2.5/src/math/atan2l.c
+musl-1.2.5/src/math/lgamma_r.c
 
 /*
  * ====================================================
@@ -691,7 +696,7 @@ musl-1.2.6/src/math/lgamma_r.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/cbrt.c
+musl-1.2.5/src/math/cbrt.c
 
 /*
  * ====================================================
@@ -707,7 +712,7 @@ musl-1.2.6/src/math/cbrt.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/cbrtl.c
+musl-1.2.5/src/math/cbrtl.c
 
 /*-
  * ====================================================
@@ -726,7 +731,7 @@ musl-1.2.6/src/math/cbrtl.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp.c
+musl-1.2.5/src/math/exp.c
 
 /*
  * Double-precision e^x function.
@@ -736,7 +741,7 @@ musl-1.2.6/src/math/exp.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp2.c
+musl-1.2.5/src/math/exp2.c
 
 /*
  * Double-precision 2^x function.
@@ -746,7 +751,7 @@ musl-1.2.6/src/math/exp2.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp2f.c
+musl-1.2.5/src/math/exp2f.c
 
 /*
  * Single-precision 2^x function.
@@ -756,7 +761,7 @@ musl-1.2.6/src/math/exp2f.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp2f_data.c
+musl-1.2.5/src/math/exp2f_data.c
 
 /*
  * Shared data between expf, exp2f and powf.
@@ -766,11 +771,11 @@ musl-1.2.6/src/math/exp2f_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp2f_data.h
-musl-1.2.6/src/math/log2f_data.h
-musl-1.2.6/src/math/logf_data.h
-musl-1.2.6/src/math/powf.c
-musl-1.2.6/src/math/powf_data.h
+musl-1.2.5/src/math/exp2f_data.h
+musl-1.2.5/src/math/log2f_data.h
+musl-1.2.5/src/math/logf_data.h
+musl-1.2.5/src/math/powf.c
+musl-1.2.5/src/math/powf_data.h
 
 /*
  * Copyright (c) 2017-2018, Arm Limited.
@@ -778,7 +783,7 @@ musl-1.2.6/src/math/powf_data.h
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp2l.c
+musl-1.2.5/src/math/exp2l.c
 
 /*-
  * Copyright (c) 2005-2008 David Schultz <das@FreeBSD.ORG>
@@ -807,7 +812,7 @@ musl-1.2.6/src/math/exp2l.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp_data.c
+musl-1.2.5/src/math/exp_data.c
 
 /*
  * Shared data between exp, exp2 and pow.
@@ -817,10 +822,10 @@ musl-1.2.6/src/math/exp_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/exp_data.h
-musl-1.2.6/src/math/log2_data.h
-musl-1.2.6/src/math/log_data.h
-musl-1.2.6/src/math/pow_data.h
+musl-1.2.5/src/math/exp_data.h
+musl-1.2.5/src/math/log2_data.h
+musl-1.2.5/src/math/log_data.h
+musl-1.2.5/src/math/pow_data.h
 
 /*
  * Copyright (c) 2018, Arm Limited.
@@ -828,7 +833,7 @@ musl-1.2.6/src/math/pow_data.h
  */
 
 ========================================================================
-musl-1.2.6/src/math/expf.c
+musl-1.2.5/src/math/expf.c
 
 /*
  * Single-precision e^x function.
@@ -838,8 +843,8 @@ musl-1.2.6/src/math/expf.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/fmaf.c
-musl-1.2.6/src/math/fmal.c
+musl-1.2.5/src/math/fmaf.c
+musl-1.2.5/src/math/fmal.c
 
 /*-
  * Copyright (c) 2005-2011 David Schultz <das@FreeBSD.ORG>
@@ -868,7 +873,7 @@ musl-1.2.6/src/math/fmal.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/log.c
+musl-1.2.5/src/math/log.c
 
 /*
  * Double-precision log(x) function.
@@ -878,7 +883,7 @@ musl-1.2.6/src/math/log.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/log2.c
+musl-1.2.5/src/math/log2.c
 
 /*
  * Double-precision log2(x) function.
@@ -888,7 +893,7 @@ musl-1.2.6/src/math/log2.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/log2_data.c
+musl-1.2.5/src/math/log2_data.c
 
 /*
  * Data for log2.
@@ -898,7 +903,7 @@ musl-1.2.6/src/math/log2_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/log2f.c
+musl-1.2.5/src/math/log2f.c
 
 /*
  * Single-precision log2 function.
@@ -908,7 +913,7 @@ musl-1.2.6/src/math/log2f.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/log2f_data.c
+musl-1.2.5/src/math/log2f_data.c
 
 /*
  * Data definition for log2f.
@@ -918,7 +923,7 @@ musl-1.2.6/src/math/log2f_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/log_data.c
+musl-1.2.5/src/math/log_data.c
 
 /*
  * Data for log.
@@ -928,7 +933,7 @@ musl-1.2.6/src/math/log_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/logf.c
+musl-1.2.5/src/math/logf.c
 
 /*
  * Single-precision log function.
@@ -938,7 +943,7 @@ musl-1.2.6/src/math/logf.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/logf_data.c
+musl-1.2.5/src/math/logf_data.c
 
 /*
  * Data definition for logf.
@@ -948,7 +953,7 @@ musl-1.2.6/src/math/logf_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/pow.c
+musl-1.2.5/src/math/pow.c
 
 /*
  * Double-precision x^y function.
@@ -958,7 +963,7 @@ musl-1.2.6/src/math/pow.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/pow_data.c
+musl-1.2.5/src/math/pow_data.c
 
 /*
  * Data for the log part of pow.
@@ -968,7 +973,7 @@ musl-1.2.6/src/math/pow_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/math/powf_data.c
+musl-1.2.5/src/math/powf_data.c
 
 /*
  * Data definition for powf.
@@ -978,7 +983,7 @@ musl-1.2.6/src/math/powf_data.c
  */
 
 ========================================================================
-musl-1.2.6/src/regex/regcomp.c
+musl-1.2.5/src/regex/regcomp.c
 
 /*
   regcomp.c - TRE POSIX compatible regex compilation functions.
@@ -1012,7 +1017,7 @@ musl-1.2.6/src/regex/regcomp.c
 */
 
 ========================================================================
-musl-1.2.6/src/regex/regexec.c
+musl-1.2.5/src/regex/regexec.c
 
 /*
   regexec.c - TRE POSIX compatible matching functions (and more).
@@ -1046,7 +1051,7 @@ musl-1.2.6/src/regex/regexec.c
 */
 
 ========================================================================
-musl-1.2.6/src/regex/tre-mem.c
+musl-1.2.5/src/regex/tre-mem.c
 
 /*
   tre-mem.c - TRE memory allocator
@@ -1080,7 +1085,7 @@ musl-1.2.6/src/regex/tre-mem.c
 */
 
 ========================================================================
-musl-1.2.6/src/regex/tre.h
+musl-1.2.5/src/regex/tre.h
 
 /*
   tre-internal.h - TRE internal definitions
@@ -1114,19 +1119,19 @@ musl-1.2.6/src/regex/tre.h
 */
 
 ========================================================================
-musl-1.2.6/src/setjmp/x32/longjmp.s
-musl-1.2.6/src/setjmp/x32/setjmp.s
-musl-1.2.6/src/setjmp/x86_64/longjmp.s
-musl-1.2.6/src/setjmp/x86_64/setjmp.s
-musl-1.2.6/src/thread/x32/__set_thread_area.s
-musl-1.2.6/src/thread/x32/__unmapself.s
-musl-1.2.6/src/thread/x86_64/__set_thread_area.s
-musl-1.2.6/src/thread/x86_64/__unmapself.s
+musl-1.2.5/src/setjmp/x32/longjmp.s
+musl-1.2.5/src/setjmp/x32/setjmp.s
+musl-1.2.5/src/setjmp/x86_64/longjmp.s
+musl-1.2.5/src/setjmp/x86_64/setjmp.s
+musl-1.2.5/src/thread/x32/__set_thread_area.s
+musl-1.2.5/src/thread/x32/__unmapself.s
+musl-1.2.5/src/thread/x86_64/__set_thread_area.s
+musl-1.2.5/src/thread/x86_64/__unmapself.s
 
 /* Copyright 2011-2012 Nicholas J. Kain, licensed under standard MIT license */
 
 ========================================================================
-musl-1.2.6/src/stdlib/qsort.c
+musl-1.2.5/src/stdlib/qsort.c
 
 /* Copyright (C) 2011 by Lynn Ochs
  *
@@ -1150,7 +1155,7 @@ musl-1.2.6/src/stdlib/qsort.c
  */
 
 ========================================================================
-musl-1.2.6/src/string/aarch64/memcpy.S
+musl-1.2.5/src/string/aarch64/memcpy.S
 
 /*
  * memcpy - copy memory area
@@ -1160,7 +1165,7 @@ musl-1.2.6/src/string/aarch64/memcpy.S
  */
 
 ========================================================================
-musl-1.2.6/src/string/aarch64/memset.S
+musl-1.2.5/src/string/aarch64/memset.S
 
 /*
  * memset - fill memory with a constant byte
@@ -1170,7 +1175,7 @@ musl-1.2.6/src/string/aarch64/memset.S
  */
 
 ========================================================================
-musl-1.2.6/src/string/arm/memcpy.S
+musl-1.2.5/src/string/arm/memcpy.S
 
 /*
  * Copyright (C) 2008 The Android Open Source Project
