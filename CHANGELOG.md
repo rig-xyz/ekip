@@ -21,6 +21,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 - An agent is no longer lost when the index is rebuilt. It could vanish, with its journal, when the key that started it had first been proposed as a sealed agent, was given the right to start agents, and only then was named a person.
 - Approving a pull request no longer moves a branch you already have. When the request named a local branch that was never pushed, the branch jumped to the new pull request, and your commits on it were left on no branch. Such a request is now refused. A push to a pull request ekip opened also leaves your local branch, and any commit you added to it, where it was.
+- A settings request that fails leaves the daily budget and the dollar ceiling as they were. A request for several changes, one of them a value the log does not hold (a ceiling of less than a millionth of a dollar, a budget past the largest number), was shown as failed while the budget or ceiling asked for before it had already changed.
 
 ### Upgrading
 

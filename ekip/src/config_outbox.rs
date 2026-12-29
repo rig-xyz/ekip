@@ -253,6 +253,12 @@ fn extra_read_roots(existing: &Spec) -> Vec<PathBuf> {
     out
 }
 
+/// A change of a request that is a record in the log.
+enum Spending {
+    Budget(u64),
+    Ceiling(kernel::meter::Ceiling),
+}
+
 /// Outbox adapter that applies approved `do:configure` actions live to the swarm.
 pub struct ConfigApplier {
     dir: PathBuf,
@@ -268,13 +274,13 @@ impl ConfigApplier {
         k.store.state.join("config-backups")
     }
 
+    /// One step, on copies: nothing is written outside. What it asks of the log goes to `spending`.
     fn apply_one(
         k: &Kernel,
-        person: Option<&str>,
         bodies: &mut BTreeMap<String, Spec>,
         limits: &mut kernel::node::NodeLimits,
         added_bodies: &mut Vec<String>,
-        live: bool,
+        spending: &mut Vec<Spending>,
         op: &ConfigOp,
     ) -> std::result::Result<(), String> {
         match op {
@@ -373,11 +379,7 @@ impl ConfigApplier {
                 if *tokens_per_day == 0 {
                     return Err("tokens_per_day must be greater than 0".into());
                 }
-                let who = person.ok_or_else(|| "no person key on this node to update budget".to_string())?;
-                let me = k.session_as(who).map_err(|e| e.to_string())?;
-                if live {
-                    me.set_budget(*tokens_per_day).map_err(|e| e.to_string())?;
-                }
+                spending.push(Spending::Budget(*tokens_per_day));
                 Ok(())
             }
             ConfigOp::SetCeiling { usd_per_day, .. } => {
@@ -386,11 +388,7 @@ impl ConfigApplier {
                 }
                 let millionths = (usd_per_day * 1_000_000.0).round() as u64;
                 let reserve = (millionths / 10).max(1);
-                let who = person.ok_or_else(|| "no person key on this node to update ceiling".to_string())?;
-                let me = k.session_as(who).map_err(|e| e.to_string())?;
-                if live {
-                    me.set_ceiling(&kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }).map_err(|e| e.to_string())?;
-                }
+                spending.push(Spending::Ceiling(kernel::meter::Ceiling { per_day: millionths, day_starts: 0, reserve }));
                 Ok(())
             }
             ConfigOp::SetLimits { max_agents, max_running, max_mentions, .. } => {
@@ -419,7 +417,7 @@ impl ConfigApplier {
                     return Err("batch config has no changes".into());
                 }
                 for c in changes {
-                    Self::apply_one(k, person, bodies, limits, added_bodies, live, c)?;
+                    Self::apply_one(k, bodies, limits, added_bodies, spending, c)?;
                 }
                 Ok(())
             }
@@ -556,16 +554,28 @@ impl Outside for ConfigApplier {
         let budget_was = k.budget_record().map_err(|e| e.to_string())?;
         let ceiling_was = k.ceiling_record().map_err(|e| e.to_string())?;
 
-        // A batch applies whole or not at all: check every step first, on copies, writing
-        // nothing outside; only a batch that passes every check is applied for real.
-        let mut trial = before.clone();
-        Self::apply_one(&k, self.person.as_deref(), &mut trial, &mut before_limits.clone(), &mut Vec::new(), false, &op)?;
+        // A batch applies whole or not at all: every step is worked out first, on copies, writing
+        // nothing outside; only one that passes every check is applied for real.
+        let mut spending = Vec::new();
+        Self::apply_one(&k, &mut after, &mut after_limits, &mut added_bodies, &mut spending, &op)?;
         // nor leave a body running open that did not before, judged as on a node started open:
         // so nothing it writes runs open on a later start of the node with `--open`
-        if let Some(why) = body::opens_a_body(&before, &trial, body::Profile::Open) {
+        if let Some(why) = body::opens_a_body(&before, &after, body::Profile::Open) {
             return Err(why);
         }
-        Self::apply_one(&k, self.person.as_deref(), &mut after, &mut after_limits, &mut added_bodies, true, &op)?;
+        // The log's own checks (what a record holds, who may write it) are made by writing, so the
+        // records are one call, and come before any file: one refused leaves none of them.
+        if !spending.is_empty() {
+            let who = self.person.as_deref().ok_or("no person key on this node to change the budget or the ceiling")?;
+            let me = k.session_as(who).map_err(|e| e.to_string())?;
+            k.batch(|| {
+                spending.iter().try_for_each(|change| match change {
+                    Spending::Budget(per_day) => me.set_budget(*per_day).map(drop),
+                    Spending::Ceiling(ceiling) => me.set_ceiling(ceiling).map(drop),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        }
 
         // Save backups before mutating bodies.json / limits.json so `undo` can revert cleanly.
         let bdir = Self::backup_dir(&k);
