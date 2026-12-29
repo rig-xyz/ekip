@@ -4555,9 +4555,13 @@ text) is held for a person whatever its kind's tier, and is answered with `ekip 
 - No hook from the repository runs: every git call sets `core.hooksPath=/dev/null` and
   `core.fsmonitor=false`, and commit and push pass `--no-verify`.
 - A branch an action names matches `ekip/[a-z0-9][a-z0-9-]{0,62}` whole, and is not one already
-  on the remote that the connector did not open, nor (since 0.2.4) one already in the repository
-  the connector works in. It moves no local branch: opening makes one, and a push to a pull
-  request leaves the local one where it was. An action that names a base is refused: the
+  on the remote that the connector did not open. Only a new `pr_open` requires a free local
+  branch name (since 0.2.4). A `pr_push` leaves the local branch where it was.
+- Since 0.2.4 a `pr_push`, and its undo, fetches the branch to `refs/remotes/<remote>/<branch>`,
+  reads the commit by that whole name, starts from it, and pushes the new commit by its id; it
+  fails when the branch cannot be fetched. A short name would find a local branch or tag of the
+  same name first, and what was last seen of the remote may hold commits it no longer has.
+- An action that names a base is refused: the
   base is the connector's own `--base`. `pr_push` goes only to the branch of a
   pull request this connector opened, `pr_reply` only to such a pull request, and every value an
   agent wrote reaches `gh` as `--flag=value`.
@@ -4757,12 +4761,26 @@ undoing several changes in any order never brings back a value that was itself u
 an older build holds the value alone and is restored as that build did. These files are the node's
 own, not part of the format.
 
-Since 0.2.4 the same holds for `bodies.json` and `limits.json`. The maps before the change are in
-`<action>` and `<action>.limits` as before, and those after it in `<action>.applied`. Undo puts back
-each body and each limit the request changed, while it is as the request left it, and touches no
-other. One that was changed since, by a person or a later request, makes the undo fail before it
-writes anything, and it says which. A backup with no `.applied`, from an older build, is not
+Since 0.2.4 body and limit undo compares values. The previous maps are in `<action>` and
+`<action>.limits`, the applied maps in `<action>.applied`. Each changed entry still at its applied
+value is restored. An entry already at its earlier value is skipped. Any other value blocks the
+whole restore. A backup with no `.applied`, from an older build, is not
 restored unless there is nothing to restore: what it cannot tell apart may be a person's seal.
+
+Values alone do not tell the order: with a limit at 5, one request for 40 and a later one for 5, the
+undo of the first would find nothing to do, and the undo of the second would bring back the 40. So
+`.applied` also holds the request's place among those applied on this node (`seq`) and every body and
+limit it asked for (`named`), a value that was already there included. An undo is refused, before
+anything is written, while a later request that names a body or limit it changed is not undone.
+Requests are undone newest first; a budget or a ceiling, whose records are in the log, still in any
+order. A backup of an older build comes before all of them, and any body, or any limit, named later
+blocks it. The undo is a record in the log and there is one per request, so a refused one is final:
+the action shows as `revert_failed` with the reason, and the person sets the value with `ekip body`
+or asks for another change.
+
+A body added by a request takes nothing from another body but the project, and that only when it is
+the swarm's own folder (since 0.2.4; before, the extra read folders and any project of the first
+worker body or the orchestrator). `set_body` keeps what the same body had.
 
 ### Declarative starter folders (`starter.rs`)
 
