@@ -15,7 +15,13 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ### Fixed
 
-- An agent whose session was cut off because ekip stopped or crashed is started again by `ekip up`, with nobody waking it. It is shown again what that session was shown, and told that it was cut off, what it had already posted, and to do only what is missing. This closes the known issue of 0.2.3 about a team's role. The screen says so for each agent as ekip starts. It waits its turn and the day's budget like any other wake, and a stopped team stays stopped. An agent cut off three times in a row waits for you, and so does one cut off before you first ran this version: the screen gives the `ekip wake` command.
+- An agent whose session was cut off because ekip stopped or crashed is woken again by `ekip up`, with nobody typing `ekip wake`. This closes the known issue of 0.2.3 about a team's role. What to know:
+  - It is a fresh attempt, not the old process going on. An agent that runs on a harness is told that it was cut off, given the ids of up to 20 of its latest posts from each interruption listed, and told to do only what is missing. What it was shown is built again within today's limits and permissions, so it can differ.
+  - Scripts and plain commands run again without that warning, and can repeat what they did outside ekip. Write them so that a second run does no harm.
+  - It waits its turn and the day's budget like any other wake. A stopped team stays stopped. An agent cut off three times in a row waits for you. As ekip starts, the screen says which agents are to be woken again and which wait for you, with the `ekip wake` command.
+  - It counts from the first time 0.2.4 runs on this swarm's state folder: what was cut off before that waits for you. If you go back to 0.2.3 and return, what was cut off in between is woken again.
+  - A session that finishes just as ekip stops can still be taken as cut off, and be woken once more.
+  - An agent waiting to be woken again holds no place under the limit on active agents, so the count can pass the limit by as many as are waiting.
 
 ## [0.2.3] - 2026-12-28
 

@@ -136,8 +136,8 @@ impl Outcome {
 
 impl Kernel {
     /// Does this agent wait for a person before it wakes again? It does when its last wake was
-    /// refused, or when too many in a row failed before doing anything or were cut off. Read from the log, so a
-    /// restart changes nothing. `sessions` is what `Kernel::sessions` gave.
+    /// refused, or when too many in a row failed before doing anything or were cut off. Read from
+    /// the log, so a restart changes nothing. `sessions` is what `Kernel::sessions` gave.
     pub fn needs_review(&self, sessions: &[Sat], agent: &str, key: &str) -> Result<bool> {
         let (mut empty, mut cut_off) = (0, 0);
         for (back, sat) in sessions.iter().rev().filter(|s| s.agent == agent).enumerate() {

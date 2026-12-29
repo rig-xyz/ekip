@@ -2538,7 +2538,8 @@ impl Node {
     pub fn cancel_on_shutdown(&mut self) {
         use std::time::{Duration, Instant};
         self.tokens.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        // what was over before the stop ended as it did, and is not cut off
+        // what the node finds over now ended as it did. One that ends after this look, while it
+        // is being cancelled, can still be closed as lost
         let _ = self.reap();
         let started = Instant::now();
         let mut pending = Vec::new();

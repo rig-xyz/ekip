@@ -352,7 +352,7 @@ fn cut_off_line(wake: &str, wrote: &[String]) -> String {
         true => "It posted nothing".to_string(),
         false => format!("It had already posted, latest last: {}", wrote.join(", ")),
     };
-    format!("Your session {wake} was cut off because the node stopped, and you are woken to go on with its work: what it was shown is shown again below, with what is new since. {wrote}. Before you do anything, look at what it wrote, your journal, your folder and your branch, and at anything it may have pushed, sent or half changed elsewhere, and do only what is still missing: do not post or do anything a second time. Then subscribe again to what should wake you.")
+    format!("Your session {wake} was cut off because the node stopped: what it was shown is shown again below, with what is new since. {wrote}. Before you do anything, look at what it wrote, your journal, your folder and your branch, and at anything it may have pushed, sent or half changed elsewhere, and do only what is still missing: do not post or do anything a second time. Then subscribe again to what should wake you.")
 }
 
 /// The digest as text, after sessions that did not take up their digest.

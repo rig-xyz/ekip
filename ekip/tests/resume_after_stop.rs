@@ -6,13 +6,13 @@ mod common;
 #[path = "common/world.rs"]
 mod world;
 
-use kernel::agent::{Agent, How};
+use kernel::agent::{Agent, Give, How};
 use kernel::body::Ended;
 use kernel::lens::{Caps, Why};
 use kernel::node::{Note, BACKOFF_MAX_MS};
 use kernel::recovery::CUT_OFF_MAX;
 use kernel::wake::Trigger;
-use kernel::Kernel;
+use kernel::{Kernel, What};
 use serde_json::json;
 use std::collections::BTreeMap;
 use world::*;
@@ -142,7 +142,6 @@ fn a_second_interruption_is_taken_up_too_for_the_same_reason() {
 #[test]
 fn a_session_that_was_over_before_the_stop_is_not_taken_up() {
     let worked = || BTreeMap::from([("turns".to_string(), 3), ("tool_calls".to_string(), 2)]);
-    let nothing = || BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
     let refused = Ended { trace: Some(json!({ "stop": "refusal" })), usage: nothing(), ..Ended::new(false, "refused") };
     let ways = [
         ("ended", Ended::new(true, "exit 0"), How::Ended),
@@ -221,8 +220,7 @@ fn an_empty_failure_does_not_use_up_the_work() {
     w.advance(SETTLE);
     let mut w = restart(w);
     w.advance(SETTLE);
-    let nothing = BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)]);
-    *w.last_shot(&a, 3).over.lock().unwrap() = Some(Ended { usage: nothing, ..Ended::new(false, "no network") });
+    *w.last_shot(&a, 3).over.lock().unwrap() = Some(Ended { usage: nothing(), ..Ended::new(false, "no network") });
     w.tick();
     w.advance(SETTLE);
     assert_eq!(opened(&w, &a), 3, "not at once");
@@ -231,6 +229,78 @@ fn an_empty_failure_does_not_use_up_the_work() {
     assert_eq!(shot.digest.why, [Why::Event { id }]);
     w.end(&shot);
     stays_closed(&mut w, &a);
+}
+
+fn nothing() -> BTreeMap<String, u64> {
+    BTreeMap::from([("turns".to_string(), 0), ("tool_calls".to_string(), 0)])
+}
+
+/// The session that takes the work up settles it by ending or being capped, also when its body
+/// says that it did nothing and it wrote nothing: one interruption is one more wake, not a loop.
+#[test]
+fn a_session_that_ends_or_is_capped_settles_the_work_even_if_it_did_nothing() {
+    for (name, ok, capped) in [("ended", true, false), ("capped", false, true)] {
+        let mut w = world(&format!("resume-settled-{name}"));
+        let a = waits_for_a_brief(&mut w);
+        brief(&mut w);
+        w.advance(SETTLE);
+        let mut w = restart(w);
+        w.advance(SETTLE);
+        *w.last_shot(&a, 3).over.lock().unwrap() = Some(Ended { capped, usage: nothing(), ..Ended::new(ok, name) });
+        w.tick();
+        stays_closed(&mut w, &a);
+        let mut w = restart(w);
+        assert_eq!(said(&w), "");
+        stays_closed(&mut w, &a);
+        assert_eq!(opened(&w, &a), 3, "{name}");
+    }
+}
+
+/// A refusal settles it too: a person's later wake that fails empty does not bring it back.
+#[test]
+fn a_refusal_settles_the_work() {
+    let mut w = world("resume-refused");
+    let a = waits_for_a_brief(&mut w);
+    brief(&mut w);
+    w.advance(SETTLE);
+    let mut w = restart(w);
+    w.advance(SETTLE);
+    *w.last_shot(&a, 3).over.lock().unwrap() = Some(Ended { trace: Some(json!({ "stop": "refusal" })), usage: nothing(), ..Ended::new(false, "refused") });
+    w.tick();
+    stays_closed(&mut w, &a);
+    w.ada().wake(&a.key, None, None).unwrap();
+    w.advance(SETTLE);
+    *w.last_shot(&a, 4).over.lock().unwrap() = Some(Ended { usage: nothing(), ..Ended::new(false, "no network") });
+    w.tick();
+    stays_closed(&mut w, &a);
+    let mut w = restart(w);
+    stays_closed(&mut w, &a);
+}
+
+/// An agent that waits to be woken again holds no place under the limit on active agents: a
+/// spawn can take it first, and the count passes the limit by that one.
+#[test]
+fn what_waits_to_be_taken_up_holds_no_place_under_the_agent_limit() {
+    let mut w = world_with("resume-limit", Tuning { max_agents: 2, ..Tuning::default() });
+    let mut gives = w.on_board();
+    gives.push(Give::new(What::Spawn, None, true));
+    let lead = w.ada().spawn(Some("lead"), "", "stand-in", &gives, None).unwrap();
+    w.first_wake(&lead, Some(json!({ "timer": 3_600_000 })));
+    let a = w.spawn("a", "");
+    w.advance(SETTLE);
+    assert_eq!(w.node.k.active_agent_count().unwrap(), 2);
+    let mut w = restart(w);
+    assert_eq!(w.node.k.active_agent_count().unwrap(), 1, "it waits, and is not counted");
+    // a person's wake opens the lead at once, before the window of the other is over
+    w.ada().wake(&lead.key, None, None).unwrap();
+    w.tick();
+    let (shot, one) = (w.last_shot(&lead, 2), json!({ "seed": "", "body": "stand-in" }));
+    assert_eq!(opened(&w, &a), 1);
+    w.ok(&shot, "spawn", one.clone());
+    w.advance(SETTLE);
+    assert_eq!(opened(&w, &a), 2, "it is taken up all the same");
+    assert_eq!(w.node.k.active_agent_count().unwrap(), 3, "one over the limit of 2");
+    assert!(!w.call(&shot, "spawn", one).ok, "and no spawn adds to that");
 }
 
 /// The budget holds it back like any wake of an agent's own, even when a person caused the

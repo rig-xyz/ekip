@@ -107,7 +107,7 @@ The existing close record points to a trace blob. Its optional `observed.outcome
 
 An unused failed wake with a refusal waits for a new person-triggered wake. The node rebuilds that decision on restart. A missing sign-in or a rate limit without a retry time is tried again with the ordinary backoff, at most five minutes apart. After 13 unused failures in a row the agent waits for a person as after a refusal: `needs_review` is true in `inspect` and Pulse, `ekip schedules` shows `needs_review` as its attention, and the cockpit says so. Put the cause right, then wake it with `ekip wake <agent> --as <you>`. The count is read from the log, so a restart keeps it (the wait between tries starts over), and a session that does something ends it. A failure to start the harness at all writes no close, so it is not counted.
 
-A session that a stop of the node cut off (`lost`) is taken up again when the node is back, and its agent is told that it was cut off and to check what it already did, in the log and outside it. After 3 of them in a row the agent waits for a person in the same way: each may have spent a whole session's tokens, and one may be what takes the node down.
+What happens after the node itself stops is [below](#after-a-stop-of-the-node).
 
 Why 13: the waits double from one second and stop at five minutes, so twelve retries span about 24 minutes. A short outage passes within that, and a wrong model name does not reopen the agent for ever.
 
@@ -153,3 +153,17 @@ The node checks the head for the calling scheduler, space and task in the same t
 A successful response is `{"id":"<assignment event id>"}`. Repeating the identical current request returns the same id. Query the scheduler's events in that space with both `ekip-assignment-v1` and `task-job_1` and set `undone` to true. Page to the end. Stop for review if the latest row has an `undone` marker or the history is incomplete. The latest event carries `worker-<key>` and `attempt-<n>`. A transfer also carries `after-<prior id>` and `failure-<wake id>`. Reconcile a lost acknowledgement against that history. Never retry a rejected assignment as a plain emit.
 
 This is single-node coordination between cooperative workers. The scheduler owns provider allowlists, cooldown policy, remaining task budget and acceptance of results. An assignment never grants access or copies a conversation. A transfer changes who should act on the same checkpoint. It cannot move an arbitrary running process or guarantee exactly-once external side effects.
+
+## After a stop of the node
+
+A session that was open when the node stopped or crashed is closed as `lost`. When the node is back, its agent is woken again, with nobody typing anything. This is a fresh attempt, not the old process going on.
+
+- **What it is shown.** The digest is built again from where the cut-off session's began, within today's permissions and size limits, so it can differ from the first. An agent on a harness is told that it was cut off, given the ids of up to 20 of its latest events per interruption listed (the kernel's own records are left out), and told to check those, its branch and anything it sent elsewhere before it repeats anything. If the old digest is gone from the store, why that session was opened is not said.
+- **Scripts and plain commands** run again without the warning. They can repeat what they did outside ekip, and must tolerate a replay.
+- **What settles it.** Any session that ends, is capped, is refused by its model, or fails after doing something. One that failed before it did anything does not: the work is tried again with the ordinary backoff and its limit.
+- **The limit.** After 3 cut-off sessions in a row the agent waits for a person, with `needs_review` as above: each may have spent a whole session's tokens, and one may be what takes the node down.
+- **From when.** From the first time 0.2.4 runs on this state folder, which it marks there (`resumes-from`). It is not the version that lost the session that counts. What was lost before the mark waits for a person, and is listed once as that first node starts. Going back to 0.2.3 leaves the mark in place, so what is lost there can be woken, and spend tokens, on the return to 0.2.4.
+- **At the moment of the stop.** A session the node finds finished as it begins to stop is closed as it ended. One that finishes while it is being cancelled can still be closed as lost, and be woken once more.
+- **Budget and limits.** The wake waits for the day's budget and the usual rest, also when a person had caused the session. An agent that armed nothing and waits to be woken again holds no place under the limit on active agents: others can be spawned meanwhile, and the count can pass the limit by as many as are waiting. How many run at once is still held.
+
+What the screen says as the node starts is what is due, before the budget is looked at: it does not say that a session opened.

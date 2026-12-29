@@ -655,6 +655,8 @@ impl Kernel {
     /// Agents that can wake on their own on this node: pending their first wake, currently in an
     /// open wake, or armed with at least one live subscription. Finished unarmed agents (and undone
     /// spawns) are excluded so ephemeral pods can recycle slots without changing the log format.
+    /// So is an unarmed agent whose cut-off session is still to be taken up (0.2.4): a spawn may
+    /// fill its place meanwhile, and the count then passes the limit by that many.
     /// Note: a person, spawner, or child can still mention an unarmed agent directly; `max_running`
     /// and the token budget remain the bounds on live concurrency and spend.
     pub fn active_agent_count(&self) -> Result<usize> {
@@ -1088,10 +1090,21 @@ impl Kernel {
         Ok(first)
     }
 
-    /// The session of this agent that a stop cut off and that no session took up since: one that
-    /// failed before it did anything took nothing up.
+    /// The session of this agent that a stop cut off and that no session took up since. Only one
+    /// that failed before it did anything, and was not refused, took nothing up. This is narrower
+    /// than what a digest shows again (`read_up_to`): one that ended or was capped settles it,
+    /// also when it says it did nothing.
     pub(crate) fn cut_off(&self, agent: &Agent) -> Result<Option<String>> {
-        Ok(self.read_up_to(agent)?.1.into_iter().rev().find(|u| u.cut_off.is_some()).map(|u| u.wake))
+        let Some(lost) = self.read_up_to(agent)?.1.into_iter().rev().find(|u| u.cut_off.is_some()) else { return Ok(None) };
+        if self.last_wake(&agent.id)?.is_some_and(|last| last.id != lost.wake) {
+            for sat in self.sessions()?.iter().rev().filter(|s| s.agent == agent.id).take_while(|s| s.wake != lost.wake) {
+                let since = self.session_signal(sat, &agent.key)?;
+                if !since.no_work || since.outcome.review() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(lost.wake))
     }
 
     /// Before an agent's first wake: everything the merged order places at or before its record.

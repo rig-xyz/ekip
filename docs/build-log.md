@@ -1031,15 +1031,16 @@ Sessions left open by a node that stopped are closed as `lost` when a node start
 tokens died with the process.
 
 Since 0.2.4 the latest `lost` session of an agent that still runs is itself a trigger
-(`Trigger::CutOff`), until a session takes its work up: one that failed before it did anything
-does not. It is an ordinary trigger, also when a person caused the session. The digest starts from
-where the cut-off session's did and gives the reasons that one was opened for, so no record and no
-digest says anything an older build cannot read. After `CUT_OFF_MAX` (3) lost in a row the agent
-waits for a person, as after `EMPTY_WAKES_MAX` empty failures. The log cannot say which build
-closed a session, so the first node of a build that does this writes in its state folder
-(`resumes-from`) where its own chain stood: what was lost before it is left as it is, and an
-upgrade does not start old work. A session is woken again, not resumed: what it did before the
-stop stands, and the agent is told to look before it repeats.
+(`Trigger::CutOff`), until a session takes its work up. Only one that failed before it did anything,
+and was not refused, does not (`Kernel::cut_off`): what a digest shows again is wider. It is an
+ordinary trigger, also when a person caused the session. The digest starts from where the cut-off
+session's did and gives the reasons that one was opened for, so no record and no digest says
+anything an older build cannot read. After `CUT_OFF_MAX` (3) lost in a row the agent waits for a
+person, as after `EMPTY_WAKES_MAX` empty failures. The log cannot say which build closed a session,
+so the first node of a build that does this writes in its state folder (`resumes-from`) where its
+own chain stood: what was lost before it is left as it is, and an upgrade does not start old work. A
+session is woken again, not resumed: what it did before the stop stands, and the agent is told to
+look before it repeats.
 
 ### Bodies and habitats
 
