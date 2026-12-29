@@ -929,6 +929,73 @@ fn a_team_stopped_before_the_verdict_goes_on_to_one_verdict() {
     assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1));
 }
 
+/// The reviewer of a team whose first session hangs, before it does what its page says or after,
+/// so that a stop of the node cuts it off there.
+fn hangs_once(name: &str, after: bool) -> Bench {
+    let b = Bench::crew(name, &["codex"]);
+    let k = b.k();
+    let mut all = body::bodies(&k.store).unwrap();
+    let (python, flag) = (std::fs::canonicalize(b.base.join("bin/python3")).unwrap(), b.base.join("hung"));
+    let crew = format!("'{}' '{}/tests/common/crew.py'", python.display(), env!("CARGO_MANIFEST_DIR"));
+    let hang = format!("if mkdir '{}' 2>/dev/null; then exec sleep 20; fi", flag.display());
+    let runs = if after { format!("{crew} && {hang}") } else { format!("{hang}; exec {crew}") };
+    all.insert("codex".into(), Spec::command(vec!["/bin/sh".into(), "-c".into(), runs], BTreeMap::new()));
+    body::set_bodies(&k.store, &all).unwrap();
+    b
+}
+
+/// The node is stopped while a role works, in order or killed, before it posts its verdict or just
+/// after. `ekip up` brings the team to its one outcome, and nobody wakes anyone.
+#[test]
+fn a_role_cut_off_by_a_stop_goes_on_by_itself() {
+    for (killed, after) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("cut-off-{killed}-{after}");
+        let b = hangs_once(&what, after);
+        let mut node = b.serve();
+        b.ok(&["team", "add", "reviewer"]);
+        until("the reviewer hangs", || b.base.join("hung").exists());
+        assert_eq!(b.events("reviewer.desk", &["verdict"]).len(), usize::from(after), "{what}");
+        if !killed {
+            assert!(Command::new("kill").args(["-INT", &node.0.id().to_string()]).status().unwrap().success());
+            until("the node stops", || node.0.try_wait().unwrap().is_some());
+        }
+        drop(node);
+        if !killed {
+            assert!(b.team("reviewer")["roles"][1]["waiting_for"].as_str().unwrap().contains("cut off"), "{}", b.team("reviewer"));
+        }
+        let _node = b.serve();
+        until("it is settled", || !b.events("main", &["settled"]).is_empty());
+        let said = || std::fs::read_to_string(b.base.join("serve.txt")).unwrap();
+        until("it is said on screen", || said().contains("reviewer.reviewer was cut off when the node stopped, and is woken again"));
+        until("the reviewer went on", || b.wakes("reviewer.reviewer") == 2);
+        until("every session is over", || b.k().wakes().unwrap().iter().all(|w| w.closed.is_some()));
+        std::thread::sleep(Duration::from_secs(1));
+        let count = |space: &str, tag: &str| b.events(space, &[tag]).len();
+        assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1), "{what}");
+        assert_eq!(b.wakes("reviewer.reviewer"), 2, "{what}");
+    }
+}
+
+/// Stopped by a person after the node cut it off, a team stays stopped; added again, it brings the
+/// work to its end, once.
+#[test]
+fn a_cut_off_team_that_is_stopped_stays_stopped_until_it_is_added_again() {
+    let b = hangs_once("cut-off-stopped", false);
+    let node = b.serve();
+    b.ok(&["team", "add", "reviewer"]);
+    until("the reviewer hangs", || b.base.join("hung").exists());
+    drop(node);
+    b.ok(&["team", "stop", "reviewer"]);
+    let _node = b.serve();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((b.team("reviewer")["state"].as_str(), b.events("reviewer.desk", &["verdict"]).len()), (Some("stopped"), 0));
+    b.ok(&["team", "add", "reviewer"]);
+    until("it is settled", || !b.events("main", &["settled"]).is_empty());
+    std::thread::sleep(Duration::from_secs(1));
+    let count = |space: &str, tag: &str| b.events(space, &[tag]).len();
+    assert_eq!((count("reviewer.desk", "ready"), count("reviewer.desk", "verdict"), count("main", "settled")), (1, 1, 1));
+}
+
 /// What a person reads about a team says what to do next, and what they are told to type works.
 #[test]
 fn what_is_said_of_a_team_can_be_acted_on() {

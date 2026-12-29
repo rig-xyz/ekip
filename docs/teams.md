@@ -32,7 +32,7 @@ They read your uncommitted change in your folder, and are told not to edit it. I
 | `ekip wake reviewer.builder "also handle the empty file" --in main --as ada` | Ask a role for something. What you type in the first terminal goes to ekip's own orchestrator, not to the team |
 | `ekip team stop reviewer` | End the team. What was written stays, and adding it again goes on from there |
 
-Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams. A role that was cut off in the middle of its work is not started again by that alone. After `ekip up`, check `ekip teams`: if the role is still waiting for a brief it already received, wake it with a reminder (`ekip wake` as above). Its commits are kept on its branch. The separate orchestrator can also say a request is missing after the team received it: check the team before you repeat it.
+Ctrl-C in the first terminal stops ekip itself, and `ekip up` brings it back with its teams. A role that was cut off in the middle of its work is started again by itself, unless you stopped its team. It is told that it was cut off and what it had already posted, and to do only what is missing. Its commits are kept on its branch. A role that is cut off three times in a row waits for you, and ekip says so as it starts (`ekip wake` as above). The separate orchestrator can also say a request is missing after the team received it: check the team before you repeat it.
 
 **To choose what a role runs on**, say so when you add the team:
 

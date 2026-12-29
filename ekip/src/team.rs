@@ -563,17 +563,22 @@ fn one(k: &Kernel, me: &Session<'_>, log: &Log, team: &str) -> Result<Value> {
     let bodies = body::bodies(&k.store)?;
     let names: HashMap<String, String> = kernel::views::Names::of(k, true)?.all_spaces().into_iter().collect();
     let fallbacks = fallbacks(me)?;
-    let last: HashMap<String, Sat> = k.sessions()?.into_iter().map(|sat| (sat.agent.clone(), sat)).collect();
+    let sessions = k.sessions()?;
+    let last: HashMap<String, &Sat> = sessions.iter().map(|sat| (sat.agent.clone(), sat)).collect();
     let mut roles = Vec::new();
     for (name, a) in log.roles(team) {
         let model = a.model.clone().or_else(|| bodies.get(&a.body)?.model.clone()).unwrap_or_else(|| a.body.clone());
         let asked = asked_of(&fallbacks, &a.key).unwrap_or(&model).to_string();
-        let last = last.get(&a.id);
+        let last = last.get(&a.id).copied();
         let why = last.map(|sat| k.why_failed(sat, &a.key)).transpose()?.flatten();
         let (state, waiting_for) = match last {
             _ if !log.live.contains(&a.id) => ("stopped", None),
             Some(sat) if sat.how.is_none() => ("working", None),
             Some(_) if why.is_some() => ("failed", Some(waits(k, a, &names)?)),
+            Some(_) if k.triggers_of(a, &a.key)?.iter().any(|t| matches!(t, Trigger::CutOff { .. })) => ("waiting", Some(match k.needs_review(&sessions, &a.id, &a.key)? {
+                true => "a word from you: it was cut off too many times in a row".to_string(),
+                false => format!("{NAME} to start it again on the work it was cut off from"),
+            })),
             None if k.triggers_of(a, &a.key)?.contains(&Trigger::Spawn) => ("starting", Some("its first session".to_string())),
             _ => ("waiting", Some(waits(k, a, &names)?)),
         };

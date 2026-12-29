@@ -53,6 +53,9 @@ pub enum Trigger {
     /// Step 6g: a session of an agent this agent spawned ended abnormally (`failed` or `capped`).
     /// Ordinary: batches across multiple children and respects rest/window.
     ChildFailed { agent: String, wake: String, how: String },
+    /// 0.2.4: the node stopped while this session ran, and no session took its work up since.
+    /// Ordinary, whoever caused the session: it passes the budget and the rest like any other.
+    CutOff { wake: String },
 }
 
 impl Trigger {

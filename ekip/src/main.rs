@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use kernel::agent::Give;
 use kernel::body::{self, Body, Profile, Spec};
 use kernel::event::is_hash;
-use kernel::lens::{Caps, Lens, Why};
+use kernel::lens::{Caps, Lens};
 use kernel::node::Options;
 use kernel::serve::{Serving, Start};
 use kernel::{prompt, Content, Cursor, Error, Filter, Item, Kernel, Origin, Result, Rule, Verdict, What, KERNEL_SPACE, NAME};
@@ -3014,20 +3014,12 @@ fn run(cli: &Cli) -> Result<()> {
             };
             // as a sealed session of its body would start
             let tainted = body::bodies(&k.store)?.get(&agent.body).is_some_and(|spec| spec.starts_tainted().is_some());
-            let why: Vec<Why> = k
+            let fired: Vec<_> = k
                 .triggers(&agent, &key)?
                 .into_iter()
                 .filter(|t| t.fired(kernel::kernel::wall_clock(), &kernel::wake::Config::default()))
-                .map(|t| match t {
-                    kernel::wake::Trigger::Spawn => Why::Spawn,
-                    kernel::wake::Trigger::Event { id, .. } => Why::Event { id },
-                    kernel::wake::Trigger::Timer { sub, counted, .. } => Why::Timer { sub, count: counted },
-                    kernel::wake::Trigger::Count { sub, n } => Why::Count { sub, n },
-                    kernel::wake::Trigger::Refused { claim } => Why::Refused { claim },
-                    kernel::wake::Trigger::Admitted { claim } => Why::Admitted { claim },
-                    kernel::wake::Trigger::ChildFailed { agent, wake, how } => Why::ChildFailed { agent, wake, how },
-                })
                 .collect();
+            let why = k.whys(&fired)?;
             let digest = k.digest(&agent, &key, why, tainted, &Caps::default())?;
             if *json {
                 println!("{}", terminal_json(&serde_json::to_string(&digest)?));

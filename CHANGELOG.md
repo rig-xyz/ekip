@@ -13,6 +13,10 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ## [Unreleased]
 
+### Fixed
+
+- An agent whose session was cut off because ekip stopped or crashed is started again by `ekip up`, with nobody waking it. It is shown again what that session was shown, and told that it was cut off, what it had already posted, and to do only what is missing. This closes the known issue of 0.2.3 about a team's role. The screen says so for each agent as ekip starts. It waits its turn and the day's budget like any other wake, and a stopped team stays stopped. An agent cut off three times in a row waits for you, and so does one cut off before you first ran this version: the screen gives the `ekip wake` command.
+
 ## [0.2.3] - 2026-12-28
 
 Format: 4 (opens 2, 3, 4).
@@ -76,7 +80,7 @@ Teams: ask for a known shape of multi-agent work by name, and it runs. Try `ekip
 - In an outbox that is also gated, how long an action is held is decided before the gate's check has run. Do not rely on a gate to stop an action from leaving: hold that kind for approval.
 - The page of `ekip surface` asks for its cookie to answer, undo or loosen, and not to read. Any program or person with an account on the same machine can read the cards of held actions while it runs. Keep private drafts off a shared machine.
 - The lead of a `fanout` team is woken by the number of reports, so a helper that reports twice can wake it before another is done. It checks that each piece has a report, and starts its answer with "Incomplete:" when one is missing.
-- A team's role that was cut off when ekip stopped is not started again by `ekip up` alone. Check `ekip teams`: if the role is still waiting for a brief it already received, wake it with a reminder, `ekip wake <team>.<role> "..." --in main --as <you>`. Its commits are kept on its branch.
+- (Fixed after 0.2.3, see above.) In 0.2.3, a team's role that was cut off when ekip stopped is not started again by `ekip up` alone. Check `ekip teams`: if the role is still waiting for a brief it already received, wake it with a reminder, `ekip wake <team>.<role> "..." --in main --as <you>`. Its commits are kept on its branch.
 - The daily token budget is not a hard cap. Once it is spent, ekip blocks automatic model sessions, including one that would report the outcome in `#main`. A wake you cause yourself can still spend tokens. Zero-token scripts can still run. `ekip teams` shows what each role waits for, not the verdict: for `build`, look for a post tagged `verdict` in `build.desk`.
 - We tried `reviewer` and `build` with real models, on one machine. `build` needed a wake by hand after an interruption, and its final verdict stayed in the team's space when the budget ran out. `hillclimb`, `content`, `quality`, `fanout`, `mesh` and `debate` have had offline checks only.
 - When a harness accepts a model as the team is added and refuses it at work, `ekip teams` shows the role as failed, and the exact reason only in the terminal where ekip runs.

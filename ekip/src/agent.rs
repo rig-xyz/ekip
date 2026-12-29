@@ -189,7 +189,15 @@ pub struct Untaken {
     /// The wake record of the session.
     pub wake: String,
     pub how: How,
+    /// 0.2.4: the node stopped while it ran (`Kernel::was_cut_off`), so it may have worked: the
+    /// latest events it wrote outside the kernel's space, oldest first.
+    pub cut_off: Option<Vec<String>>,
 }
+
+/// Where in this node's own chain it began to take up cut-off work: a file of the state folder.
+const RESUMES_FROM: &str = "resumes-from";
+/// How many of its events a cut-off session is said to have written.
+const CUT_OFF_POSTS: i64 = 20;
 
 /// Bound the list of recent failures in the prompt independently of the digest cursor.
 const UNTAKEN_MAX: usize = 8;
@@ -792,7 +800,7 @@ impl Kernel {
     pub fn schedules(&self, floor_ms: u64) -> Result<Vec<Schedule>> {
         self.tx(|| {
             let live_agents: HashMap<String, String> = self.agents()?.into_iter().map(|a| (a.key, a.id)).collect();
-            // read once, and only when some agent's last wake failed
+            // read once, and only when some agent's last wake failed or was lost
             let mut sessions: Option<Vec<Sat>> = None;
             let by: Vec<String> = self.conn.prepare_cached("SELECT DISTINCT by FROM subs WHERE repeat ORDER BY by")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut wake_q = self.conn.prepare_cached(
@@ -820,7 +828,7 @@ impl Kernel {
                 let mut had_live_repeat = false;
                 let mut needs_review = false;
                 if let Some(id) = live_agents.get(&key) {
-                    if self.last_wake(id)?.is_some_and(|w| w.closed.as_deref() == Some(How::Failed.as_str())) {
+                    if self.last_wake(id)?.is_some_and(|w| matches!(w.closed.as_deref(), Some("failed" | "lost"))) {
                         if sessions.is_none() {
                             sessions = Some(self.sessions()?);
                         }
@@ -999,9 +1007,9 @@ impl Kernel {
     }
 
     /// Where a digest starts: as `shown`, but looking past the last sessions that did not take
-    /// up their digest (`Untaken`), so that what they were shown, a person's word among it, is
+    /// up their digest or were cut off by a stop (`Untaken`), so that what they were shown, a person's word among it, is
     /// shown again and not lost to a harness that failed before its model did anything. Only the
-    /// digest looks past them: what wakes an agent, and from where a count counts, do not.
+    /// digest looks past them: from where a subscription matches and a count counts do not.
     pub fn read_up_to(&self, agent: &Agent) -> Result<(Cursor, Vec<Untaken>)> {
         self.tx(|| {
             let sql = "SELECT w.id, w.cursor, w.seq, c.how, c.usage, c.seq FROM wakes w
@@ -1011,17 +1019,29 @@ impl Kernel {
             let mut query = self.conn.prepare_cached(sql)?;
             let mut rows = query.query(params![self.own, agent.id])?;
             let mut wrote = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE by = ?1 AND seq > ?2 AND seq < ?3)")?;
-            let mut untaken = Vec::new();
+            let mut posts = self.conn.prepare_cached("SELECT id FROM events WHERE by = ?1 AND seq > ?2 AND seq < ?3 AND space != ?4 ORDER BY seq DESC LIMIT ?5")?;
+            let mut untaken: Vec<Untaken> = Vec::new();
             while let Some(row) = rows.next()? {
                 let how = row.get::<_, Option<String>>(3)?.and_then(|h| serde_json::from_value(serde_json::Value::String(h)).ok());
-                let usage = row.get::<_, Option<String>>(4)?.and_then(|u| serde_json::from_str(&u).ok());
+                let usage: Option<BTreeMap<String, u64>> = row.get::<_, Option<String>>(4)?.and_then(|u| serde_json::from_str(&u).ok());
                 let opened: i64 = row.get(2)?;
                 let closed: Option<i64> = row.get(5)?;
-                // An open session, incomplete counters, or any intervening write stops replay.
-                if let (Some(how), Some(usage), Some(closed)) = (how, usage, closed) {
-                    if did_nothing(&usage) && !wrote.query_row(params![agent.key, opened, closed], |r| r.get::<_, bool>(0))? {
-                        if untaken.len() < UNTAKEN_MAX {
-                            untaken.push(Untaken { wake: row.get(0)?, how });
+                let wake: String = row.get(0)?;
+                // An open session, incomplete counters, or any intervening write stops replay,
+                // except of a session the node cut off.
+                if let (Some(how), Some(closed)) = (how, closed) {
+                    let cut_off = match self.was_cut_off(&wake)? {
+                        true => {
+                            let mut ids: Vec<String> = posts.query_map(params![agent.key, opened, closed, KERNEL_SPACE, CUT_OFF_POSTS], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                            ids.reverse();
+                            Some(ids)
+                        }
+                        false => None,
+                    };
+                    if cut_off.is_some() || usage.is_some_and(|u| did_nothing(&u)) && !wrote.query_row(params![agent.key, opened, closed], |r| r.get::<_, bool>(0))? {
+                        // the latest that was cut off is always kept: it is what wakes the agent
+                        if untaken.len() < UNTAKEN_MAX || cut_off.is_some() && untaken.iter().all(|u| u.cut_off.is_none()) {
+                            untaken.push(Untaken { wake, how, cut_off });
                         }
                         continue;
                     }
@@ -1032,6 +1052,46 @@ impl Kernel {
             untaken.reverse();
             Ok((self.before_first(agent)?, untaken))
         })
+    }
+
+    /// 0.2.4: did this node stop while this session ran, since it began to take such work up?
+    /// What an earlier build closed as lost is not: an upgrade does not wake old work.
+    pub(crate) fn was_cut_off(&self, wake: &str) -> Result<bool> {
+        let close: Option<(String, i64)> = self
+            .conn
+            .prepare_cached("SELECT c.how, e.n FROM closes c JOIN events e ON e.id = c.id WHERE c.wake = ?1 AND c.by = ?2 ORDER BY c.seq LIMIT 1")?
+            .query_row(params![wake, self.own], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((_, n)) = close.filter(|(how, _)| how == How::Lost.as_str()) else { return Ok(false) };
+        Ok(self.resumes_from()?.is_some_and(|from| n >= from))
+    }
+
+    fn resumes_from(&self) -> Result<Option<i64>> {
+        match std::fs::read_to_string(self.store.state.join(RESUMES_FROM)) {
+            Ok(n) => n.trim().parse().map(Some).map_err(|_| crate::Error::Bad(format!("{RESUMES_FROM} in the node's state folder is not a number"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// From here on this node takes up again what a stop cuts off. Said once for a swarm, by the
+    /// first node of a build that does it, after it closed what an earlier one left open. True
+    /// that one time.
+    pub(crate) fn resume_from_now(&self) -> Result<bool> {
+        let first = self.resumes_from()?.is_none();
+        if first {
+            let n: i64 = self.conn.query_row("SELECT COALESCE(MAX(n) + 1, 0) FROM events WHERE by = ?1", [&self.own], |r| r.get(0))?;
+            let tmp = self.store.state.join(format!("{RESUMES_FROM}.tmp"));
+            std::fs::write(&tmp, n.to_string())?;
+            std::fs::rename(tmp, self.store.state.join(RESUMES_FROM))?;
+        }
+        Ok(first)
+    }
+
+    /// The session of this agent that a stop cut off and that no session took up since: one that
+    /// failed before it did anything took nothing up.
+    pub(crate) fn cut_off(&self, agent: &Agent) -> Result<Option<String>> {
+        Ok(self.read_up_to(agent)?.1.into_iter().rev().find(|u| u.cut_off.is_some()).map(|u| u.wake))
     }
 
     /// Before an agent's first wake: everything the merged order places at or before its record.
@@ -1338,6 +1398,7 @@ impl Kernel {
     }
 
     /// What should wake an agent that is not running: its creation when it has never run, else
+    /// the session a stop of the node cut off, when none took its work up since (0.2.4),
     /// every event that matches one of its live subscriptions, every timer among them, due
     /// or not, and every event since its last wake in which a person, its spawner or an agent it
     /// spawned names it where it reads.
@@ -1474,6 +1535,7 @@ impl Kernel {
                 }
             }
             let mut out: Vec<Trigger> = events.into_values().collect();
+            out.extend(self.cut_off(agent)?.map(|wake| Trigger::CutOff { wake }));
             // an event counted toward one subscription that reached its count and another that
             // did not is due either way; one counted only toward counts not reached is not
             let mut counted_ids: HashMap<String, bool> = HashMap::new();
@@ -1691,24 +1753,45 @@ impl Kernel {
         })
     }
 
+    /// Why a session opens, as its digest says it. For one that takes up cut-off work, why the
+    /// session that was cut off had opened: a digest names no reason an older build cannot read.
+    pub fn whys(&self, fired: &[Trigger]) -> Result<Vec<Why>> {
+        let mut out: Vec<Why> = Vec::new();
+        for t in fired {
+            let why = match t {
+                Trigger::Spawn => Why::Spawn,
+                Trigger::Event { id, .. } => Why::Event { id: id.clone() },
+                Trigger::Timer { sub, counted, .. } => Why::Timer { sub: sub.clone(), count: *counted },
+                Trigger::Count { sub, n } => Why::Count { sub: sub.clone(), n: *n },
+                Trigger::Refused { claim } => Why::Refused { claim: claim.clone() },
+                Trigger::Admitted { claim } => Why::Admitted { claim: claim.clone() },
+                Trigger::ChildFailed { agent, wake, how } => Why::ChildFailed { agent: agent.clone(), wake: wake.clone(), how: how.clone() },
+                Trigger::CutOff { wake } => {
+                    let hash: String = self.conn.prepare_cached("SELECT digest FROM wakes WHERE id = ?1")?.query_row([wake], |r| r.get(0))?;
+                    // a digest that is gone costs the reason, not the wake
+                    let was = self.store.get(&hash).ok().flatten().and_then(|bytes| serde_json::from_slice::<Digest>(&bytes).ok());
+                    for why in was.into_iter().flat_map(|d| d.why) {
+                        if !out.contains(&why) {
+                            out.push(why);
+                        }
+                    }
+                    continue;
+                }
+            };
+            if !out.contains(&why) {
+                out.push(why);
+            }
+        }
+        Ok(out)
+    }
+
     /// Open a wake: build the digest, store it, and write the wake record, signed by this
     /// node. The record names in `refs` the agent's record, the digest, every subscription of
     /// the agent that was live (all are spent, not only the one that fired), and the events
     /// that caused the wake. One call: all of it or nothing.
     pub fn open_wake(&self, agent: &Agent, key: &Identity, fired: &[Trigger], starts_tainted: bool, caps: &Caps) -> Result<Opened> {
         self.tx(|| {
-            let why: Vec<Why> = fired
-                .iter()
-                .map(|t| match t {
-                    Trigger::Spawn => Why::Spawn,
-                    Trigger::Event { id, .. } => Why::Event { id: id.clone() },
-                    Trigger::Timer { sub, counted, .. } => Why::Timer { sub: sub.clone(), count: *counted },
-                    Trigger::Count { sub, n } => Why::Count { sub: sub.clone(), n: *n },
-                    Trigger::Refused { claim } => Why::Refused { claim: claim.clone() },
-                    Trigger::Admitted { claim } => Why::Admitted { claim: claim.clone() },
-                    Trigger::ChildFailed { agent, wake, how } => Why::ChildFailed { agent: agent.clone(), wake: wake.clone(), how: how.clone() },
-                })
-                .collect();
+            let why = self.whys(fired)?;
             let (digest, untaken) = self.digest_untaken(agent, key, why, starts_tainted, caps)?;
             let json = serde_json::to_string(&digest)?;
             let hash = self.hold_blob(json.clone().into_bytes());

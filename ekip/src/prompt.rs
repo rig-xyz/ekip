@@ -329,18 +329,30 @@ pub fn digest(d: &Digest) -> String {
 /// The line that says a digest holds again what sessions before it were shown and did not
 /// take up, in the kernel's words only. Empty when there were none.
 pub fn untaken_line(untaken: &[Untaken]) -> String {
-    let each: Vec<String> = untaken.iter().map(|u| format!("session {} {}", u.wake, u.how.as_str())).collect();
-    match untaken.len() {
-        0 => String::new(),
-        1 => format!(
+    let (cut_off, empty): (Vec<&Untaken>, Vec<&Untaken>) = untaken.iter().partition(|u| u.cut_off.is_some());
+    let each: Vec<String> = empty.iter().map(|u| format!("session {} {}", u.wake, u.how.as_str())).collect();
+    let mut said: Vec<String> = cut_off.iter().map(|u| cut_off_line(&u.wake, u.cut_off.as_deref().unwrap_or_default())).collect();
+    said.extend(match empty.len() {
+        0 => None,
+        1 => Some(format!(
             "Your last session ({}) started no turn, ran no tool and wrote nothing to the log: what it was shown is shown again below, with what is new since. It may still have changed something outside the log: look at your folder and your branch before you repeat anything.",
             each[0]
-        ),
-        n => format!(
+        )),
+        n => Some(format!(
             "Your last {n} sessions ({}) started no turn, ran no tool and wrote nothing to the log: what they were shown is shown again below, with what is new since. They may still have changed something outside the log: look at your folder and your branch before you repeat anything.",
             each.join("; ")
-        ),
-    }
+        )),
+    });
+    said.join("\n")
+}
+
+/// 0.2.4: what an agent is told of a session of its own that a stop of the node cut off.
+fn cut_off_line(wake: &str, wrote: &[String]) -> String {
+    let wrote = match wrote.is_empty() {
+        true => "It posted nothing".to_string(),
+        false => format!("It had already posted, latest last: {}", wrote.join(", ")),
+    };
+    format!("Your session {wake} was cut off because the node stopped, and you are woken to go on with its work: what it was shown is shown again below, with what is new since. {wrote}. Before you do anything, look at what it wrote, your journal, your folder and your branch, and at anything it may have pushed, sent or half changed elsewhere, and do only what is still missing: do not post or do anything a second time. Then subscribe again to what should wake you.")
 }
 
 /// The digest as text, after sessions that did not take up their digest.

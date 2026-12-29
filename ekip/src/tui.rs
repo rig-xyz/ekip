@@ -4209,6 +4209,7 @@ impl NodeNote {
                 said: format!("failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why (its harness's sign-in, its model's name), then wake it"),
                 quoted: None,
             },
+            Note::CutOff { agent, name, waits } => NodeNote { alert: *waits, notify: *waits, agent: Some(agent.clone()), said: kernel::node::cut_off_words(name, *waits), quoted: None },
             Note::Ceiling { .. } | Note::Budget { .. } | Note::Scripts { .. } => plain(true, true),
             Note::Worktree { agent, what } => NodeNote { alert: what.contains("could not"), notify: false, agent: None, said: format!("{agent} {what}"), quoted: None },
             Note::Opened { .. } | Note::Unarmed { .. } | Note::Moved(_) | Note::Judged { admitted: true, .. } => plain(false, false),

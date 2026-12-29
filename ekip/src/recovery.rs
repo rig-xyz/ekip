@@ -12,6 +12,11 @@ use serde_json::Value;
 /// the agent for ever.
 pub const EMPTY_WAKES_MAX: u32 = 13;
 
+/// 0.2.4: after this many sessions of an agent in a row that a stop of the node cut off, the agent
+/// waits for a person. Fewer than empty failures: each may have spent a whole session's tokens,
+/// and one of them may be what takes the node down.
+pub const CUT_OFF_MAX: u32 = 3;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -131,12 +136,19 @@ impl Outcome {
 
 impl Kernel {
     /// Does this agent wait for a person before it wakes again? It does when its last wake was
-    /// refused, or when too many in a row failed before doing anything. Read from the log, so a
+    /// refused, or when too many in a row failed before doing anything or were cut off. Read from the log, so a
     /// restart changes nothing. `sessions` is what `Kernel::sessions` gave.
-    pub(crate) fn needs_review(&self, sessions: &[Sat], agent: &str, key: &str) -> Result<bool> {
-        let mut empty = 0;
+    pub fn needs_review(&self, sessions: &[Sat], agent: &str, key: &str) -> Result<bool> {
+        let (mut empty, mut cut_off) = (0, 0);
         for (back, sat) in sessions.iter().rev().filter(|s| s.agent == agent).enumerate() {
             let Signal { outcome, no_work, .. } = self.session_signal(sat, key)?;
+            if self.was_cut_off(&sat.wake)? {
+                cut_off += 1;
+                if cut_off >= CUT_OFF_MAX {
+                    return Ok(true);
+                }
+                continue;
+            }
             if !no_work || (back == 0 && outcome.limited()) {
                 return Ok(false);
             }

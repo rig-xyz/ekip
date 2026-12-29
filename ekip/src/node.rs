@@ -168,9 +168,20 @@ pub enum Note {
     /// So many wakes of this agent in a row failed before doing anything that the node no longer
     /// tries it again: it waits for a person. Said each time a wake leaves it so.
     GaveUp { agent: String, tries: u32 },
+    /// 0.2.4: a stop of the node cut this agent's session off: it is woken again, or waits for a
+    /// person. Said as the node starts. `name` is what `ekip wake` takes.
+    CutOff { agent: String, name: String, waits: bool },
     /// Slice 2: an agent that writes was given a worktree, had it taken back or removed, or
     /// left changes the node committed on its branch.
     Worktree { agent: String, what: String },
+}
+
+/// What a person is told of an agent a stop cut off, after its name.
+pub fn cut_off_words(name: &str, waits: bool) -> String {
+    match waits {
+        false => "was cut off when the node stopped, and is woken again to go on".to_string(),
+        true => format!("was cut off when the node stopped, and waits for you: `{} wake {name} \"go on\" --in <a space it reads> --as <you>`", crate::NAME),
+    }
 }
 
 impl std::fmt::Display for Note {
@@ -188,6 +199,7 @@ impl std::fmt::Display for Note {
             Note::Judged { claim, admitted: false, why } => write!(f, "did not admit {claim}: {}", why.as_deref().unwrap_or("")),
             Note::Worktree { agent, what } => write!(f, "{agent} {what}"),
             Note::GaveUp { agent, tries } => write!(f, "{agent} failed {tries} or more times in a row before it did anything, and is not tried again by itself. Look at why its last session failed (its harness's sign-in, its model's name), then wake it (`{} wake`)", crate::NAME),
+            Note::CutOff { name, waits, .. } => write!(f, "{name} {}", cut_off_words(name, *waits)),
             Note::Stuck { agent, gate, refused } => write!(f, "{agent} is stuck on the gate {gate}: its last {refused} claims there were refused, and a refusal no longer wakes it. A line from a person wakes it (`{} wake`)", crate::NAME),
             Note::GrantWaits { agent, .. } => write!(f, "{agent} passed a permission on after reading outside content: it gives nothing until you give it yourself (`{} holds` shows it, and what to do)", crate::NAME),
             Note::Scripts { opened, per_day } => write!(f, "script bodies opened {opened} sessions today, of {per_day} a day: no new one opens but one a person causes, until the day turns"),
@@ -545,6 +557,7 @@ impl Node {
                 let _ = std::fs::remove_file(journal);
             }
         }
+        let first = k.resume_from_now()?;
         // slice 2: no session is open, so every worktree still there was left by a node that
         // stopped: it goes back to its branch, with whatever it had not committed
         let mut worktrees = Worktrees::load(&k.store.state);
@@ -607,8 +620,25 @@ impl Node {
         // Recreate stops and provider retry windows from the latest signed close.
         let mut seen = HashSet::new();
         let sessions = node.k.sessions()?;
+        let names: HashMap<String, String> = node.k.store.agent_keys()?.into_iter().map(|(name, key)| (key, name)).collect();
+        let live = node.k.agents()?;
         for sat in sessions.iter().rev() {
-            if !seen.insert(sat.agent.clone()) || sat.how != Some(How::Failed) || !crate::agent::did_nothing(&sat.usage) {
+            if !seen.insert(sat.agent.clone()) {
+                continue;
+            }
+            if sat.how == Some(How::Lost) {
+                // what an earlier build lost is said once, and left to the person
+                let Some((agent, name)) = live.iter().find(|a| a.id == sat.agent).and_then(|a| Some((a, names.get(&a.key)?))) else { continue };
+                let review = node.k.needs_review(&sessions, &agent.id, &agent.key)?;
+                if review {
+                    node.needs_review.insert(agent.id.clone());
+                }
+                if first || node.k.was_cut_off(&sat.wake)? {
+                    node.notes.push(Note::CutOff { agent: agent.key.clone(), name: name.clone(), waits: first || review });
+                }
+                continue;
+            }
+            if sat.how != Some(How::Failed) || !crate::agent::did_nothing(&sat.usage) {
                 continue;
             }
             if let Some((_,key)) = node.k.agent(&sat.agent)? {
@@ -1766,7 +1796,7 @@ impl Node {
             if !outcome.review() {
                 self.notes.push(Note::GaveUp { agent: live.agent.key.clone(), tries: crate::recovery::EMPTY_WAKES_MAX });
             }
-        } else if untaken_fail && !unarmed {
+        } else if untaken_fail && (!unarmed || self.k.cut_off(&live.agent)?.is_some()) {
             let failures = self.untaken_failures.get(&live.agent.id).copied().unwrap_or(0) + 1;
             self.untaken_failures.insert(live.agent.id.clone(), failures);
             let wait = BACKOFF_FIRST_MS.saturating_mul(1u64 << (failures - 1).min(20)).min(BACKOFF_MAX_MS);
@@ -2505,9 +2535,11 @@ impl Node {
     /// On an orderly shutdown stop accepting calls first, then give all harnesses one
     /// shared interval to return final usage on cancellation. No ticks or new wakes.
     /// Drop still stops stragglers and records each interruption as lost.
-    pub(crate) fn cancel_on_shutdown(&mut self) {
+    pub fn cancel_on_shutdown(&mut self) {
         use std::time::{Duration, Instant};
         self.tokens.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        // what was over before the stop ended as it did, and is not cut off
+        let _ = self.reap();
         let started = Instant::now();
         let mut pending = Vec::new();
         for live in &mut self.live {
