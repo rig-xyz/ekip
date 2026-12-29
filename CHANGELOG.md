@@ -24,7 +24,7 @@ A pull request that changes what a person or an agent sees adds one line under "
 
 ### Fixed
 
-- When a failed session leaves a harness message, `ekip teams` can show an excerpt after the terminal closes. Signed-out sessions omit that detail. Credentials ekip handed to the session, and text that looks like one, are taken out before the message is kept or shown.
+- When a failed session leaves a harness message, `ekip teams` can show an excerpt after the terminal closes. Signed-out sessions omit that detail. What ekip handed to the session as a credential, what is named as one (`password=`, `Bearer`), and text that looks like one are taken out before the message is kept or shown. The excerpt can hide long identifiers, including commit IDs and hashes, and paths that contain them.
 - An agent whose session was cut off because ekip stopped or crashed is woken again by `ekip up`, with nobody typing `ekip wake`. This closes the known issue of 0.2.3 about a team's role. What to know:
   - It is a fresh attempt, not the old process going on. An agent that runs on a harness is told that it was cut off, given the ids of up to 20 of its most recent non-kernel events per listed interruption, and told to do only what is missing. What it was shown is built again within today's limits and permissions, so it can differ.
   - Scripts and plain commands run again without that warning, and can repeat what they did outside ekip. Write them so that a second run does no harm.

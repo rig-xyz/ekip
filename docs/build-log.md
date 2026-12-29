@@ -4838,10 +4838,16 @@ as refused. A sealed body is not asked, and a harness may open a session and ref
 is a failed session, and `ekip teams` shows the role as `failed`, with `why` taken from the close
 record and its trace (`Kernel::why_failed`). For a failed session with a nonempty message and no sign-out, `reported.detail`
 keeps up to 1,000 bytes of the message plus a truncation marker (0.2.4, `Kernel::failed_with`). Before the
-message is shortened, kept or shown, the values handed to the session are cut out of the whole of it
-(`guard::cut`), then whatever looks like a credential (`guard::mask`): an open harness signs in by itself, and
-ekip does not know with what. The end of its error output that is kept starts at a whole line or word, so half
-a credential does not stay. A short credential nobody handed over, with no name beside it, is not found.
+message is shortened, kept or shown, `guard::clean` takes out of the whole of it every value handed to the
+session, whatever its length. (A post is refused, and the rest of a trace is cut, only for values of eight bytes
+or more: a shorter one is found by chance in honest text.) An open harness signs in by itself, and ekip does not
+know with what, so what a name says is a credential goes by the name alone, with no look at the value: after
+`password=`, `"token":`, `--key`, `Bearer`, and the whole line after `Authorization:` or `Cookie:` with another
+scheme. So do what begins as a known kind does, the sign-in part of a link, and what is long and unbroken, a
+commit's id too; a path that begins with `/`, `~` or `.` loses only the part that is. The end of its error output that is kept starts at a whole
+line, and when it is all one line it is left out and the message says so. Not found: a short credential nobody
+handed over with no such name before it, the later words of one that has spaces and no quotes, and one written
+another way (encoded, split, backwards).
 
 A watch may be a script in place of a folder: `{"script": {"item_file", "interpreter"}, "every_ms",
 "space"}`, with the rule script agents have, a file listed in `items` and an interpreter declared

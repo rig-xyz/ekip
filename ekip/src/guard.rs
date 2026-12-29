@@ -31,6 +31,12 @@ fn named(member: &str) -> bool {
     NAMES.iter().any(|name| member.contains(name))
 }
 
+/// The same, asked more widely: for words where taking out too much costs little.
+fn names_one(member: &str) -> bool {
+    let member = member.to_ascii_lowercase();
+    named(&member) || ["passwd", "passphrase", "pwd", "bearer"].iter().any(|n| member.contains(n)) || member.split(['-', '_', '.']).any(|w| ["pass", "pw", "pin", "pat"].contains(&w))
+}
+
 /// Is a text long and unbroken, as a token is: letters, digits and the few signs tokens are
 /// written with (base64 in both its forms, hex, the dots of a signed token), and nothing
 /// else? An address of a person has an `@`, a time and a link have a `:`, a sentence has
@@ -68,6 +74,41 @@ pub fn values_of(secret: &[u8]) -> Vec<String> {
     found
 }
 
+/// What a session was handed, for the two uses there are of it.
+#[derive(Clone, Debug, Default)]
+pub struct Handed {
+    /// Long enough not to be found by chance: a post that holds one is refused.
+    pub known: Vec<String>,
+    /// All of it, whatever its length, and each line of what has several: taken out of the words
+    /// of a session that failed, where taking out too much costs little.
+    pub every: Vec<String>,
+}
+
+impl Handed {
+    pub fn add(&mut self, secret: &[u8]) {
+        fn named_strings(value: &Value, named_so: bool, every: &mut Vec<String>) {
+            match value {
+                Value::String(text) if named_so => every.push(text.clone()),
+                Value::Number(n) if named_so => every.push(n.to_string()),
+                Value::Array(items) => items.iter().for_each(|item| named_strings(item, named_so, every)),
+                Value::Object(members) => members.iter().for_each(|(name, member)| named_strings(member, names_one(name), every)),
+                _ => {}
+            }
+        }
+        let known = values_of(secret);
+        self.every.extend(known.iter().cloned());
+        self.known.extend(known);
+        let text = String::from_utf8_lossy(secret);
+        self.every.push(text.trim().to_string());
+        match serde_json::from_str::<Value>(&text) {
+            // the lines of such a file are brackets and names, and say nothing
+            Ok(value @ (Value::Object(_) | Value::Array(_))) => named_strings(&value, false, &mut self.every),
+            _ => self.every.extend(text.lines().map(|line| line.trim().to_string())),
+        }
+        self.every.retain(|value| !value.is_empty());
+    }
+}
+
 /// Does any text in a value hold one of the values?
 pub fn holds(value: &Value, values: &[String]) -> bool {
     match value {
@@ -89,60 +130,100 @@ pub const MASKED: &str = "[taken out: it may be a credential]";
 /// What a credential of a known kind begins with.
 const BEGINS: [&str; 21] = ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xapp-", "AKIA", "ASIA", "AIza", "ya29.", "eyJ", "npm_", "sess-"];
 
-/// 0.2.4: a harness's own words with what looks like a credential taken out, for words that are
-/// kept or shown. An open agent signs in by itself, so its credentials are not among the values
-/// handed over and can only be known by their looks: what follows a name such as `token` or
-/// `password`, or the word `Bearer`; what begins as a known kind does; the sign-in part of a link;
-/// and what is long and unbroken. A sentence, a path and a model's name stay.
+/// 0.2.4: the words of a session that failed, or of a harness that is checked, as they may be kept
+/// and shown. Every value handed to it goes, whatever its length. An open agent signs in by itself,
+/// so ekip does not know its credentials: what is named as one goes, by the name alone and without
+/// a look at the value (`password=…`, `"token": "…"`, `--key …`, `Bearer …`), and so do what begins as a
+/// known kind does, the sign-in part of a link, and what is long and unbroken, a commit's id too.
+/// This takes out honest words now and then ("token: expired"), which is the price.
 ///
-/// `cut` first: it knows the values that were handed, whatever they look like. What neither finds
-/// is a short credential nobody handed over, with no name beside it, or one written another way.
-pub fn mask(text: &str) -> String {
+/// Not found: a short credential nobody handed over with no such name before it, the later words of
+/// one that has spaces and no quotes, and one that is written another way.
+pub fn clean(text: &str, every: &[String]) -> String {
+    // while the text is read, one sign stands for each mark, so that no mark is read as words
+    let text = text.replace([HANDED_HERE, MASKED_HERE], " ").replace(CUT, &HANDED_HERE.to_string()).replace(MASKED, &MASKED_HERE.to_string());
+    let text = cut_as(&text, every, &HANDED_HERE.to_string(), 1);
+    unnamed(&text).replace(HANDED_HERE, CUT).replace(MASKED_HERE, MASKED)
+}
+
+const HANDED_HERE: char = '\u{1}';
+const MASKED_HERE: char = '\u{2}';
+
+fn unnamed(text: &str) -> String {
     let part = |c: char| c.is_ascii_alphanumeric() || "-_.+/~%".contains(c);
     let (mut out, mut rest) = (String::with_capacity(text.len()), text);
-    // what stands before the next piece says that it is a credential
-    let (mut told, mut link) = (false, false);
-    while let Some(first) = rest.chars().next() {
-        if !part(first) {
-            // a name and its value have `:` or `=` between them, and quotes or spaces at most
-            let end = rest.find(part).unwrap_or(rest.len());
-            let between = &rest[..end];
-            let scheme = out.rsplit(|c| !part(c)).next().is_some_and(|w| ["bearer", "basic"].contains(&w.to_ascii_lowercase().as_str()));
-            let name = out.rsplit(|c| !part(c)).next().is_some_and(named);
-            let joins = between.chars().all(|c| c.is_whitespace() || ":=\"'\\".contains(c));
-            told = joins && ((scheme && between.trim().is_empty()) || (name && between.contains([':', '='])));
-            link = between.ends_with(':') && rest[end..].starts_with("//");
-            out.push_str(between);
-            rest = &rest[end..];
-            continue;
+    while !rest.is_empty() {
+        let between = rest.find(part).unwrap_or(rest.len());
+        out.push_str(&rest[..between]);
+        rest = &rest[between..];
+        let piece = &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())];
+        if piece.starts_with("//") && out.ends_with(':') {
+            let link = &rest[..rest.find(|c: char| c.is_whitespace() || "\"'`".contains(c)).unwrap_or(rest.len())];
+            if let Some(at) = link.rfind('@').filter(|at| link[2..*at].contains(':') || !link[2..*at].contains('/')) {
+                out.push_str("//");
+                out.push(MASKED_HERE);
+                rest = &rest[at..];
+                continue;
+            }
         }
-        // after a name the value goes to the next space or quote, whatever signs are in it
-        let whole = rest.find(|c: char| c.is_whitespace() || "\"'`,;)}]\\".contains(c)).unwrap_or(rest.len());
-        let piece = rest.find(|c: char| !part(c)).unwrap_or(rest.len());
-        if let Some(at) = rest[..whole].rfind('@').filter(|at| link && !rest[2..*at].contains('/')) {
-            out.push_str(&format!("//{MASKED}"));
-            rest = &rest[at..];
-        } else if told && guarded(&rest[..whole]) {
-            out.push_str(MASKED);
-            rest = &rest[whole..];
-        } else {
-            let one = &rest[..piece];
-            out.push_str(if looks_like_one(one) { MASKED } else { one });
-            rest = &rest[piece..];
+        out.push_str(&by_looks(piece));
+        rest = &rest[piece.len()..];
+        if let Some((from, to)) = value_of(piece, rest) {
+            out.push_str(&rest[..from]);
+            out.push(if &rest[from..to] == "\u{1}" { HANDED_HERE } else { MASKED_HERE });
+            rest = &rest[to..];
         }
-        (told, link) = (false, false);
     }
     out
 }
 
-/// Is what stands after a credential's name a credential, and not a word of a sentence or a count?
-fn guarded(value: &str) -> bool {
-    let digits = value.bytes().filter(u8::is_ascii_digit).count();
-    let mixed = value.chars().skip(1).any(|c| c.is_ascii_uppercase()) && value.chars().any(|c| c.is_ascii_lowercase());
-    value.len() >= 16 || (value.len() >= 4 && digits > 0 && digits < value.len()) || (value.len() >= VALUE_MIN && (mixed || digits == value.len()))
+/// Where the credential is that a name says comes after it, when the name says so.
+fn value_of(name: &str, after: &str) -> Option<(usize, usize)> {
+    let last = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    let scheme = |word: &str| ["bearer", "basic"].iter().any(|s| word.eq_ignore_ascii_case(s));
+    // what an error is called is no name of a credential: "authentication_error: …"
+    let named = names_one(&last) && !["error", "exception", "failure"].iter().any(|end| last.ends_with(end));
+    let blank = |c: char| c.is_whitespace();
+    let quote = |c: char| "\"'`".contains(c);
+    // the quote that closes the name, and then the sign
+    let sign = after.trim_start_matches(|c| blank(c) || quote(c) || c == '\\');
+    let value = [":=", "=>", ":", "="].iter().find_map(|s| sign.strip_prefix(s)).filter(|_| named);
+    let assigned = value.is_some();
+    let value = value.or_else(|| Some(after).filter(|a| a.starts_with(blank) && (scheme(&last) || (named && name.starts_with("--")))))?.trim_start();
+    let start = after.len() - value.len();
+    let line = value.find(['\n', '\r']).unwrap_or(value.len());
+    let word = value.find(blank).unwrap_or(value.len());
+    // in quotes: to the one that closes it, and not to one written with more `\` before it
+    let slashes = value.len() - value.trim_start_matches('\\').len();
+    if let Some(open) = value[slashes..].chars().next().filter(|c| quote(*c)) {
+        let from = slashes + 1;
+        let inside = &value[from..];
+        let end = inside.match_indices(open).map(|(at, _)| at - (inside[..at].len() - inside[..at].trim_end_matches('\\').len())..at).find(|run| run.len() <= slashes).map_or(inside.len(), |run| run.start);
+        return (end > 0).then_some((start + from, start + from + end));
+    }
+    let end = if assigned && scheme(&value[..word]) && word < line {
+        return None; // "Authorization: Bearer …": the next word says it
+    } else if last.ends_with("authorization") || last.ends_with("cookie") || value.starts_with(['{', '[']) {
+        line
+    } else if after.starts_with(quote) || after.starts_with('\\') {
+        // a number in JSON
+        value.find(|c: char| blank(c) || ",}]".contains(c)).unwrap_or(value.len())
+    } else {
+        word
+    };
+    (end > 0).then_some((start, start + end))
 }
 
-/// Does an unbroken piece of text look like a credential by itself?
+/// An unbroken piece of text, with what looks like a credential by itself taken out. A path loses
+/// only the folder or the file that does.
+fn by_looks(piece: &str) -> String {
+    let one = |piece: &str| if looks_like_one(piece) { MASKED_HERE.to_string() } else { piece.to_string() };
+    match piece.contains('/') && (piece.starts_with(['/', '~', '.']) || piece.contains("//")) {
+        true => piece.split('/').map(one).collect::<Vec<_>>().join("/"),
+        false => one(piece),
+    }
+}
+
 fn looks_like_one(piece: &str) -> bool {
     // the word the node gives a body in a credential's place opens nothing but its own proxy, for
     // one session: `body --check` shows it to say which of the two the harness had
@@ -152,10 +233,6 @@ fn looks_like_one(piece: &str) -> bool {
     if piece.len() >= VALUE_MIN + 4 && BEGINS.iter().any(|b| piece.starts_with(b)) {
         return true;
     }
-    // a path is judged folder by folder
-    if piece.contains('/') && (piece.starts_with(['/', '~', '.']) || piece.contains("//")) {
-        return piece.split('/').any(looks_like_one);
-    }
     // of words and numbers put together, as a model's name is, or not
     let word = |w: &str| w.len() < 4 || (w.len() < UNBROKEN_MIN && (w.bytes().all(|b| b.is_ascii_digit()) || (w.bytes().all(|b| b.is_ascii_alphabetic()) && !w.bytes().skip(1).any(|b| b.is_ascii_uppercase() != w.as_bytes()[w.len() - 1].is_ascii_uppercase()))));
     unbroken(piece) && !piece.split(['-', '_', '.', '/']).all(word)
@@ -164,29 +241,48 @@ fn looks_like_one(piece: &str) -> bool {
 /// A text with every one of the values cut out, and what is left of one where the text was
 /// shortened: `clip_text` says so with a mark, and the piece before the mark may begin a value.
 pub fn cut(text: &str, values: &[String]) -> String {
-    let mut text = cut_whole(text, values);
+    cut_as(text, values, CUT, PIECE_MIN)
+}
+
+/// In an ordinary text a beginning of a value shorter than this is not looked for at a cut.
+const PIECE_MIN: usize = 4;
+
+fn cut_as(text: &str, values: &[String], mark: &str, piece_min: usize) -> String {
+    let mut text = cut_whole(text, values, mark);
     let mut from = 0;
     while let Some(at) = text[from..].find(" bytes more]").map(|at| from + at) {
         from = at + 1;
-        let Some(mark) = text[..at].rfind('[').filter(|open| text[open + 1..at].bytes().all(|b| b.is_ascii_digit())) else { continue };
-        let left = |v: &String| (PIECE_MIN..v.len()).rev().find(|n| v.is_char_boundary(*n) && text[..mark].ends_with(&v[..*n]));
+        let Some(open) = text[..at].rfind('[').filter(|open| text[open + 1..at].bytes().all(|b| b.is_ascii_digit())) else { continue };
+        let left = |v: &String| (piece_min..v.len()).rev().find(|n| v.is_char_boundary(*n) && text[..open].ends_with(&v[..*n]));
         if let Some(n) = values.iter().filter_map(left).max() {
-            text.replace_range(mark - n..mark, CUT);
-            from = from - n + CUT.len();
+            text.replace_range(open - n..open, mark);
+            from = from - n + mark.len();
         }
     }
     text
 }
 
-/// A beginning of a value shorter than this is not looked for at a cut.
-const PIECE_MIN: usize = 4;
-
-fn cut_whole(text: &str, values: &[String]) -> String {
-    // Replace longer credentials first. Otherwise cutting a short prefix can leave the
-    // suffix of a longer credential in the trace.
-    let mut values: Vec<_> = values.iter().collect();
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    values.into_iter().fold(text.to_string(), |text, value| text.replace(value.as_str(), CUT))
+/// Every place where one of the values stands is found first and then taken out, so that values
+/// that overlap leave nothing of each other, and none is looked for in a mark.
+fn cut_whole(text: &str, values: &[String], mark: &str) -> String {
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    for value in values.iter().filter(|v| !v.is_empty()) {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(value.as_str()).map(|at| from + at) {
+            places.push((at, at + value.len()));
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    places.sort_unstable();
+    let (mut out, mut done) = (String::with_capacity(text.len()), 0);
+    for (at, end) in places {
+        if at >= done {
+            out.push_str(&text[done..at]);
+            out.push_str(mark);
+        }
+        done = done.max(end);
+    }
+    out + &text[done..]
 }
 
 /// A value with every one of the values cut out of every text in it.
@@ -231,34 +327,69 @@ mod tests {
             ("GET /v1?key=AbCdEfGhIj&x=1", "AbCdEfGhIj"),
             ("saw eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "eyJhb"),
             ("saw 0f0e0d0c0b0a09080706050403020100", "0f0e0d"),
+            ("password=correcthorse", "correct"),
+            ("password=p@ssword!", "p@ss"),
+            ("password=!,;)]}x", ",;)"),
+            ("Password: 'two words', then", "words"),
+            ("{\"token\":\"a\\\"b c\",\"n\":1}", "b c"),
+            ("{\"pin\":1234,\"n\":1}", "1234"),
+            ("{\"api_keys\": [\"k1\", \"k2\"]}", "k2"),
+            ("Bearer abcdefghijkl", "abcd"),
+            ("token: Bearer abcdef", "abcd"),
+            ("authorization: Digest username=ada, response=xyz", "xyz"),
+            ("Set-Cookie: a=b; c=dee", "dee"),
+            ("ran login --password correcthorse now", "correct"),
+            ("DB_PASS => tiny", "tiny"),
+            (concat!("postgres:", "//ada:p,w)d", "@db.example.com/x"), "p,w"),
             ("saw QWxhZGRpbjpvcGVuIHNlc2FtZQ/0123456789+abc", "QWxh"),
         ] {
-            let left = mask(said);
+            let left = clean(said, &[]);
             assert!(!left.contains(secret) && left.contains(MASKED), "{said} -> {left}");
-            assert_eq!(mask(&left), left, "a second time changes nothing");
+            assert_eq!(clean(&left, &[]), left, "a second time changes nothing");
         }
         for honest in [
             "session/prompt: Internal error: The model 'us.anthropic.claude-sonnet-4-5-20250929-v1' is not available on your plan",
             "exit status: 3: cannot open /srv/ada/projects/a-long-name-of-a-folder/src/lib.rs:12",
             "authentication_error: Invalid x-api-key",
             "rate limited: 4000 tokens a minute, see https://docs.example.com/limits",
-            "the session token: expired",
+            "session/prompt: Internal error: no such file",
+            "thread 'main' panicked at src/main.rs:12:5: index out of bounds",
             "bad login ekip-stand-in-0f0e0d0c0b0a09080706050403020100",
         ] {
-            assert_eq!(mask(honest), honest);
+            assert_eq!(clean(honest, &[]), honest);
         }
+    }
+
+    #[test]
+    fn a_path_loses_only_the_name_that_looks_like_a_credential() {
+        let id = "0f0e0d0c0b0a09080706050403020100";
+        assert_eq!(clean(&format!("no file /tmp/{id}/main.rs here"), &[]), format!("no file /tmp/{MASKED}/main.rs here"));
+    }
+
+    #[test]
+    fn every_value_handed_over_is_taken_out_whatever_its_length() {
+        let mut handed = Handed::default();
+        handed.add(b"tiny777\n");
+        handed.add(b"first line\nsecond line\n");
+        handed.add(br#"{"password":"abc","pin":4711,"account":"ada"}"#);
+        assert_eq!(handed.known, ["first line\nsecond line"], "what a post is refused for stays as it was");
+        let said = clean("tiny777, tiny77[9 bytes more], second line, abc and 4711 of ada", &handed.every);
+        assert_eq!(said, format!("{CUT}, {CUT}[9 bytes more], {CUT}, {CUT} and {CUT} of ada"));
+        // values that overlap, and one that is in the mark itself
+        let every = ["abX", "Xyz123", "a", "credential"].map(String::from);
+        assert_eq!(clean("-abXyz123- a", &every), format!("-{CUT}- {CUT}"));
     }
 
     #[test]
     fn taking_out_comes_to_an_end_for_every_short_text() {
         // a word that began with a dot and held no slash was looked at for ever, and ended the node
         for honest in ["...", "waiting ... ~ .hidden", "./run ../x ~/y"] {
-            assert_eq!(mask(honest), honest);
+            assert_eq!(clean(honest, &[]), honest);
         }
         let signs = [".", "~", "/", "@", ":", "=", " ", "\"", "a", "é", "key", "Bearer", "https"];
         for n in 0..signs.len().pow(4) {
             let text: String = (0..4).map(|at| signs[n / signs.len().pow(at) % signs.len()]).collect();
-            mask(&text);
+            clean(&text, &[]);
         }
     }
 

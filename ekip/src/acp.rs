@@ -954,12 +954,12 @@ impl Body for AcpBody {
 /// it is what its entry says: for a person, before agents run on it. Each thing found is
 /// said as it is found. With no credential the harness is still started, opened and asked
 /// which tools it has, and the check says where it stopped. Returns whether everything that
-/// could be checked held.
+/// could be checked held. `every`: what it was handed, taken out of its words.
 ///
 /// Claude Code says which tools it has when a turn starts, so the check sends one short
 /// prompt and stops the turn as soon as it has the list: with a credential kept, the model
 /// may answer a word before it is stopped. A harness that does not say is not asked.
-pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat, say: &mut dyn FnMut(String)) -> bool {
+pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habitat, every: &[String], say: &mut dyn FnMut(String)) -> bool {
     let (shared, child) = match start(spec, extra, habitat) {
         Ok(started) => started,
         Err(e) => {
@@ -967,10 +967,10 @@ pub fn check(spec: &Spec, extra: &BTreeMap<String, String>, habitat: &dyn Habita
             return false;
         }
     };
-    let held = open_as_asked(&shared, habitat, say).is_some_and(|(session, held)| examine(&shared, session, held, say));
+    let held = open_as_asked(&shared, habitat, say).is_some_and(|(session, held)| examine(&shared, session, held, every, say));
     lock(&shared.wire.stdin).take();
     kill(&mut lock(&child));
-    let said = crate::guard::mask(&lock(&shared.stderr).text());
+    let said = crate::guard::clean(&lock(&shared.stderr).text(), every);
     if !held && !said.is_empty() {
         say(format!("the harness's last words: {}", clip_text(&said, 600)));
     }
@@ -1063,7 +1063,7 @@ fn open_as_asked(shared: &Shared, habitat: &dyn Habitat, say: &mut dyn FnMut(Str
     Some((session, held))
 }
 
-fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(String)) -> bool {
+fn examine(shared: &Shared, session: Value, mut held: bool, every: &[String], say: &mut dyn FnMut(String)) -> bool {
     let spec = &shared.spec;
     let start = Duration::from_millis(spec.caps.start_ms.unwrap_or(START_MS));
     // Step 6b: one short prompt, and the model must answer it: a session that opens on a
@@ -1099,7 +1099,7 @@ fn examine(shared: &Shared, session: Value, mut held: bool, say: &mut dyn FnMut(
         } else {
             held = false;
             say(match (answer.is_some(), text.trim()) {
-                (_, said) if !said.is_empty() => format!("FAILED: the model did not answer as asked, which is how a harness says its credential was refused. It said: {}", clip_text(&crate::guard::mask(said), 300)),
+                (_, said) if !said.is_empty() => format!("FAILED: the model did not answer as asked, which is how a harness says its credential was refused. It said: {}", clip_text(&crate::guard::clean(said, every), 300)),
                 (true, _) => "FAILED: the turn ended with no answer from the model".to_string(),
                 (false, _) => "FAILED: the model did not answer in time".to_string(),
             });

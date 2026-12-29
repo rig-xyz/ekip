@@ -332,7 +332,7 @@ struct Live {
     secret_files: Vec<String>,
     /// The values of the credentials it was handed: kept out of what it emits and out of
     /// what it leaves behind (`guard.rs`).
-    handed: Vec<String>,
+    handed: guard::Handed,
     /// It was told that most of its allowance is spent.
     warned: bool,
     /// It has subscribed: its next wake is armed, and what it does from here on is not waiting.
@@ -545,11 +545,11 @@ impl UsedToday {
 /// `load` gives a secret by its name; `None` for one to go on without, which only a check
 /// does. The node and `ekip body --check` both hand over through here, so that the one
 /// cannot leave what the other would have removed.
-pub fn hand_secrets(spec: &Spec, habitat: &Path, env: &mut BTreeMap<String, String>, load: &mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<(Vec<String>, Vec<String>)> {
-    let mut values = Vec::new();
+pub fn hand_secrets(spec: &Spec, habitat: &Path, env: &mut BTreeMap<String, String>, load: &mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<(Vec<String>, guard::Handed)> {
+    let mut values = guard::Handed::default();
     for (variable, name) in &spec.secret_env {
         let Some(secret) = load(name)? else { continue };
-        values.extend(guard::values_of(&secret));
+        values.add(&secret);
         let value = String::from_utf8(secret).map_err(|_| Error::Bad(format!("the secret \"{name}\" is not text, and a variable is")))?;
         env.insert(variable.clone(), value.trim().to_string());
     }
@@ -557,7 +557,7 @@ pub fn hand_secrets(spec: &Spec, habitat: &Path, env: &mut BTreeMap<String, Stri
     for (path, name) in &spec.secret_files {
         let handed = load(name).and_then(|value| match value {
             Some(value) => {
-                values.extend(guard::values_of(&value));
+                values.add(&value);
                 written.push(path.clone());
                 inside::write(habitat, path, &value)
             }
@@ -594,7 +594,7 @@ impl tools::Files for InFolder<'_> {
             self.held.set(true);
             return Err(Error::Bad(format!("refused: \"{path}\" is a credential that was handed to this session, and no credential goes into the log")));
         };
-        if guard::holds_bytes(&bytes, &self.live.handed) {
+        if guard::holds_bytes(&bytes, &self.live.handed.known) {
             self.held.set(true);
             return Err(Error::Bad(format!("refused: \"{path}\" holds a credential that was handed to this session, and no credential goes into the log")));
         }
@@ -640,7 +640,9 @@ impl Node {
         if only.try_lock().is_err() {
             return Err(Error::Bad("a node is already running for this swarm on this account".into()));
         }
-        // 0.2.4: what this node counts the day's budget in, for who asks from another terminal
+        // 0.2.4: what this node counts the day's budget in, for who asks from another terminal. An
+        // earlier build takes the file above and leaves what it says, so this one also holds the
+        // folder, once the file is right: the system lets go of both however the process ends
         only.set_len(0)?;
         std::io::Write::write_all(&mut &only, k.budget_basis.label().as_bytes())?;
         for wake in k.wakes()? {
@@ -1843,8 +1845,8 @@ impl Node {
         // kernel's client around the body answered. `reported` is the body's own account,
         // which a harness can leave out or make up.
         // 0.2.4: the credentials go out of the whole of its words, before any of them is shortened,
-        // kept or shown: those it was handed by their value, and its own by their looks
-        ended.detail = guard::mask(&guard::cut(&ended.detail, &live.handed));
+        // kept or shown: those it was handed by their value, and its own by name or by their looks
+        ended.detail = guard::clean(&ended.detail, &live.handed.every);
         // why it failed, in the words the screen shows, is found again when the terminal is
         // gone. Of a harness that is signed out only that is kept, as before
         if how == How::Failed && !ended.signed_out && !ended.detail.trim().is_empty() {
@@ -1885,7 +1887,7 @@ impl Node {
         // go: a host is shown as it was asked for, also when a secret names the same host.
         let trace = trace.map(|mut trace| {
             let egress = trace.get_mut("observed").and_then(Value::as_object_mut).and_then(|observed| observed.remove("egress"));
-            let mut trace = guard::cut_all(trace, &live.handed);
+            let mut trace = guard::cut_all(trace, &live.handed.known);
             if let (Some(egress), Some(observed)) = (egress, trace.get_mut("observed").and_then(Value::as_object_mut)) {
                 observed.insert("egress".to_string(), egress);
             }
@@ -1904,7 +1906,7 @@ impl Node {
         // to the spawner, so that what it had to say is not lost
         if how == How::Ended {
             if let (Some(said), Some(key)) = (&ended.said, self.keys.get(&live.agent.key)) {
-                let said = guard::cut(said, &live.handed);
+                let said = guard::cut(said, &live.handed.known);
                 let _ = self.k.send_last_words(&live.agent, key, &live.wake, &said, live.tainted);
             }
         }
@@ -2081,7 +2083,7 @@ impl Node {
             let open = habitat.profile() == Profile::Open;
             let (mut files, handed) = match &spec {
                 Some(spec) if !open => hand_secrets(spec, habitat.folder(), &mut env, &mut |name| self.k.store.load_secret(name).map(Some))?,
-                _ => (Vec::new(), Vec::new()),
+                _ => (Vec::new(), guard::Handed::default()),
             };
             // and what the harness itself may write down of its sign-in goes the same way
             if !open {
@@ -2097,7 +2099,9 @@ impl Node {
         // the stand-in is kept out of the log and out of traces like a credential: it is
         // worth nothing elsewhere, and nothing about it needs to be read later
         let prepared = prepared.map(|(h, l, e, f, mut handed)| {
-            handed.extend(metered.as_ref().map(|m| m.stand_in.clone()));
+            if let Some(m) = &metered {
+                handed.add(m.stand_in.as_bytes());
+            }
             (h, l, e, f, handed)
         });
         let (habitat, lease, env, secret_files, handed) = match prepared {
@@ -2272,7 +2276,7 @@ impl Node {
         }
         // A credential handed to this session does not go into the log, in a body, a tag, a
         // seed or anywhere else a call can carry it. A safety net, not a wall: see `guard.rs`.
-        if guard::holds(&args, &self.live[at].handed) {
+        if guard::holds(&args, &self.live[at].handed.known) {
             return Reply { ok: false, value: json!({ "error": "refused: this holds a credential that was handed to this session, and no credential goes into the log", "refused": true }), notice: None, warning: None, peers: None };
         }
         let asked_timer = args.get("timer").and_then(Value::as_u64);

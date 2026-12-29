@@ -396,11 +396,15 @@ pub fn detached(command: &mut Command) {
 /// The `PATH` a child gets when its body's configuration sets none.
 pub const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// What is said in place of words that cannot be shown.
+const LEFT_OUT: &str = "what it said is one long line, left out since a credential in it could not be told";
+
 /// How much of a child's standard error the node keeps, from the end.
 const STDERR_KEPT: usize = 2048;
 
 /// The end of what a process wrote on its error output. What was dropped from its front may have
-/// been the beginning of a credential, so what is left of a line, or of a word, goes with it.
+/// been the beginning of a credential, or the name that says one follows, so what is left of that
+/// line goes with it. When that is all there is, this says so.
 #[derive(Default)]
 pub(crate) struct Tail {
     kept: Vec<u8>,
@@ -415,11 +419,9 @@ impl Tail {
         self.kept.drain(..over);
     }
     pub(crate) fn text(&self) -> String {
-        let from = match self.dropped {
-            false => 0,
-            true => [b"\n".as_slice(), b" \t".as_slice()].iter().find_map(|ends| self.kept.iter().position(|b| ends.contains(b))).unwrap_or(self.kept.len()),
-        };
-        String::from_utf8_lossy(&self.kept[from..]).trim().to_string()
+        let from = if self.dropped { self.kept.iter().position(|b| *b == b'\n').unwrap_or(self.kept.len()) } else { 0 };
+        let said = String::from_utf8_lossy(&self.kept[from..]).trim().to_string();
+        if self.dropped && said.is_empty() { LEFT_OUT.to_string() } else { said }
     }
 }
 
